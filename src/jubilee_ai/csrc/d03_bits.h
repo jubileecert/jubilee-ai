@@ -25,11 +25,13 @@ D03_FN void d03_neg(W *a) {
 D03_FN U d03_rne(U x, I z) {
     if (!z) return x;
     U e = (x >> 23) & 255U, shift = e ? e-1 : 0;
+    if (e == 255U) return x;
+    if (shift > 175U) return 0x7fc00000U; /* precondition |base| <= 2^49; prevents a[4] OOB */
     W m = (x & 8388607U) | (e ? 8388608U : 0U);
     W a[4] = {0,0,0,0};
     U j = shift >> 6, k = shift & 63U;
     a[j] = m << k;
-    if (k) a[j+1] = m >> (64-k); /* shift <= 175 */
+    if (k && j < 3U) a[j+1] = m >> (64-k); /* shift <= 175 => j <= 2 */
     if (x >> 31) d03_neg(a);
     W low = ((W)z << 9);
     W high = ((W)z >> 55) | (z < 0 ? (~(W)0 << 9) : 0);

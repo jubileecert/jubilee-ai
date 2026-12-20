@@ -581,8 +581,8 @@ class TestUnificationM1M5(unittest.TestCase):
 
         self.assertEqual(len(pure_init_files), 156)
         self.assertEqual(len(mathlib_files), 121)
-        self.assertEqual(pub_total, 11298)
-        self.assertEqual(all_total, 11933)
+        self.assertEqual(pub_total, 11299)
+        self.assertEqual(all_total, 11934)
 
         # Lock CI workflow to verify EVERY canonical Lean file (both pure-Init and Mathlib)!
         ci_txt = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")

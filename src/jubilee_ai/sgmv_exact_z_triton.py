@@ -377,8 +377,8 @@ def _get_triton_rne_kernels() -> Tuple[Any, Any]:
         q_bits: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        pid = tl.program_id(0)
-        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        pid = tl.program_id(0).to(tl.int64)
+        offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
         mask_in = offs < n_elements
         z = tl.load(z_ptr + offs, mask=mask_in, other=0).to(tl.int64)
         neg = z < 0
@@ -445,8 +445,8 @@ def _get_triton_rne_kernels() -> Tuple[Any, Any]:
         q_bits: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        pid = tl.program_id(0)
-        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        pid = tl.program_id(0).to(tl.int64)
+        offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
         mask_in = offs < n_elements
         z = tl.load(z_ptr + offs, mask=mask_in, other=0).to(tl.int64)
         neg = z < 0
@@ -704,12 +704,12 @@ def _get_triton_sgmv_kernels() -> Tuple[Any, Any]:
         BLOCK_K: tl.constexpr,
     ):
         # Program grid: (N_pairs, T) -> each (pair, token) runs exact fixed-order K loop (Split-K=1!)
-        pid_p = tl.program_id(0)
-        pid_t = tl.program_id(1)
-        b_idx = tl.load(pair_row_ptr + pid_p)
-        s_idx = tl.load(pair_skill_ptr + pid_p)
+        pid_p = tl.program_id(0).to(tl.int64)
+        pid_t = tl.program_id(1).to(tl.int64)
+        b_idx = tl.load(pair_row_ptr + pid_p).to(tl.int64)
+        s_idx = tl.load(pair_skill_ptr + pid_p).to(tl.int64)
 
-        r_offs = tl.arange(0, R_PAD)
+        r_offs = tl.arange(0, R_PAD).to(tl.int64)
         r_mask = r_offs < R_REAL
         acc = tl.zeros((R_PAD,), dtype=tl.float32)
 
@@ -717,7 +717,7 @@ def _get_triton_sgmv_kernels() -> Tuple[Any, Any]:
         a_base = a_bank_ptr + s_idx * R_REAL * D_IN
 
         for k0 in range(0, D_IN, BLOCK_K):
-            k_offs = k0 + tl.arange(0, BLOCK_K)
+            k_offs = k0 + tl.arange(0, BLOCK_K).to(tl.int64)
             k_mask = k_offs < D_IN
             x_vec = tl.load(x_base + k_offs, mask=k_mask, other=0.0)
             a_tile = tl.load(
@@ -746,26 +746,27 @@ def _get_triton_sgmv_kernels() -> Tuple[Any, Any]:
         BLOCK_N: tl.constexpr,
     ):
         # Program grid: (B, T, cdiv(D_OUT, BLOCK_N)) -> row-canonical exact int64 Abelian sum + symL1 check!
-        pid_b = tl.program_id(0)
-        pid_t = tl.program_id(1)
-        pid_n = tl.program_id(2)
+        pid_b = tl.program_id(0).to(tl.int64)
+        pid_t = tl.program_id(1).to(tl.int64)
+        pid_n = tl.program_id(2).to(tl.int64)
 
-        n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
         n_mask = n_offs < D_OUT
-        r_offs = tl.arange(0, R_PAD)
+        r_offs = tl.arange(0, R_PAD).to(tl.int64)
         r_mask = r_offs < R_REAL
 
-        start_p = tl.load(row_starts_ptr + pid_b)
+        start_p = tl.load(row_starts_ptr + pid_b).to(tl.int64)
         cnt_p = tl.load(row_counts_ptr + pid_b)
 
         acc_i64 = tl.zeros((BLOCK_N,), dtype=tl.int64)
         l1_i64 = tl.zeros((BLOCK_N,), dtype=tl.int64)
         max_safe = tl.full((BLOCK_N,), 4611686018427387903, dtype=tl.int64)  # (1 << 62) - 1
-        max_safe_f64 = tl.full((BLOCK_N,), 4611686018427387903.0, dtype=tl.float64)
+        # Exact IEEE-754 binary64 power-of-two threshold 2^62 (note 2^62 - 1 rounds UP to 2^62 in FP64!)
+        limit_f64 = tl.full((BLOCK_N,), 4611686018427387904.0, dtype=tl.float64)
 
         for local_i in range(0, cnt_p):
             p_idx = start_p + local_i
-            s_idx = tl.load(pair_skill_ptr + p_idx)
+            s_idx = tl.load(pair_skill_ptr + p_idx).to(tl.int64)
             u_vec = tl.load(u_ptr + (p_idx * T + pid_t) * R_REAL + r_offs, mask=r_mask, other=0.0)
             b_tile = tl.load(
                 b_bank_ptr + s_idx * D_OUT * R_REAL + n_offs[:, None] * R_REAL + r_offs[None, :],
@@ -774,12 +775,13 @@ def _get_triton_sgmv_kernels() -> Tuple[Any, Any]:
             )
             delta_f32 = tl.sum(b_tile * u_vec[None, :], axis=1)
             scaled_f64 = delta_f32.to(tl.float64) * Q_SCALE
-            bad_val = (scaled_f64 != scaled_f64) | (tl.abs(scaled_f64) > max_safe_f64)
+            bad_val = (scaled_f64 != scaled_f64) | (tl.abs(scaled_f64) >= limit_f64)
+            safe_scaled = tl.where(bad_val, tl.zeros((BLOCK_N,), dtype=tl.float64), scaled_f64)
             # IEEE round-to-nearest-even in float64 -> exact int64
-            rounded_f64 = tl.extra.cuda.libdevice.rint(scaled_f64)
+            rounded_f64 = tl.extra.cuda.libdevice.rint(safe_scaled)
             dz = rounded_f64.to(tl.int64)
             dz_abs = tl.where(dz < 0, -dz, dz)
-            ovf = bad_val | (dz_abs > (max_safe - l1_i64))
+            ovf = bad_val | (dz_abs > max_safe) | (dz_abs > (max_safe - l1_i64))
             if tl.sum(ovf.to(tl.int32), axis=0) > 0:
                 tl.atomic_max(overflow_ptr, 1)
             l1_i64 = l1_i64 + dz_abs
@@ -824,6 +826,21 @@ def clear_sgmv_packed_cache() -> None:
     with _SGMV_PACKED_CACHE_LOCK:
         _SGMV_PACKED_CACHE.clear()
         _SGMV_PACKED_CACHE_BYTES = 0
+
+
+def evict_skill_from_sgmv_packed_cache(skill_id: str) -> int:
+    """Evict every cached packed SGMV bank referencing ``skill_id`` so excised adapters never remain in VRAM."""
+    global _SGMV_PACKED_CACHE_BYTES
+    sid = str(skill_id)
+    evicted = 0
+    with _SGMV_PACKED_CACHE_LOCK:
+        stale_keys = [k for k in _SGMV_PACKED_CACHE.keys() if sid in k[1]]
+        for k in stale_keys:
+            entry = _SGMV_PACKED_CACHE.pop(k, None)
+            if entry is not None:
+                _SGMV_PACKED_CACHE_BYTES = max(0, _SGMV_PACKED_CACHE_BYTES - int(entry[0]))
+                evicted += 1
+    return evicted
 
 
 def _get_or_pack_sgmv_bank(
@@ -1033,14 +1050,15 @@ def heterogeneous_sgmv_exact_z(
             return decoded.squeeze(1) if is_2d else decoded
         except ValueError:
             raise
-        except Exception:
-            # Fall through cleanly to row-canonical PyTorch SGMV fallback
-            pass
+        except Exception as exc:
+            raise RuntimeError(
+                f"Triton SGMV execution failed; refusing silent fallback across mismatched reduction trees: {exc}"
+            ) from exc
 
     # Row-canonical PyTorch SGMV fallback (zero-CPU-sync on-device bitwise RNE + exact B=1 == B=16 parity!)
     dev = x32.device
     acc_i64 = torch.zeros((B, T, d_out), dtype=torch.int64, device=dev)
-    max_safe_f64 = float(_MAX_SAFE_I64)
+    limit_f64 = float(1 << 62)
     ovf_any = torch.zeros((), dtype=torch.bool, device=dev)
     row_ovf_flags = torch.zeros((B,), dtype=torch.bool, device=dev)
 
@@ -1057,8 +1075,8 @@ def heterogeneous_sgmv_exact_z(
             a_t, b_t = unique_tensors[sid]
             delta_f32 = F.linear(F.linear(xb, a_t), b_t)  # [1, T, D_out]
             scaled_f64 = delta_f32.to(torch.float64) * scale_q
-            # Strict `<` vs `2^62`: reject nonfinite OR `|scaled| >= 2^62` before int64 cast (`V9-M03` F1-07!)
-            bad_mask = (~torch.isfinite(scaled_f64)) | (scaled_f64.abs() >= float(1 << 62)) | (scaled_f64.abs() > max_safe_f64)
+            # Strict `< 2^62` in exact IEEE-754 float64 before int64 cast (`V9-M03` F1-07!)
+            bad_mask = (~torch.isfinite(scaled_f64)) | (scaled_f64.abs() >= limit_f64)
             row_ovf = row_ovf | bad_mask.any()
             safe_scaled = torch.where(bad_mask, torch.zeros_like(scaled_f64), scaled_f64)
             dz_i64 = torch.round(safe_scaled).to(torch.int64)
@@ -1183,17 +1201,19 @@ class PinnedAsyncSkillLRUCache:
         return total_b
 
     def remove_skill(self, skill_id: str) -> None:
-        """Immediately purge `skill_id` from both GPU LRU and pinned host staging (`Hot == Cold`)."""
+        """Immediately purge `skill_id` from GPU LRU, packed SGMV cache, and pinned host staging (`Hot == Cold`)."""
         sid = str(skill_id)
         with self._lock:
             self._evict_skill_gpu_locked(sid)
             self._host_bank.pop(sid, None)
             self._host_skill_bytes.pop(sid, None)
+        evict_skill_from_sgmv_packed_cache(sid)
 
     def _evict_skill_gpu_locked(self, skill_id: str) -> None:
         entry = self._gpu_lru.pop(skill_id, None)
         if entry is not None:
             self._resident_gpu_bytes = max(0, self._resident_gpu_bytes - int(entry[2]))
+        evict_skill_from_sgmv_packed_cache(skill_id)
 
     def _evict_for_budget_locked(self, needed_bytes: int, protected: Optional[set[str]] = None) -> None:
         prot = protected or set()
@@ -1329,6 +1349,8 @@ __all__ = [
     "decode_exact_z_bits_np",
     "decode_exact_z_np",
     "decode_exact_z_torch_on_device",
+    "clear_sgmv_packed_cache",
+    "evict_skill_from_sgmv_packed_cache",
     "heterogeneous_sgmv_exact_z",
     "LRUCacheStats",
     "PinnedAsyncSkillLRUCache",

@@ -1114,14 +1114,16 @@ def certify_omega_pareto_frontier(
         _validate_perf_vector(comp.perf, f"competitors[{idx_c}].perf")
 
     all_inv = set(OMEGA_INVARIANTS).issubset(reference.invariants)
-    sharp = all_inv and all(abs(x - lb) <= 1e-9 for x, lb in zip(ref_perf, lbs))
+    lb_respected = all(x >= lb - 1e-9 for x, lb in zip(ref_perf, lbs))
     non_dom = True
     for comp in competitors:
-        same_frame = tuple(comp.frame) == ref_frame
-        comp_inv = set(OMEGA_INVARIANTS).issubset(comp.invariants)
-        if same_frame and comp_inv and strictly_dominates(comp, reference):
+        # Any competitor that does NOT escape any of the 4 Proverbs 30 axes (i.e. frame <= ref_frame
+        # and all 7 invariants hold) and strictly dominates reference falsifies non-dominance!
+        no_escape = len(audit_proverbs30_escapes(comp, reference)) == 0
+        if no_escape and strictly_dominates(comp, reference):
             non_dom = False
             break
+    sharp = all_inv and lb_respected and non_dom and all(abs(x - lb) <= 1e-9 for x, lb in zip(ref_perf, lbs))
     ratios: Dict[str, float] = {}
     for axis, val, lb in zip(OMEGA_AXES, ref_perf, lbs):
         ratios[axis] = 1.0 if abs(lb) <= 1e-12 and abs(val) <= 1e-12 else (

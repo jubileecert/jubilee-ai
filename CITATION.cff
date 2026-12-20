@@ -16,16 +16,16 @@ identifiers:
     value: "10.5281/zenodo.25123245"
     description: "Zenodo Version DOI for v1.0.0.post1"
 abstract: >-
-  Jubilee AI (jubilee-ai v10.3.1 — Operation Planetary Scale & Exact-Integer
+  Jubilee AI (jubilee-ai v10.3.2 — Operation Planetary Scale & Exact-Integer
   Continual Memory Stack) is an Apache-2.0 licensed continual learning and exact
   unlearning engine built on the Two-World Interface Calculus (D_audit ->> D_serve),
-  featuring 277 canonical Lean 4.36.0 modules (11,298 public / 11,933 total
+  featuring 277 canonical Lean 4.36.0 modules (11,299 public / 11,934 total
   theorems, zero sorry, zero custom axioms), ARGUS 0-ULP integer retrieval,
-  CHORD 10M-100M exact integer cascade & live 2M-doc GPU excision, GhostRank
-  counterfactual OOD calibration, SPLICE x PORTICO dual-tree Merkle proofs in
-  freestanding C99 & zero-import WebAssembly, deadlock-free sparse RBA CUDA,
-  companion jubilee-git (jbit v0.3.1; legacy alias jit) developer tooling, and
-  Ed25519-signed live NVIDIA A100 receipts.
+  CHORD 10M exact integer cascade & live 2M-doc GPU excision (+ 100M Stage-1
+  hi4 HBM screen), GhostRank counterfactual OOD calibration, SPLICE x PORTICO
+  dual-tree Merkle proofs in freestanding C99 & zero-import WebAssembly,
+  deadlock-free sparse RBA CUDA, companion jubilee-git (jbit v0.3.2; legacy
+  alias jit) developer tooling, and Ed25519-signed live NVIDIA A100 receipts.
 keywords:
   - continual-learning
   - machine-unlearning
@@ -37,5 +37,5 @@ keywords:
   - orthogonal-cayley
   - differential-privacy
 license: Apache-2.0
-version: "10.3.1"
+version: "10.3.2"
 date-released: "2026-12-20"

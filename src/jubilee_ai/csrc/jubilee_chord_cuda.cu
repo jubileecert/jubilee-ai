@@ -132,8 +132,8 @@ __global__ void chord_hi8_ub_dp4a_kernel(
 
     if (lane == 0u) {
         uint8_t sx = shifts[warp_id];
-        int64_t ub = ((int64_t)acc << (sx + sq))
-                   + (((int64_t)sq_eq * (int64_t)sq_h2[warp_id]) << sx)
+        int64_t ub = ((int64_t)acc * (1LL << (sx + sq)))
+                   + ((int64_t)((uint64_t)sq_eq * (uint64_t)sq_h2[warp_id]) * (1LL << sx))
                    + ((int64_t)sq_q2 * (int64_t)sq_e2[warp_id]);
         out_ub[warp_id] = ub;
     }
@@ -340,6 +340,8 @@ struct ChordCudaCtx {
     uint32_t max_cands;
 };
 
+extern "C" void chord_cuda_destroy(void *vctx);
+
 extern "C" void *chord_cuda_create(
     const int8_t *h_hi8,
     const uint8_t *h_shifts,
@@ -350,24 +352,27 @@ extern "C" void *chord_cuda_create(
     uint32_t d,
     uint32_t max_cands
 ) {
-    ChordCudaCtx *ctx = new ChordCudaCtx();
+    if (!h_hi8 || !h_shifts || !h_sq_h2 || !h_sq_e2 || !h_x_i16 || n == 0u || d == 0u || max_cands == 0u) {
+        return nullptr;
+    }
+    ChordCudaCtx *ctx = new ChordCudaCtx{};
     ctx->n = n;
     ctx->d = d;
     ctx->max_cands = max_cands;
-    if (cudaMalloc(&ctx->d_hi8, (size_t)n * d * sizeof(int8_t)) != cudaSuccess) return nullptr;
-    if (cudaMalloc(&ctx->d_shifts, (size_t)n * sizeof(uint8_t)) != cudaSuccess) return nullptr;
-    if (cudaMalloc(&ctx->d_sq_h2, (size_t)n * sizeof(uint32_t)) != cudaSuccess) return nullptr;
-    if (cudaMalloc(&ctx->d_sq_e2, (size_t)n * sizeof(uint32_t)) != cudaSuccess) return nullptr;
-    if (cudaMalloc(&ctx->d_x_i16, (size_t)n * d * sizeof(int16_t)) != cudaSuccess) return nullptr;
-    if (cudaMalloc(&ctx->d_q_hi, (size_t)d * sizeof(int8_t)) != cudaSuccess) return nullptr;
-    if (cudaMalloc(&ctx->d_q_i16, (size_t)d * sizeof(int16_t)) != cudaSuccess) return nullptr;
-    if (cudaMalloc(&ctx->d_ubs, (size_t)n * sizeof(int64_t)) != cudaSuccess) return nullptr;
-    if (cudaMalloc(&ctx->d_blk_ub, 128u * sizeof(int64_t)) != cudaSuccess) return nullptr;
-    if (cudaMalloc(&ctx->d_blk_idx, 128u * sizeof(uint32_t)) != cudaSuccess) return nullptr;
-    if (cudaMalloc(&ctx->d_floor, sizeof(int64_t)) != cudaSuccess) return nullptr;
-    if (cudaMalloc(&ctx->d_surv_idx, (size_t)max_cands * sizeof(uint32_t)) != cudaSuccess) return nullptr;
-    if (cudaMalloc(&ctx->d_surv_sc, (size_t)max_cands * sizeof(int64_t)) != cudaSuccess) return nullptr;
-    if (cudaMalloc(&ctx->d_surv_cnt, sizeof(uint32_t)) != cudaSuccess) return nullptr;
+    if (cudaMalloc(&ctx->d_hi8, (size_t)n * d * sizeof(int8_t)) != cudaSuccess) { chord_cuda_destroy(ctx); return nullptr; }
+    if (cudaMalloc(&ctx->d_shifts, (size_t)n * sizeof(uint8_t)) != cudaSuccess) { chord_cuda_destroy(ctx); return nullptr; }
+    if (cudaMalloc(&ctx->d_sq_h2, (size_t)n * sizeof(uint32_t)) != cudaSuccess) { chord_cuda_destroy(ctx); return nullptr; }
+    if (cudaMalloc(&ctx->d_sq_e2, (size_t)n * sizeof(uint32_t)) != cudaSuccess) { chord_cuda_destroy(ctx); return nullptr; }
+    if (cudaMalloc(&ctx->d_x_i16, (size_t)n * d * sizeof(int16_t)) != cudaSuccess) { chord_cuda_destroy(ctx); return nullptr; }
+    if (cudaMalloc(&ctx->d_q_hi, (size_t)d * sizeof(int8_t)) != cudaSuccess) { chord_cuda_destroy(ctx); return nullptr; }
+    if (cudaMalloc(&ctx->d_q_i16, (size_t)d * sizeof(int16_t)) != cudaSuccess) { chord_cuda_destroy(ctx); return nullptr; }
+    if (cudaMalloc(&ctx->d_ubs, (size_t)n * sizeof(int64_t)) != cudaSuccess) { chord_cuda_destroy(ctx); return nullptr; }
+    if (cudaMalloc(&ctx->d_blk_ub, 128u * sizeof(int64_t)) != cudaSuccess) { chord_cuda_destroy(ctx); return nullptr; }
+    if (cudaMalloc(&ctx->d_blk_idx, 128u * sizeof(uint32_t)) != cudaSuccess) { chord_cuda_destroy(ctx); return nullptr; }
+    if (cudaMalloc(&ctx->d_floor, sizeof(int64_t)) != cudaSuccess) { chord_cuda_destroy(ctx); return nullptr; }
+    if (cudaMalloc(&ctx->d_surv_idx, (size_t)max_cands * sizeof(uint32_t)) != cudaSuccess) { chord_cuda_destroy(ctx); return nullptr; }
+    if (cudaMalloc(&ctx->d_surv_sc, (size_t)max_cands * sizeof(int64_t)) != cudaSuccess) { chord_cuda_destroy(ctx); return nullptr; }
+    if (cudaMalloc(&ctx->d_surv_cnt, sizeof(uint32_t)) != cudaSuccess) { chord_cuda_destroy(ctx); return nullptr; }
 
     cudaMemcpy(ctx->d_hi8, h_hi8, (size_t)n * d * sizeof(int8_t), cudaMemcpyHostToDevice);
     cudaMemcpy(ctx->d_shifts, h_shifts, (size_t)n * sizeof(uint8_t), cudaMemcpyHostToDevice);
@@ -393,6 +398,11 @@ extern "C" int chord_cuda_query_exact_topk(
 ) {
     ChordCudaCtx *ctx = reinterpret_cast<ChordCudaCtx *>(vctx);
     if (!ctx || !h_surv_idx || !h_surv_sc || !h_out_surv_cnt) return -1;
+    if (ctx->n == 0u) {
+        *h_out_surv_cnt = 0u;
+        if (h_out_floor) *h_out_floor = (int64_t)LLONG_MIN;
+        return 0;
+    }
     cudaMemcpyAsync(ctx->d_q_hi, h_q_hi, (size_t)ctx->d * sizeof(int8_t), cudaMemcpyHostToDevice, 0);
     cudaMemcpyAsync(ctx->d_q_i16, h_q_i16, (size_t)ctx->d * sizeof(int16_t), cudaMemcpyHostToDevice, 0);
     cudaMemsetAsync(ctx->d_surv_cnt, 0, sizeof(uint32_t), 0);
@@ -535,10 +545,10 @@ __global__ void chord_hi4_ub_dp4a_kernel(
     }
 
     if (lane == 0u) {
-        int32_t c4 = acc - (sum_q_hi << 3);
+        int32_t c4 = (int32_t)((int64_t)acc - (int64_t)sum_q_hi * 8LL);
         uint8_t s4 = shifts4[warp_id];
-        int64_t ub4 = ((int64_t)c4 << (s4 + sq))
-                    + (((int64_t)sq_eq * (int64_t)sq_h4[warp_id]) << s4)
+        int64_t ub4 = ((int64_t)c4 * (1LL << (s4 + sq)))
+                    + ((int64_t)((uint64_t)sq_eq * (uint64_t)sq_h4[warp_id]) * (1LL << s4))
                     + ((int64_t)sq_q2 * (int64_t)sq_e4[warp_id]);
         out_ub4[warp_id] = ub4;
     }
@@ -603,8 +613,8 @@ __global__ void chord_cascade_s2_hi8_kernel(
 
     if (lane == 0u) {
         uint8_t s8 = shifts8[row];
-        int64_t ub8 = ((int64_t)acc << (s8 + sq))
-                    + (((int64_t)sq_eq * (int64_t)sq_h8[row]) << s8)
+        int64_t ub8 = ((int64_t)acc * (1LL << (s8 + sq)))
+                    + ((int64_t)((uint64_t)sq_eq * (uint64_t)sq_h8[row]) * (1LL << s8))
                     + ((int64_t)sq_q2 * (int64_t)sq_e8[row]);
         if (ub8 >= *d_floor) {
             uint32_t pos = atomicAdd(s2_cnt, 1u);
@@ -728,8 +738,8 @@ __global__ void chord_cuda_build_scale_kernel(
         int q1 = (v1 + half4) >> s4;
         if (q0 > 7) q0 = 7; else if (q0 < -7) q0 = -7;
         if (q1 > 7) q1 = 7; else if (q1 < -7) q1 = -7;
-        int r0 = v0 - (q0 << s4);
-        int r1 = v1 - (q1 << s4);
+        int r0 = v0 - q0 * (1 << s4);
+        int r1 = v1 - q1 * (1 << s4);
         lh4 += (uint64_t)((int64_t)q0 * q0 + (int64_t)q1 * q1);
         le4 += (uint64_t)((int64_t)r0 * r0 + (int64_t)r1 * r1);
         p4[k] = (uint8_t)((uint8_t)(q0 + 8) | ((uint8_t)(q1 + 8) << 4));
@@ -772,7 +782,7 @@ __global__ void chord_cuda_build_scale_kernel(
         int v = (int)s_row[j];
         int qv = (v + half8) >> s8;
         if (qv > 127) qv = 127; else if (qv < -127) qv = -127;
-        int rv = v - (qv << s8);
+        int rv = v - qv * (1 << s8);
         lh8 += (uint64_t)((int64_t)qv * qv);
         le8 += (uint64_t)((int64_t)rv * rv);
         h8[j] = (int8_t)qv;
@@ -914,6 +924,8 @@ struct ChordCudaCascadeCtx {
     int hi4_only;
 };
 
+extern "C" void chord_cascade_destroy(void *vctx);
+
 extern "C" void *chord_cascade_create_from_seeds(
     const int16_t *h_seed_q15,
     uint32_t n_seed,
@@ -924,49 +936,43 @@ extern "C" void *chord_cascade_create_from_seeds(
     uint32_t max_s1,
     uint32_t max_s2
 ) {
-    if (!h_seed_q15 || n_seed == 0u || n_total == 0u || (d & 7u) != 0u || d > 1024u) return nullptr;
-    ChordCudaCascadeCtx *ctx = new ChordCudaCascadeCtx();
+    if (!h_seed_q15 || n_seed == 0u || n_total == 0u || (d & 7u) != 0u || d == 0u || d > 1024u || max_s1 == 0u || max_s2 == 0u) return nullptr;
+    ChordCudaCascadeCtx *ctx = new ChordCudaCascadeCtx{};
     ctx->n = n_total;
     ctx->cap_n = n_total;
     ctx->d = d;
     ctx->max_s1 = max_s1;
     ctx->max_s2 = max_s2;
     ctx->hi4_only = hi4_only;
-    ctx->d_hi8 = nullptr;
-    ctx->d_shifts8 = nullptr;
-    ctx->d_sq_h8 = nullptr;
-    ctx->d_sq_e8 = nullptr;
-    ctx->d_x_i16 = nullptr;
-    ctx->d_row_ids = nullptr;
 
-    if (cudaMalloc(&ctx->d_hi4, (size_t)n_total * (size_t)(d >> 1)) != cudaSuccess) return nullptr;
-    if (cudaMalloc(&ctx->d_shifts4, (size_t)n_total) != cudaSuccess) return nullptr;
-    if (cudaMalloc(&ctx->d_sq_h4, (size_t)n_total * sizeof(uint32_t)) != cudaSuccess) return nullptr;
-    if (cudaMalloc(&ctx->d_sq_e4, (size_t)n_total * sizeof(uint32_t)) != cudaSuccess) return nullptr;
-    if (cudaMalloc(&ctx->d_ubs4, (size_t)n_total * sizeof(int64_t)) != cudaSuccess) return nullptr;
-    if (cudaMalloc(&ctx->d_q_hi, (size_t)d) != cudaSuccess) return nullptr;
-    if (cudaMalloc(&ctx->d_q_i16, (size_t)d * sizeof(int16_t)) != cudaSuccess) return nullptr;
-    if (cudaMalloc(&ctx->d_blk_ub, 128u * sizeof(int64_t)) != cudaSuccess) return nullptr;
-    if (cudaMalloc(&ctx->d_blk_idx, 128u * sizeof(uint32_t)) != cudaSuccess) return nullptr;
-    if (cudaMalloc(&ctx->d_floor, sizeof(int64_t)) != cudaSuccess) return nullptr;
-    if (cudaMalloc(&ctx->d_s1_idx, (size_t)max_s1 * sizeof(uint32_t)) != cudaSuccess) return nullptr;
-    if (cudaMalloc(&ctx->d_s1_cnt, sizeof(uint32_t)) != cudaSuccess) return nullptr;
-    if (cudaMalloc(&ctx->d_s2_idx, (size_t)max_s2 * sizeof(uint32_t)) != cudaSuccess) return nullptr;
-    if (cudaMalloc(&ctx->d_s2_cnt, sizeof(uint32_t)) != cudaSuccess) return nullptr;
-    if (cudaMalloc(&ctx->d_s2_sc, (size_t)max_s2 * sizeof(int64_t)) != cudaSuccess) return nullptr;
-    if (cudaMalloc(&ctx->d_s2_ids, (size_t)max_s2 * sizeof(uint64_t)) != cudaSuccess) return nullptr;
+    if (cudaMalloc(&ctx->d_hi4, (size_t)n_total * (size_t)(d >> 1)) != cudaSuccess) { chord_cascade_destroy(ctx); return nullptr; }
+    if (cudaMalloc(&ctx->d_shifts4, (size_t)n_total) != cudaSuccess) { chord_cascade_destroy(ctx); return nullptr; }
+    if (cudaMalloc(&ctx->d_sq_h4, (size_t)n_total * sizeof(uint32_t)) != cudaSuccess) { chord_cascade_destroy(ctx); return nullptr; }
+    if (cudaMalloc(&ctx->d_sq_e4, (size_t)n_total * sizeof(uint32_t)) != cudaSuccess) { chord_cascade_destroy(ctx); return nullptr; }
+    if (cudaMalloc(&ctx->d_ubs4, (size_t)n_total * sizeof(int64_t)) != cudaSuccess) { chord_cascade_destroy(ctx); return nullptr; }
+    if (cudaMalloc(&ctx->d_q_hi, (size_t)d) != cudaSuccess) { chord_cascade_destroy(ctx); return nullptr; }
+    if (cudaMalloc(&ctx->d_q_i16, (size_t)d * sizeof(int16_t)) != cudaSuccess) { chord_cascade_destroy(ctx); return nullptr; }
+    if (cudaMalloc(&ctx->d_blk_ub, 128u * sizeof(int64_t)) != cudaSuccess) { chord_cascade_destroy(ctx); return nullptr; }
+    if (cudaMalloc(&ctx->d_blk_idx, 128u * sizeof(uint32_t)) != cudaSuccess) { chord_cascade_destroy(ctx); return nullptr; }
+    if (cudaMalloc(&ctx->d_floor, sizeof(int64_t)) != cudaSuccess) { chord_cascade_destroy(ctx); return nullptr; }
+    if (cudaMalloc(&ctx->d_s1_idx, (size_t)max_s1 * sizeof(uint32_t)) != cudaSuccess) { chord_cascade_destroy(ctx); return nullptr; }
+    if (cudaMalloc(&ctx->d_s1_cnt, sizeof(uint32_t)) != cudaSuccess) { chord_cascade_destroy(ctx); return nullptr; }
+    if (cudaMalloc(&ctx->d_s2_idx, (size_t)max_s2 * sizeof(uint32_t)) != cudaSuccess) { chord_cascade_destroy(ctx); return nullptr; }
+    if (cudaMalloc(&ctx->d_s2_cnt, sizeof(uint32_t)) != cudaSuccess) { chord_cascade_destroy(ctx); return nullptr; }
+    if (cudaMalloc(&ctx->d_s2_sc, (size_t)max_s2 * sizeof(int64_t)) != cudaSuccess) { chord_cascade_destroy(ctx); return nullptr; }
+    if (cudaMalloc(&ctx->d_s2_ids, (size_t)max_s2 * sizeof(uint64_t)) != cudaSuccess) { chord_cascade_destroy(ctx); return nullptr; }
 
     if (!hi4_only) {
-        if (cudaMalloc(&ctx->d_hi8, (size_t)n_total * (size_t)d) != cudaSuccess) return nullptr;
-        if (cudaMalloc(&ctx->d_shifts8, (size_t)n_total) != cudaSuccess) return nullptr;
-        if (cudaMalloc(&ctx->d_sq_h8, (size_t)n_total * sizeof(uint32_t)) != cudaSuccess) return nullptr;
-        if (cudaMalloc(&ctx->d_sq_e8, (size_t)n_total * sizeof(uint32_t)) != cudaSuccess) return nullptr;
-        if (cudaMalloc(&ctx->d_x_i16, (size_t)n_total * (size_t)d * sizeof(int16_t)) != cudaSuccess) return nullptr;
-        if (cudaMalloc(&ctx->d_row_ids, (size_t)n_total * sizeof(uint64_t)) != cudaSuccess) return nullptr;
+        if (cudaMalloc(&ctx->d_hi8, (size_t)n_total * (size_t)d) != cudaSuccess) { chord_cascade_destroy(ctx); return nullptr; }
+        if (cudaMalloc(&ctx->d_shifts8, (size_t)n_total) != cudaSuccess) { chord_cascade_destroy(ctx); return nullptr; }
+        if (cudaMalloc(&ctx->d_sq_h8, (size_t)n_total * sizeof(uint32_t)) != cudaSuccess) { chord_cascade_destroy(ctx); return nullptr; }
+        if (cudaMalloc(&ctx->d_sq_e8, (size_t)n_total * sizeof(uint32_t)) != cudaSuccess) { chord_cascade_destroy(ctx); return nullptr; }
+        if (cudaMalloc(&ctx->d_x_i16, (size_t)n_total * (size_t)d * sizeof(int16_t)) != cudaSuccess) { chord_cascade_destroy(ctx); return nullptr; }
+        if (cudaMalloc(&ctx->d_row_ids, (size_t)n_total * sizeof(uint64_t)) != cudaSuccess) { chord_cascade_destroy(ctx); return nullptr; }
     }
 
     int16_t *d_seeds = nullptr;
-    if (cudaMalloc(&d_seeds, (size_t)n_seed * (size_t)d * sizeof(int16_t)) != cudaSuccess) return nullptr;
+    if (cudaMalloc(&d_seeds, (size_t)n_seed * (size_t)d * sizeof(int16_t)) != cudaSuccess) { chord_cascade_destroy(ctx); return nullptr; }
     cudaMemcpy(d_seeds, h_seed_q15, (size_t)n_seed * (size_t)d * sizeof(int16_t), cudaMemcpyHostToDevice);
 
     /* Launch in chunks of up to 2,000,000 blocks to stay well below gridDim.x limits */
@@ -994,6 +1000,7 @@ __global__ void chord_init_row_ids_kernel(uint64_t *d_row_ids, uint32_t n) {
 extern "C" int chord_cascade_init_ids(void *vctx) {
     ChordCudaCascadeCtx *ctx = reinterpret_cast<ChordCudaCascadeCtx *>(vctx);
     if (!ctx || !ctx->d_row_ids) return -1;
+    if (ctx->n == 0u) return 0;
     uint32_t grid = (ctx->n + 255u) / 256u;
     chord_init_row_ids_kernel<<<grid, 256>>>(ctx->d_row_ids, ctx->n);
     return cudaDeviceSynchronize() == cudaSuccess ? 0 : -2;
@@ -1020,6 +1027,11 @@ extern "C" int chord_cascade_query_exact(
 ) {
     ChordCudaCascadeCtx *ctx = reinterpret_cast<ChordCudaCascadeCtx *>(vctx);
     if (!ctx || !h_out_s1_cnt || !h_out_s2_cnt) return -1;
+    if (ctx->n == 0u) {
+        *h_out_s1_cnt = 0u;
+        *h_out_s2_cnt = 0u;
+        return 0;
+    }
 
     cudaMemcpyAsync(ctx->d_q_hi, h_q_hi, (size_t)ctx->d, cudaMemcpyHostToDevice, 0);
     cudaMemcpyAsync(ctx->d_q_i16, h_q_i16, (size_t)ctx->d * sizeof(int16_t), cudaMemcpyHostToDevice, 0);
@@ -1124,6 +1136,10 @@ extern "C" int chord_cascade_query_hi8_direct(
 ) {
     ChordCudaCascadeCtx *ctx = reinterpret_cast<ChordCudaCascadeCtx *>(vctx);
     if (!ctx || ctx->hi4_only || !ctx->d_hi8 || !h_out_ids || !h_out_sc || !h_out_surv_cnt) return -1;
+    if (ctx->n == 0u) {
+        *h_out_surv_cnt = 0u;
+        return 0;
+    }
 
     cudaMemcpyAsync(ctx->d_q_hi, h_q_hi, (size_t)ctx->d, cudaMemcpyHostToDevice, 0);
     cudaMemcpyAsync(ctx->d_q_i16, h_q_i16, (size_t)ctx->d * sizeof(int16_t), cudaMemcpyHostToDevice, 0);
@@ -1186,6 +1202,7 @@ extern "C" int chord_cascade_hot_excise_swaps(
 ) {
     ChordCudaCascadeCtx *ctx = reinterpret_cast<ChordCudaCascadeCtx *>(vctx);
     if (!ctx || total_excised > ctx->n) return -1;
+    if (n_swaps > 0u && (!h_dst_slots || !h_src_slots)) return -1;
     if (n_swaps > 0u) {
         uint32_t *d_dst = nullptr, *d_src = nullptr;
         if (cudaMalloc(&d_dst, (size_t)n_swaps * sizeof(uint32_t)) != cudaSuccess) return -2;
@@ -1207,10 +1224,17 @@ extern "C" int chord_cascade_hot_excise_swaps(
     uint32_t new_n = old_n - total_excised;
     ctx->n = new_n;
 
-    /* Physical VRAM zero-wipe of excised tail slots [new_n, old_n) */
+    /* Physical VRAM zero-wipe of ALL excised tail payload AND metadata slots [new_n, old_n) */
     if (total_excised > 0u) {
         cudaMemsetAsync(ctx->d_hi4 + (size_t)new_n * (size_t)(ctx->d >> 1), 0, (size_t)total_excised * (size_t)(ctx->d >> 1), 0);
+        cudaMemsetAsync(ctx->d_shifts4 + new_n, 0, (size_t)total_excised * sizeof(uint8_t), 0);
+        cudaMemsetAsync(ctx->d_sq_h4 + new_n, 0, (size_t)total_excised * sizeof(uint32_t), 0);
+        cudaMemsetAsync(ctx->d_sq_e4 + new_n, 0, (size_t)total_excised * sizeof(uint32_t), 0);
+        if (ctx->d_ubs4) cudaMemsetAsync(ctx->d_ubs4 + new_n, 0, (size_t)total_excised * sizeof(int64_t), 0);
         if (ctx->d_hi8) cudaMemsetAsync(ctx->d_hi8 + (size_t)new_n * (size_t)ctx->d, 0, (size_t)total_excised * (size_t)ctx->d, 0);
+        if (ctx->d_shifts8) cudaMemsetAsync(ctx->d_shifts8 + new_n, 0, (size_t)total_excised * sizeof(uint8_t), 0);
+        if (ctx->d_sq_h8) cudaMemsetAsync(ctx->d_sq_h8 + new_n, 0, (size_t)total_excised * sizeof(uint32_t), 0);
+        if (ctx->d_sq_e8) cudaMemsetAsync(ctx->d_sq_e8 + new_n, 0, (size_t)total_excised * sizeof(uint32_t), 0);
         if (ctx->d_x_i16) cudaMemsetAsync(ctx->d_x_i16 + (size_t)new_n * (size_t)ctx->d, 0, (size_t)total_excised * (size_t)ctx->d * sizeof(int16_t), 0);
         if (ctx->d_row_ids) cudaMemsetAsync(ctx->d_row_ids + new_n, 0, (size_t)total_excised * sizeof(uint64_t), 0);
     }
@@ -1226,6 +1250,7 @@ extern "C" int chord_cascade_bruteforce_exact_scores(
 ) {
     ChordCudaCascadeCtx *ctx = reinterpret_cast<ChordCudaCascadeCtx *>(vctx);
     if (!ctx || !ctx->d_x_i16 || !h_out_all_scores) return -1;
+    if (ctx->n == 0u) return 0;
     cudaMemcpy(ctx->d_q_i16, h_q_i16, (size_t)ctx->d * sizeof(int16_t), cudaMemcpyHostToDevice);
     uint32_t row_chunk = 8000000u;
     for (uint32_t off = 0u; off < ctx->n; off += row_chunk) {

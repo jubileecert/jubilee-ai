@@ -397,7 +397,8 @@ class TestBreaker09ForkKVKleisliHardening(unittest.TestCase):
         self.assertEqual(cllm3.kv_sessions["sg"]["kv_cache"].token_ids.tolist(), c_toks.tolist())
         self.assertEqual(cllm3.kv_sessions["sg"]["kv_cache"].sha256(), ForkKVCache(layers=kv_c, token_ids=c_toks.copy()).sha256())
 
-        # 4. Lifecycle: consolidate_to_class_w reconciles, learn_skill invalidates, post-unlearn register rejects
+        # 4. Lifecycle: graduate_from_revocable=True fails closed (no silent deletion), unlearn reconciles,
+        #    learn_skill invalidates, post-unlearn register rejects
         cllm4 = ContinualLLM.create_offline_demo(seed=42)
         tr = [
             ("Review: fantastic battery life crisp screen", " Positive"),
@@ -409,7 +410,11 @@ class TestBreaker09ForkKVKleisliHardening(unittest.TestCase):
         cllm4.register_kv_session("s_g", ForkKVCache(layers=kv3, token_ids=toks.copy()), active_skills_by_pos=[("sk_g",)] * 6, step_forward_fn=step_base)
         _, cp = cllm4.consolidation_payload_digest(["sk_g"], graduate_from_revocable=True)
         ct = cllm4.root_credential.issue_consent_token("consolidate_to_class_w", cp)
-        cllm4.consolidate_to_class_w(["sk_g"], consent_token=ct, graduate_from_revocable=True)
+        with self.assertRaises(NotImplementedError):
+            cllm4.consolidate_to_class_w(["sk_g"], consent_token=ct, graduate_from_revocable=True)
+        # Active skill MUST remain enrolled (never silently excised!)
+        self.assertIn("sk_g", cllm4.heads)
+        cllm4.unlearn_skill("sk_g")
         self.assertEqual(cllm4.kv_sessions["s_g"]["last_replayed_boundary"], 0)
         cllm4.learn_skill("sk_safe", tr, tr, lane="safety")
         self.assertEqual(len(cllm4.kv_sessions), 0)

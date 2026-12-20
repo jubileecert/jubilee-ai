@@ -398,30 +398,15 @@ def load_native_chord_lib(compiler: Optional[str] = None) -> Optional[ctypes.CDL
             _NATIVE_CHORD_CACHE[cache_key] = None
             return None
 
-        suffix = ".dll" if os.name == "nt" else ".so"
-        src_hash = hashlib.sha256(c_src.read_bytes()).hexdigest()[:16]
-        out_dir = Path(tempfile.gettempdir()) / "jubilee_ai_native_cache"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        lib_path = out_dir / f"jubilee_chord_{src_hash}_{os.getpid()}{suffix}"
+        from .splice_radix import _compile_and_verify_native_shared_lib
 
-        compiled = False
-        for cc in cc_candidates:
-            for extra_flags in (["-march=native", "-fopenmp"], ["-march=native"], []):
-                cmd = [cc, "-std=c99", "-O3", *extra_flags, "-shared"]
-                if os.name != "nt":
-                    cmd.append("-fPIC")
-                cmd.extend([str(c_src), "-o", str(lib_path)])
-                try:
-                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
-                except OSError:
-                    continue
-                if proc.returncode == 0 and lib_path.is_file():
-                    compiled = True
-                    break
-            if compiled:
-                break
-
-        if not compiled:
+        lib_path = _compile_and_verify_native_shared_lib(
+            c_src,
+            "jubilee_chord",
+            cc_candidates,
+            (["-march=native", "-fopenmp"], ["-march=native"], []),
+        )
+        if lib_path is None:
             _NATIVE_CHORD_CACHE[cache_key] = None
             return None
 

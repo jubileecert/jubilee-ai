@@ -495,22 +495,25 @@ theorem recovered_tip_exact {α : Type} (dom : Nat) (hash : α → Nat)
         simp [pass.1, pass.2, ok.1, ok.2]
       · contradiction
 
-/-- Only binding at the committed payload among accepted candidates is needed. -/
-theorem recover_committed_only {α : Type} (dom : Nat) (hash : α → Nat)
+/-- Constructive collision extraction for HWM commit-tip recovery (zero global hash-injectivity
+    assumption): any recovered image `s` either equals the committed image `c`, or explicitly
+    exhibits a colliding payload pair `s.payload ≠ c.payload ∧ hash s.payload = hash c.payload`. -/
+theorem recover_committed_or_collision {α : Type} [DecidableEq α] (dom : Nat) (hash : α → Nat)
     (d : HWMDiskState α) (c s : WALImage α) (hc : c.validDigest = true)
-    (binding : ∀ x, hash x = hash c.payload → x = c.payload)
     (h : recoverAtomicHWM dom hash (some (tipOf dom hash c)) d = some s) :
-    s = c := by
+    s = c ∨ (s.payload ≠ c.payload ∧ hash s.payload = hash c.payload) := by
   obtain ⟨hs, ht, _⟩ := recovered_tip_exact _ _ _ _ _ h
   simp [tipOf] at ht
-  have he := binding s.payload ht.2.symm
-  rcases s with ⟨se, sp, sv⟩
-  rcases c with ⟨ce, cp, cv⟩
-  change sp = cp at he
-  have e : ce = se := ht.1
-  change sv = true at hs
-  change cv = true at hc
-  rw [e, he, hs, hc]
+  by_cases he : s.payload = c.payload
+  · left
+    rcases s with ⟨se, sp, sv⟩
+    rcases c with ⟨ce, cp, cv⟩
+    change sp = cp at he
+    have e : ce = se := ht.1
+    change sv = true at hs
+    change cv = true at hc
+    rw [e, he, hs, hc]
+  · exact Or.inr ⟨he, ht.2.symm⟩
 
 theorem corrupt_state_stale_wal_rollback_impossible {α : Type}
     (stateBin : Option (WALImage α)) (w : WALFrame α) (t : CommitTip)
@@ -796,7 +799,7 @@ theorem quarantined_skill_never_consolidated_same_cycle (q t : List Nat) (sid : 
 #print axioms symL1Ok_implies_abs_sum_le
 #print axioms corrupt_state_stale_wal_rollback_impossible
 #print axioms recovered_tip_exact
-#print axioms recover_committed_only
+#print axioms recover_committed_or_collision
 #print axioms stale_valid_snapshot_rejected
 #print axioms missing_anchor_rejected
 #print axioms hwm_crash_dichotomy_exact

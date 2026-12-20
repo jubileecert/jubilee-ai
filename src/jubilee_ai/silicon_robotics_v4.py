@@ -1,5 +1,10 @@
-"""Jubilee AI v4.0 — GPU 294-Bit Tile Certificates, 26-Bit ExactBnB Native Gate,
+"""[ANALYTICAL_REFERENCE_MODEL — NOT PRODUCTION HARDWARE/RUNTIME]
+
+Jubilee AI v4.0 — Analytical Reference Model for GPU 294-Bit Tile Schedules, 26-Bit ExactBnB Native Gate,
 Integer Actuator Hold Law, Non-Refundable Passivity Tank & Last Physical Latch Revocation.
+
+Scope notice: Pure-Python analytical/toy reference model mirroring the formally verified Lean 4.36.0
+theorems below; this module does NOT drive production GPU hardware or physical robotics actuators.
 
 Pure NumPy + standard library (zero `assert` statements).
 Directly mirrors the formally verified Lean 4.36.0 theorems in:
@@ -71,7 +76,7 @@ def verify_checked_tile_graph_294(
         return TileGraph294Certificate(nl, wb, 2, 2, cr, False, "requires >= 2 affine plans and >= 2 fences")
     if rpe < cr:
         return TileGraph294Certificate(nl, wb, 2, 2, cr, False, "insufficient record probes for N corruptible records")
-    return TileGraph294Certificate(nl, wb, 2, 2, cr, True, "CERTIFIED_294BIT_GPU_SCHEDULE")
+    return TileGraph294Certificate(nl, wb, 2, 2, cr, True, "ANALYTICAL_294BIT_WIRE_SCHEDULE_MODEL")
 
 
 # ============================================================================

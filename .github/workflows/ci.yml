@@ -41,19 +41,43 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install minimal runtime & packaging tools
+      - name: Install system C99 compiler (clang) & minimal Python runtime/packaging tools
         run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends clang
+          clang --version
           python -m pip install --upgrade pip
           python -m pip install "numpy>=1.24.0" "build>=1.2.2" "twine>=6.1.0" "tomli>=2.0.1; python_version < '3.11'"
 
-      - name: Run full offline unit & contract test suite (normal and python -O)
+      - name: Run full offline unit & contract test suite (normal and python -O, requiring native C99)
         working-directory: ${{ steps.pkg.outputs.dir }}
         env:
           PYTHONPATH: src
           PYTHONDONTWRITEBYTECODE: "1"
+          JUBILEE_REQUIRE_NATIVE_C99: "1"
         run: |
           python -B -m unittest discover -s tests -v
           python -B -O -m unittest discover -s tests -v
+
+      - name: Unconditional native C99 verification (argus, splice dual-tree, chord, d03_native)
+        working-directory: ${{ steps.pkg.outputs.dir }}
+        env:
+          PYTHONPATH: src
+          PYTHONDONTWRITEBYTECODE: "1"
+          JUBILEE_REQUIRE_NATIVE_C99: "1"
+        run: |
+          python -B -O -m unittest \
+            tests/test_v10_2_argus_integer_retrieval.py \
+            tests/test_v10_2_sparse_rba.py \
+            tests/test_v10_2_chord_and_ghost_rank.py \
+            tests/test_v10_3_2_security_and_hardening_regressions.py -v
+          python -B -O -c "
+          import jubilee_ai.splice_radix as sr, jubilee_ai.chord_index as ch
+          if sr.load_native_splice_lib() is None:
+              raise SystemExit('FATAL: native C99 jubilee_splice.c failed to load')
+          if ch.load_native_chord_lib() is None:
+              raise SystemExit('FATAL: native C99 jubilee_chord.c failed to load')
+          print('NATIVE_C99_LIBRARIES_VERIFIED_OK')
+          "
 
       - name: Run CLI offline verification and fail-closed NEG_01..NEG_08 auditor
         working-directory: ${{ steps.pkg.outputs.dir }}
@@ -64,9 +88,14 @@ jobs:
           CI_TMP="$(mktemp -d)"
           trap 'rm -rf "$CI_TMP"' EXIT
           python -B -m jubilee_ai.cli audit
+          python -B -m jubilee_ai.cli planetary-audit
           python -B -m jubilee_ai.cli verify --seed 42 --out "$CI_TMP/verify.json" --manifest-out "$CI_TMP/manifest.json"
-          # Omitting external --manifest MUST fail closed with NEG_01 even when valid key is supplied!
-          NEG_OUT="$(JUBILEE_CI_VERIFY_SEED='jubilee_ai_verify_42' python -B -m jubilee_ai.cli audit --receipt "$CI_TMP/verify.json" --root-seed-env JUBILEE_CI_VERIFY_SEED --require-signature || true)"
+          # Omitting external --manifest MUST fail closed with exit code 1 and NEG_01 even when valid key is supplied!
+          set +e
+          NEG_OUT="$(JUBILEE_CI_VERIFY_SEED='jubilee_ai_verify_42' python -B -m jubilee_ai.cli audit --receipt "$CI_TMP/verify.json" --root-seed-env JUBILEE_CI_VERIFY_SEED --require-signature)"
+          NEG_RC=$?
+          set -e
+          test "$NEG_RC" -eq 1
           python -B -c "import json, sys; d = json.loads(sys.argv[1]); ok = (d.get('verdict') == 'REJECT_ABSTAIN' and 'NEG_01_MANIFEST_SHA_MISMATCH' in d.get('reason_codes', [])); sys.exit(0 if ok else 1)" "$NEG_OUT"
           # Positive source audit via --root-seed-env (never argv secret!) AND offline asymmetric --public-key-hex
           JUBILEE_CI_VERIFY_SEED="jubilee_ai_verify_42" python -B -m jubilee_ai.cli audit --receipt "$CI_TMP/verify.json" --manifest "$CI_TMP/manifest.json" --root-seed-env JUBILEE_CI_VERIFY_SEED --require-signature

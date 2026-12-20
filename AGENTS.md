@@ -1,15 +1,15 @@
-# AGENTS.md — Jubilee AI (`jubilee_ai` v10.0.0)
+# AGENTS.md — Jubilee AI (`jubilee_ai` v10.3.2)
 
-Repository instructions for autonomous coding agents working in `jubilee-ai` (`v10.0.0` — *Operation Planetary Scale*). Follow these commands, invariants, and verification gates strictly before declaring any change complete.
+Repository instructions for autonomous coding agents working in `jubilee-ai` (`v10.3.2` — *Operation Planetary Scale & Exact-Integer Continual Memory Stack*). Follow these commands, invariants, and verification gates strictly before declaring any change complete.
 
 ---
 
 ## 1. Project Overview
 
-**Jubilee (`jubilee_ai` v10.0.0)** is an Apache-2.0-licensed (see `LICENSE` + `NOTICE`; NIV® Scripture quotations and both Smeeple logo images excluded), formally verified continual learning engine built on the **Two-World Interface Calculus (`D_audit ->> D_serve`)**, **6 Frontier Tracks**, the **Maxwell Unification Kernel (`MW-1..MW-6` + `MW-E5`)**, the **5 `v2.0` Frontier Expansions**, the **`v3.0` Minimax Completeness (`Upper == Lower`) + Four Continual-Learning Pillars + Security/Capstone Spine**, **`v4.0` Operation Creative Frontier**, **`v5.0` Operation Complete Horizon**, **`v5.1` Executable Lean SHA-256 `ExecWitness` + Consented Epoch Evolution**, **`v5.2` `OP77-R3` (`77/77`) Hardening + `P1` Conflict Arbitration + `P4` Triton SGMV/RNE**, **`v6.0` Operation Final Horizon (`6/6` Live A100 PASS)**, **`v7.0` Operation Open-World Cognition (`6/6` Live A100 PASS)**, **`v8.0` Operation Omega Optimality (`5/5` Live A100 PASS)**, **`v9.0` Operation Frontier Drop-In (`5/5` Live A100 PASS)**, and **`v10.0` Operation Planetary Scale (`V10CrownCores`, `V10D01..V10D10`, `JubileeV10PlanetaryScaleCapstone.lean` + 3 pure-NumPy planetary engines, `5/5` Live A100 PASS)**.
+**Jubilee (`jubilee_ai` v10.3.2)** is an Apache-2.0-licensed (see `LICENSE` + `NOTICE`; NIV® Scripture quotations and both Smeeple logo images excluded), formally verified **frozen-backbone modular adapter and exact-integer continual memory engine** built on the **Two-World Interface Calculus (`D_audit ->> D_serve`)**, **6 Frontier Tracks**, the **Maxwell Unification Kernel (`MW-1..MW-6` + `MW-E5`)**, the **5 `v2.0` Frontier Expansions**, the **`v3.0` Minimax Completeness (`Upper == Lower`) + Four Continual-Learning Pillars + Security/Capstone Spine**, **`v4.0` Operation Creative Frontier**, **`v5.0` Operation Complete Horizon**, **`v5.1` Executable Lean SHA-256 `ExecWitness` + Consented Epoch Evolution**, **`v5.2` `OP77-R3` (`77/77`) Hardening + `P1` Conflict Arbitration + `P4` Triton SGMV/RNE**, **`v6.0` Operation Final Horizon (`6/6` Live A100 PASS)**, **`v7.0` Operation Open-World Cognition (`6/6` Live A100 PASS)**, **`v8.0` Operation Omega Optimality (`5/5` Live A100 PASS)**, **`v9.0` Operation Frontier Drop-In (`5/5` Live A100 PASS)**, **`v10.0` Operation Planetary Scale (`V10CrownCores`, `V10D01..V10D10`, `JubileeV10PlanetaryScaleCapstone.lean` + 3 pure-NumPy planetary engines, `5/5` Live A100 PASS)**, and the **`v10.2`–`v10.3.2` Exact-Integer Continual Memory Stack (`D01`–`D06`: `ARGUS`, `CHORD`, `GhostRank`, `RBA`, `SPLICE × PORTICO`)**.
 
-- **Pure-NumPy Core:** All `667` public exports across `63` modules in `src/jubilee_ai/` MUST import and resolve with **only `numpy>=1.24.0` + Python stdlib** (Python `3.10–3.14`; Python `3.10` release-hygiene tests additionally use `tomli>=2.0.1` via `[dev]`). Keep `torch`, `transformers`, `sentence-transformers`, `triton`, and `nvidia-ml-py` strictly lazy-imported inside functions/methods behind optional `[hf]` / `[cuda]` extras.
-- **Formal Proofs:** 277 canonical Lean 4.36.0 modules (`11,298` public / `11,933` total theorems/lemmas; `150` zero-Mathlib standalone = `149` pure `Init` + `1` `Std`, plus `121` Mathlib; plus `research/` = **`11,300` public / `11,935` total across `275` repo `.lean` files**) with zero `sorry`, zero custom `axiom`, zero `native_decide`, and zero `implemented_by`.
+- **Pure-NumPy Core:** All `781` public exports across `69` modules in `src/jubilee_ai/` MUST import and resolve with **only `numpy>=1.24.0` + Python stdlib** (Python `3.10–3.14`; Python `3.10` release-hygiene tests additionally use `tomli>=2.0.1` via `[dev]`). Keep `torch`, `transformers`, `sentence-transformers`, `triton`, and `nvidia-ml-py` strictly lazy-imported inside functions/methods behind optional `[hf]` / `[cuda]` extras. Six modules (`silicon_robotics_v4.py`, `obstruction_gates_v4.py`, `deep_growth_and_sensing_v4.py`, `causal_unlearning_v4.py`, `stigmergic_multihop_v6.py`, `frontier_arch_silicon_v9.py`) are explicitly marked `[ANALYTICAL_REFERENCE_MODEL — NOT PRODUCTION HARDWARE/RUNTIME]`.
+- **Formal Proofs:** 277 canonical Lean 4.36.0 modules (`11,299` public / `11,934` total theorems/lemmas; `156` zero-Mathlib standalone = `155` pure `Init` + `1` `Std`, plus `121` Mathlib; plus `4` `research/` modules = **`11,415` public / `12,050` total across `281` repo `.lean` files**) with zero `sorry`, zero custom `axiom`, zero `native_decide`, and zero `implemented_by`.
 - **Legacy Alias Isolation:** `src/cathedral_cl/` is a source-checkout compatibility alias and MUST remain excluded from PyPI wheels (`pyproject.toml` `[tool.setuptools.packages.find]`).
 
 ---
@@ -39,8 +39,9 @@ Repository instructions for autonomous coding agents working in `jubilee-ai` (`v
 | `src/jubilee_ai/omega_optimality_v8.py` | `v8.0.0` *Operation Omega Optimality* (`SegmentMonoidUndoTree`, `audit_lowdin_vs_qr_optimality`, `construct_width3_lattice12_column`, `ChernoffWaldConstantOneRouter`, `ShiryayevRobertsCUSUMDetector`, `ExactORBellmanBlamePlanner` `OPT(200,2)=15`, `TwoWallDelayedPlant`/`DiscreteDelayedPlant` converse razor witnesses, `certify_omega_pareto_frontier`, `OmegaCanonicalLedger`) |
 | `src/jubilee_ai/frontier_serving_v9.py`, `frontier_arch_silicon_v9.py`, `frontier_lifecycle_cot_v9.py`, `frontier_scale_api_v9.py` | `v9.0.0` *Operation Frontier Drop-In* (Domains F1–F7) |
 | `src/jubilee_ai/planetary_privacy_v10.py`, `planetary_storage_routing_v10.py`, `planetary_generations_v10.py` | `v10.0.0` *Operation Planetary Scale* (`CT1–CT5` + Open Frontiers `V10-D01..V10-D10`: `PrecisionBandedAccrualMechanism`, `RankOneToeplitzJoinLeaveMechanism`, `DiscreteGaussianScaleCalibrator`, `CrossColumnRobustPrivatePool`, `SovereignVsCommonsGate`; `OmittedSiblingBlockAnchorStore`, `TernaryDifferenceCohortTree`, `CanonicalCoveringZeroFNRouter`, `ConeColdWatermarkReplica`, `BalancedTradeClosureAuditor`; `FractionalCoverGenerationalFirewall`, `LinearPortGenerationTransporter`, `CompilationFeasibilityCertifier`) |
-| `lean/` + `LemmaCPlusVerified.lean` | 277 canonical Lean 4.36.0 proof modules (`150` zero-Mathlib standalone = `149` pure `Init` + `1` `Std`, incl. `JubileeV10PlanetaryScaleCapstone.lean`, `V10CrownCores.lean`, `V10D01..D06`, `V10D08..D10`, `JubileeV9FrontierDropInCapstone.lean`, `V9M01..V9M42`, `JubileeOmegaParetoTheorem.lean`, `V8M01..V8M36`, `JubileeV7Capstone.lean`..`JubileeV1Capstone.lean`, `JubileeUnificationM1M5.lean`, `JubileeCrossProofVerified.lean`, plus `121` Mathlib-backed modules incl. `V10D07GaussianDPCalculus.lean` & `JubileeAnalyticFoundationsVerified.lean`; full list in `PROOFS_INDEX.md`) |
-| `tests/` | Offline unit, contract, `MW-E4`/`MW-E5`, `M1–M5` unification, 7-Law Algebraic Armor, `v2.0–v10.0` hardening, Sprint-5 mutation gates, Sprint-7 dual-frontier gate, and 15-Breaker (`B01`–`B15`) red-team regression tests across 51 modules (`299` tests) |
+| `src/jubilee_ai/integer_retrieval.py`, `chord_index.py`, `ghost_rank.py`, `sparse_rba.py`, `splice_radix.py`, `portico_cell.py` + `csrc/*.{c,h,cu}` | `v10.2`–`v10.3.2` Exact-Integer Continual Memory Stack (`ARGUS`, `CHORD`, `GhostRank`, `RBA`, `SPLICE × PORTICO` with freestanding C99/CUDA kernels & private `0o700` SHA-256-verified native library loading) |
+| `lean/` + `LemmaCPlusVerified.lean` | 277 canonical Lean 4.36.0 proof modules (`156` zero-Mathlib standalone = `155` pure `Init` + `1` `Std`, incl. `JubileeChordD01..JubileePorticoD06`, `JubileeV10PlanetaryScaleCapstone.lean`, `V10CrownCores.lean`, `V10D01..D06`, `V10D08..D10`, `JubileeV9FrontierDropInCapstone.lean`, `V9M01..V9M42`, `JubileeOmegaParetoTheorem.lean`, `V8M01..V8M36`, `JubileeV7Capstone.lean`..`JubileeV1Capstone.lean`, `JubileeUnificationM1M5.lean`, `JubileeCrossProofVerified.lean`, plus `121` Mathlib-backed modules incl. `V10D07GaussianDPCalculus.lean` & `JubileeAnalyticFoundationsVerified.lean`; full list in `PROOFS_INDEX.md`) |
+| `tests/` | Offline unit, contract, `MW-E4`/`MW-E5`, `M1–M5` unification, 7-Law Algebraic Armor, `v2.0–v10.3.2` hardening, native C99 regressions, Sprint-5 mutation gates, Sprint-7 dual-frontier gate, and 15-Breaker (`B01`–`B15`) red-team regression tests across 57 modules (`382` tests) |
 | `benchmarks/` | Preregistered live-GPU harnesses (`v1.0–v10.0` incl. `run_p1_p4_modal.py`, `run_v60_final_horizon_modal.py`..`run_v100_planetary_scale_modal.py`) + archived signed NVIDIA A100 receipts (`wave1_outputs/`..`wave4_v2_outputs/`, `v4_gpu_outputs/`..`v10_gpu_outputs/`) and `v3_gpu_outputs/` local summaries |
 | `README.md`, `ARCHITECTURE.md`, `WHITEPAPER.md`, `AGENCY_BRIEF.md`, `DEPLOYMENT_SECURITY.md` | Release documentation, traceability map, whitepaper, agency brief, and NVIDIA MIG isolation guide |
 
@@ -51,8 +52,8 @@ Repository instructions for autonomous coding agents working in `jubilee-ai` (`v
 Run all commands from the package root (`jubilee_v2_engine/`).
 
 ```bash
-# Full offline test suite (299 tests across 51 modules; zero GPU/network)
-python -O -B -m unittest discover -s tests -v
+# Full offline test suite (382 tests across 57 modules; zero GPU/network)
+PYTHONPATH=src python -O -B -m unittest discover -s tests -v
 
 # Fast targeted suites (run first when iterating)
 python -B -m unittest tests.test_maxwell_mw_e4 tests.test_unification_m1_m5 tests.test_adversarial_redteam_hardening tests.test_algebraic_armor_b01_b13_b15 tests.test_breaker12_empirical_and_receipt_fixes -v
@@ -70,7 +71,13 @@ PYTHONPATH=src python -m jubilee_ai.cli demo
 PYTHONPATH=src python -m jubilee_ai.cli audit --receipt benchmarks/wave4_v2_outputs/wave4_v2_receipt.json --manifest benchmarks/wave4_v2_outputs/wave4_v2_manifest.json --public-key-hex 0fa7c895559e59384757ec236ac7231ede189ae2e1a7571b4eb3cbd5716e7ae1 --require-live-gpu --require-complete-stages --require-kill-bars-passed
 PYTHONPATH=src python -m jubilee_ai.cli audit --receipt benchmarks/wave3_v2_outputs/wave3_v2_receipt.json --manifest benchmarks/wave3_v2_outputs/wave3_v2_manifest.json --public-key-hex 245ee62403e989556adf38f293a96bf34a009d2e50367503e2a95e1c18620dbd --require-live-gpu --require-complete-stages --require-kill-bars-passed
 
-# Example zero-Mathlib standalone Lean 4.36.0 smoke checks (full 150-standalone + 121-Mathlib inventory in PROOFS_INDEX.md & .github/workflows/ci.yml):
+# Example zero-Mathlib standalone Lean 4.36.0 smoke checks (full 156-standalone + 121-Mathlib inventory in PROOFS_INDEX.md & .github/workflows/ci.yml):
+lean -DwarningAsError=true lean/JubileeChordD01.lean
+lean -DwarningAsError=true lean/JubileeGhostRankD02.lean
+lean -DwarningAsError=true lean/JubileeRbaD03.lean
+lean -DwarningAsError=true lean/JubileeArgusD04.lean
+lean -DwarningAsError=true lean/JubileeSpliceD05.lean
+lean -DwarningAsError=true lean/JubileePorticoD06.lean
 lean -DwarningAsError=true lean/JubileeV10PlanetaryScaleCapstone.lean
 lean -DwarningAsError=true lean/V10CrownCores.lean
 lean -DwarningAsError=true lean/JubileeV9FrontierDropInCapstone.lean

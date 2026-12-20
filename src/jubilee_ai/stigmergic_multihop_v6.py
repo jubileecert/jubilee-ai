@@ -1,4 +1,10 @@
-"""Jubilee AI v6.0 — Wall 3: Stigmergic Zero-Cue Multi-Hop Composition (`V6-M13`–`V6-M18`).
+"""[ANALYTICAL_REFERENCE_MODEL — NOT PRODUCTION HARDWARE/RUNTIME]
+
+Jubilee AI v6.0 — Analytical Reference Model for Wall 3: Stigmergic Zero-Cue Multi-Hop Composition
+(`V6-M13`–`V6-M18`).
+
+Scope notice: Pure-Python/NumPy analytical reference/simulation model corresponding to the Lean 4
+theorems below; not a production multi-hop GPU inference engine.
 
 Pure-NumPy, zero-assert (`python -O -B` safe) runtime corresponding to:
   - `lean/V6M13CoFireBandColoring.lean` (proper co-fire graph coloring `chi * r <= d` exact iff)

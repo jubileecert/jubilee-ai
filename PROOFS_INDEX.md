@@ -1,21 +1,27 @@
-# Jubilee AI (`jubilee_ai` v10.0.0) — Complete Lean 4.36.0 Formal Proof Index
+# Jubilee AI (`jubilee_ai` v10.3.2) — Complete Lean 4.36.0 Formal Proof Index
 
-Every module below compiles cleanly under **Lean 4.36.0 (`-DwarningAsError=true`)** with **zero `sorry`**, **zero custom `axiom`**, **zero `native_decide`**, and **zero `implemented_by`**. *(Lean modules use standard Lean kernel axioms `propext`, `Classical.choice`, and `Quot.sound` where required, and certify abstract algebraic and numeric contract cores rather than verified Python/CUDA extraction.)*
+Every module below compiles cleanly under **Lean 4.36.0 (`-DwarningAsError=true`)** with **zero `sorry`**, **zero custom `axiom`**, **zero `native_decide`**, and **zero `implemented_by`**. *(Lean modules use standard Lean kernel axioms `propext`, `Classical.choice`, and `Quot.sound` where required, and certify abstract algebraic and numeric contract cores rather than verified Python/CUDA extraction. In `v10.3.2`, `JubileeAlgebraicArmor.lean`, `V5M33AnchoredExecWitnessV4.lean`, `V9M01LayerCutRadixPDFence.lean`, and `V9M40StreamLeaseAndControlPlaneDigest.lean` were hardened to constructive collision-extraction statements—eliminating vacuous global finite-hash injectivity hypotheses.)*
 
 ## Executive Census
 
 | Corpus Tier | Modules | Backends | Public Theorems | Total Theorems (incl. `private`) |
 |---|---:|---|---:|---:|
-| **Canonical Core (`lean/` + `LemmaCPlusVerified.lean`)** | **271** | 149 Pure `Init` + 1 `Std` (150 zero-Mathlib standalone) + 121 Mathlib | **11,179** | **11,814** |
+| **Canonical Core (`lean/` + `LemmaCPlusVerified.lean`)** | **277** | 155 Pure `Init` + 1 `Std` (156 zero-Mathlib standalone) + 121 Mathlib | **11,299** | **11,934** |
 | Research Companions (`research/`) | 4 | 3 Standalone + 1 Mathlib | 116 | 116 |
-| **Combined Repository Total** | **275** | **153 Standalone + 122 Mathlib** | **11,295** | **11,930** |
+| **Combined Repository Total** | **281** | **159 Standalone + 122 Mathlib** | **11,415** | **12,050** |
 
-> *Census convention note (`W11-A74-R3-F10` / `C03-15` / `C04-18`):* The table counts ASCII line-leading `theorem`/`lemma` declarations locked by `tests/test_unification_m1_m5.py::test_08` (**11,179 / 11,814** canonical; **11,295 / 11,930** combined). Counting Unicode identifiers adds `1` line-leading declaration (`theorem θ2_generic` in `V9M11RoPECentralizerPhaseRobes.lean` → **11,180 / 11,815** canonical). Including `32` non-private inline-attributed `@[simp]`/`@[attr]` declarations plus `1` private inline declaration (`avgK` in `V8M28LordenPollakConstantOne.lean`) yields inclusive counts of **11,211 / 11,847** ASCII (**11,212 / 11,848** Unicode) canonical and **11,327 / 11,963** ASCII (**11,328 / 11,964** Unicode) combined.
+> *Census convention note (`W11-A74-R3-F10` / `C03-15` / `C04-18`):* The table counts ASCII line-leading `theorem`/`lemma` declarations locked by `tests/test_unification_m1_m5.py::test_08` (**11,299 / 11,934** canonical across `277` modules; **11,415 / 12,050** combined across `281` modules). Counting Unicode identifiers adds `1` line-leading declaration (`theorem θ2_generic` in `V9M11RoPECentralizerPhaseRobes.lean` → **11,300 / 11,935** canonical, **11,416 / 12,051** combined). Including `32` non-private inline-attributed `@[simp]`/`@[attr]` declarations plus `1` private inline declaration (`avgK` in `V8M28LordenPollakConstantOne.lean`) yields inclusive counts of **11,331 / 11,967** ASCII (**11,332 / 11,968** Unicode) canonical and **11,447 / 12,083** ASCII (**11,448 / 12,084** Unicode) combined.
 
 ### Quick Verification Commands
 
 ```bash
-# Zero-Mathlib capstones & v10.0 additions (run anywhere with Lean 4.36.0 — no Mathlib download required):
+# Zero-Mathlib capstones & v10.0-v10.3 additions (run anywhere with Lean 4.36.0 — no Mathlib download required):
+lean -DwarningAsError=true lean/JubileeChordD01.lean
+lean -DwarningAsError=true lean/JubileeGhostRankD02.lean
+lean -DwarningAsError=true lean/JubileeRbaD03.lean
+lean -DwarningAsError=true lean/JubileeArgusD04.lean
+lean -DwarningAsError=true lean/JubileeSpliceD05.lean
+lean -DwarningAsError=true lean/JubileePorticoD06.lean
 lean -DwarningAsError=true lean/JubileeV10PlanetaryScaleCapstone.lean
 lean -DwarningAsError=true lean/V10CrownCores.lean
 lean -DwarningAsError=true lean/JubileeV9FrontierDropInCapstone.lean
@@ -33,9 +39,22 @@ lean -DwarningAsError=true lean/JubileeV1Capstone.lean
 lean -DwarningAsError=true lean/JubileeUnificationM1M5.lean
 lean -DwarningAsError=true lean/JubileeCrossProofVerified.lean
 
-# Full 271-module canonical build (standalone + Mathlib via pinned lakefile.toml):
+# Full 277-module canonical build (156 standalone + 121 Mathlib via pinned lakefile.toml):
 lake exe cache get && lake build
 ```
+
+---
+
+## v10.2–v10.3 Exact-Integer Continual Memory Stack (`D01`–`D06`: 6 modules · 119 public / 119 total)
+
+| # | Module | Backend | Public | Total |
+|---:|---|---|---:|---:|
+| 1 | [`lean/JubileeChordD01.lean`](lean/JubileeChordD01.lean) | Pure `Init` | 22 | 22 |
+| 2 | [`lean/JubileeGhostRankD02.lean`](lean/JubileeGhostRankD02.lean) | Pure `Init` | 14 | 14 |
+| 3 | [`lean/JubileeRbaD03.lean`](lean/JubileeRbaD03.lean) | Pure `Init` | 13 | 13 |
+| 4 | [`lean/JubileeArgusD04.lean`](lean/JubileeArgusD04.lean) | Pure `Init` | 40 | 40 |
+| 5 | [`lean/JubileeSpliceD05.lean`](lean/JubileeSpliceD05.lean) | Pure `Init` | 14 | 14 |
+| 6 | [`lean/JubileePorticoD06.lean`](lean/JubileePorticoD06.lean) | Pure `Init` | 16 | 16 |
 
 ---
 
@@ -248,7 +267,7 @@ lake exe cache get && lake build
 | 2 | [`lean/JubileeExecWitnessVerifier.lean`](lean/JubileeExecWitnessVerifier.lean) | Pure `Init` | 11 | 11 |
 | 3 | [`lean/V6ConsentedEpochEvolution.lean`](lean/V6ConsentedEpochEvolution.lean) | Pure `Init` | 10 | 12 |
 
-## v5.0 Operation Complete Horizon (43 modules · 1,648 public / 1,733 total)
+## v5.0 Operation Complete Horizon (43 modules · 1,649 public / 1,734 total)
 
 | # | Module | Backend | Public | Total |
 |---:|---|---|---:|---:|
@@ -285,7 +304,7 @@ lake exe cache get && lake build
 | 31 | [`lean/V5M30RealtimeQ20ActuatorLatch.lean`](lean/V5M30RealtimeQ20ActuatorLatch.lean) | Pure `Init` | 29 | 29 |
 | 32 | [`lean/V5M31NoisyBlackwellInquiryMinimax.lean`](lean/V5M31NoisyBlackwellInquiryMinimax.lean) | Pure `Init` | 55 | 55 |
 | 33 | [`lean/V5M32AdjointProbeSynthesis.lean`](lean/V5M32AdjointProbeSynthesis.lean) | Pure `Init` | 27 | 27 |
-| 34 | [`lean/V5M33AnchoredExecWitnessV4.lean`](lean/V5M33AnchoredExecWitnessV4.lean) | Pure `Init` | 85 | 86 |
+| 34 | [`lean/V5M33AnchoredExecWitnessV4.lean`](lean/V5M33AnchoredExecWitnessV4.lean) | Pure `Init` | 86 | 87 |
 | 35 | [`lean/V5M34TritonTileSpotCheckRefinement.lean`](lean/V5M34TritonTileSpotCheckRefinement.lean) | Pure `Init` | 15 | 21 |
 | 36 | [`lean/V5M35Neg09V2ShardedMcNemar.lean`](lean/V5M35Neg09V2ShardedMcNemar.lean) | Pure `Init` | 51 | 51 |
 | 37 | [`lean/V5M36FrontierScaleHarnesses.lean`](lean/V5M36FrontierScaleHarnesses.lean) | Pure `Init` | 19 | 19 |

@@ -387,8 +387,10 @@ class KleisliMultiHopEngine(Generic[S]):
                         self._put_trace_cache_locked(cache_key, trace)
                     return _snapshot_state(trace)
                 # Generation shifted concurrently while walking — retry cleanly on the new generation!
-        # Final fallback on steady snapshot after bounded retries
-        return _snapshot_state(trace)
+        # Fail closed after 16 concurrent generation shifts rather than returning a stale excised trace!
+        raise RuntimeError(
+            "KLEISLI_CONCURRENT_EXCISION_ABSTAIN: generation shifted across 16 retries; refusing stale trace."
+        )
 
     def _reconcile_cache_for_excised(self, excised_ids: FrozenSet[str]) -> Dict[str, int]:
         traces_untouched = 0

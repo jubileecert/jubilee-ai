@@ -1,6 +1,16 @@
-# Jubilee (`jubilee_ai` v10.0.0) Deployment Security & Hardware Isolation Guide
+# Jubilee (`jubilee_ai` v10.3.2) Deployment Security & Hardware Isolation Guide
 
-This document defines the non-negotiable hardware, cryptographic, and operational security boundaries for production multi-tenant deployments of **Jubilee (`jubilee_ai` v10.0.0, Apache-2.0)**. Every claim carries an explicit epistemic tag (`[PROVED in Lean 4]`, `[EMPIRICAL on Silicon]`, `[OBSTRUCTION]`, `[DESIGN SPEC]`, or `[UNMEASURED - ABSTAIN]`).
+This document defines the non-negotiable hardware, cryptographic, and operational security boundaries for production multi-tenant deployments of **Jubilee (`jubilee_ai` v10.3.2, Apache-2.0)**. Every claim carries an explicit epistemic tag (`[PROVED in Lean 4]`, `[EMPIRICAL on Silicon]`, `[OBSTRUCTION]`, `[DESIGN SPEC]`, or `[UNMEASURED - ABSTAIN]`).
+
+---
+
+## 0. Upfront Scope & Non-Claims (Read Before Deploying)
+
+1. **Frozen-Backbone Modular Adapter & Exact-Integer Memory Engine (Not Continual Base-Weight Pretraining):** Jubilee keeps the pretrained foundation backbone frozen and isolates revocable updates into modular adapters, exact-integer memory indexes (`ARGUS`, `CHORD`, `TwoWorldHybridMemory`), and dual-tree Merkle audit structures (`SPLICE × PORTICO`). Calling `ContinualLLM.consolidate_to_class_w(..., graduate_from_revocable=True)` fails closed with `NotImplementedError` because weight-level distillation is not performed automatically and active skills are never silently excised.
+2. **Logical Serving-State Excision (`DelSHA == 0`) ≠ Physical Flash Erasure or Legal Compliance by Itself:** `Hot == Cold` / `DelSHA == 0` proves bit-exact removal from the live serving state (`D_serve`) and GPU/host arenas. It does **not** by itself perform physical SSD/NAND flash wear-leveling erasure (NIST SP 800-88r2), sanitize OS page/swap caches or external backups, or constitute legal GDPR Article 17 compliance without organizational retention controls, physical storage sanitization, and cryptographic key destruction.
+3. **Core Verified Runtime vs. Six Analytical Reference Modules:** Production/verified serving and audit modules are distinct from six explicitly marked `[ANALYTICAL_REFERENCE_MODEL — NOT PRODUCTION HARDWARE/RUNTIME]` modules (`silicon_robotics_v4.py`, `obstruction_gates_v4.py`, `deep_growth_and_sensing_v4.py`, `causal_unlearning_v4.py`, `stigmergic_multihop_v6.py`, `frontier_arch_silicon_v9.py`), which encode analytical bounds and toy simulations for formal correspondence tests and must not be deployed as hardware drivers or production schedulers.
+4. **Native C99 Shared-Library Loading Hygiene (`v10.3.2`):** `splice_radix.py` and `chord_index.py` compile freestanding C99 libraries atomically into a private per-user `0o700` cache directory (rejecting symlinks, reparse points, and group/world-writable directories) and verify the binary's SHA-256 digest against its bound source/binary sidecar immediately prior to `ctypes.CDLL(...)`.
+5. **Archived Receipt Signing-Mode Disclosure:** Archived `v2.1`–`v10.0` A100 receipts were signed under `ENV_PROVIDED` Ed25519 keys; archived `v10.1`–`v10.3` A100 benchmark receipts (`BGE_M3_V2_SCALE_RECEIPT.json`, `V10_2*`, `V10_3_0_MOONSHOT_A100_RECEIPT.json`) were signed under `EPHEMERAL_SESSION_CSPRNG` session keys (proving internal payload integrity and binding to the run's public key, **not** an external HSM-anchored production key).
 
 ---
 

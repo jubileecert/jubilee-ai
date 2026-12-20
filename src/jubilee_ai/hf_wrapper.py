@@ -1860,6 +1860,9 @@ class SkillEnrollmentReport:
     tier: str = RevocabilityTier.TIME_LOCKED.value
     pinned_epoch_id: int = 0
     compressed_64kib: bool = False
+    frozen_head_val_accuracy: Optional[float] = None
+    lora_init_mode: str = "none"
+    val_accuracy_source: str = "frozen_base_convex_residual_head"
 
 
 @dataclass(frozen=True)
@@ -3804,10 +3807,11 @@ class ContinualLLM:
                 max_spectral_norm=max_p4_spectral_norm,
                 seed=seed_int,
             )
-            # Fit deterministic own-route low-rank plastic update on layers `> l_star` from
-            # the skill's discriminative `head.delta_w` (falling back to centered `h_tr` or
-            # decoder-layer states when `word_embed_proj_dim != hidden_size`, e.g. OPT-350M `B02-F11`),
-            # replacing dead zero-init `lora_B = 0` while preserving exact Hot == Cold & hard p4 cap!
+            # Untrained deterministic SVD projection initializer (NOT gradient-trained LoRA weights;
+            # use `learn_generative_skill` or pass a trained `lora_sidecar` for gradient-trained LoRA).
+            # Preserves exact Hot == Cold and hard p4 spectral norm cap; `val_accuracy` is explicitly
+            # left as `None` (with `lora_init_mode="untrained_svd_projection_init"`) so frozen-base
+            # residual-head accuracy is NEVER misrepresented as trained LoRA accuracy.
             dw64 = np.asarray(head.delta_w, dtype=np.float64)
             dw_norm = float(np.linalg.norm(dw64))
             fit_source: Optional[np.ndarray] = None
@@ -3863,6 +3867,22 @@ class ContinualLLM:
             )
         )
 
+        lora_init_mode = (
+            "custom_supplied_lora_sidecar"
+            if custom_lora_input is not None
+            else ("untrained_svd_projection_init" if resolved_lora is not None else "none")
+        )
+        reported_val_acc = head.val_accuracy if resolved_lora is None else None
+        val_acc_source = (
+            "frozen_base_convex_residual_head"
+            if resolved_lora is None
+            else (
+                "custom_lora_sidecar_not_evaluated"
+                if custom_lora_input is not None
+                else "untrained_svd_lora_not_evaluated"
+            )
+        )
+
         verdict: Optional[EProcessVerdict] = None
         if evidence_eval_fn is not None:
             verdict = self.evidence_gate.evaluate_candidate(
@@ -3878,13 +3898,16 @@ class ContinualLLM:
                     lane=lane_enum.value,
                     role_key=resolved_role,
                     selected_head_tag=head.selected_tag,
-                    val_accuracy=head.val_accuracy,
+                    val_accuracy=reported_val_acc,
                     w_cert_exact_nats=head.w_cert_exact_nats,
                     w_cert_plus_nats=cert_plus.w_cert_plus_nats if cert_plus is not None else None,
                     tv_bound_plus=cert_plus.tv_bound_plus if cert_plus is not None else None,
                     kl_bound_plus_nats=cert_plus.kl_bound_plus_nats if cert_plus is not None else None,
                     bhattacharyya_floor_plus=cert_plus.bhattacharyya_floor_plus if cert_plus is not None else None,
                     evidence_verdict=verdict,
+                    frozen_head_val_accuracy=head.val_accuracy,
+                    lora_init_mode=lora_init_mode,
+                    val_accuracy_source=val_acc_source,
                 )
 
         with self._write_lock:
@@ -4105,7 +4128,7 @@ class ContinualLLM:
             lane=lane_enum.value,
             role_key=resolved_role,
             selected_head_tag=head.selected_tag,
-            val_accuracy=head.val_accuracy,
+            val_accuracy=reported_val_acc,
             w_cert_exact_nats=head.w_cert_exact_nats,
             w_cert_plus_nats=cert_plus.w_cert_plus_nats if cert_plus is not None else None,
             tv_bound_plus=cert_plus.tv_bound_plus if cert_plus is not None else None,
@@ -4118,6 +4141,9 @@ class ContinualLLM:
             tier=tier_enum.value,
             pinned_epoch_id=ep_id,
             compressed_64kib=use_codec,
+            frozen_head_val_accuracy=head.val_accuracy,
+            lora_init_mode=lora_init_mode,
+            val_accuracy_source=val_acc_source,
         )
 
     def register_kv_session(
@@ -5163,19 +5189,20 @@ class ContinualLLM:
         """
         with self._write_lock:
             self._assert_not_fenced()
+            if graduate_from_revocable:
+                raise NotImplementedError(
+                    "consolidate_to_class_w requires explicit weight-level distillation; "
+                    "refusing to silently excise active skills."
+                )
             canonical_ids = sorted(set(str(s) for s in mature_ids))
             class_w_digest, _ = self.consolidation_payload_digest(
-                canonical_ids, graduate_from_revocable=graduate_from_revocable
+                canonical_ids, graduate_from_revocable=False
             )
-            if graduate_from_revocable and not self.rcu_pool.can_stage():
-                raise RuntimeError(
-                    f"RCU restage obstruction: all {self.rcu_pool.n_slots} slots are ACTIVE or pinned RETIRED!"
-                )
             ev = self.ledger.record_consolidation(
                 skill_ids=canonical_ids,
                 consent_token=consent_token,
                 class_w_digest=class_w_digest,
-                graduate_from_revocable=graduate_from_revocable,
+                graduate_from_revocable=False,
             )
             next_epoch = self.ledger.sleep_cycle
             if next_epoch not in self.basis_codecs:
@@ -5190,32 +5217,6 @@ class ContinualLLM:
                         epoch_id=next_epoch,
                     )
             self.current_sleep_epoch = next_epoch
-            if graduate_from_revocable:
-                self._serving_fenced_reason = f"CONSOLIDATE_IN_PROGRESS:{next_epoch}"
-                try:
-                    for sid in canonical_ids:
-                        self.router.graduate_to_class_w(sid, update_cstar=False)
-                        self.comp_bank.graduate_to_class_w(sid, update_cstar=False)
-                        self.deep_lora_bank.graduate_to_class_w(sid, update_cstar=False)
-                        self.heads.pop(sid, None)
-                        self.compressed_artifacts.pop(sid, None)
-                        self.lora_sidecars.pop(sid, None)
-                        self.exact_lora_sidecars.pop(sid, None)
-                        if self.hf_lora_manager is not None:
-                            self.hf_lora_manager.hot_excise(sid, reconcile_sessions=False, update_cstar=False)
-                        self._enrollment_specs.pop(sid, None)
-                    self._gc_orphan_basis_codecs()
-                    self._commit_rcu_snapshot()
-                    self._serving_fenced_reason = None
-                except Exception as exc:
-                    self._serving_fenced_reason = f"POST_CONSOLIDATE_INCOMPLETE:{next_epoch}:{type(exc).__name__}"
-                    raise
-                try:
-                    for sid in canonical_ids:
-                        self.excise_and_replay_kv_sessions(sid)
-                except Exception as exc:
-                    self._serving_fenced_reason = f"POST_CONSOLIDATE_KV_REPLAY_FAILED:{next_epoch}:{type(exc).__name__}"
-                    raise
             return ConsolidationReceipt(
                 mature_ids=tuple(canonical_ids),
                 class_w_digest=class_w_digest,

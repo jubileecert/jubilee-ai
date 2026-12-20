@@ -608,7 +608,7 @@ class TestV50CompleteHorizon(unittest.TestCase):
         self.assertTrue(jai.widened_rne_bracket_check(1.0 + 2.0**-6, 1.0, precision_bits=8, strict_gt=True))
 
         # 6. Strict v10.0.0 release hygiene
-        self.assertEqual(jai.__version__, "10.3.1")
+        self.assertEqual(jai.__version__, "10.3.2")
         local_user_pat = re.compile(r"C:" + (chr(92) * 2) + r"Users", re.IGNORECASE)
         for pyf in sorted((REPO_ROOT / "src" / "jubilee_ai").glob("*.py")):
             txt = pyf.read_text(encoding="utf-8")

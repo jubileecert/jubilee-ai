@@ -331,27 +331,42 @@ def audit_pinned_attention_parity(
     *,
     delta_f32: float = 0.0,
     pinned_block_kv: int = 2,
+    batch_size: int = 16,
+    target_row: int = 7,
 ) -> Dict[str, object]:
-    """Compare unpinned left-fold vs split-KV reduction against pinned `BLOCK_KV` (`V9-M04`)."""
+    """Compare unpinned left-fold vs split-KV reduction against pinned ``BLOCK_KV`` across a real
+    ``(1, N)`` vs ``(batch_size, N)`` heterogeneous batch (`V9-M04`).
+    """
     vals = np.asarray(values_f32, dtype=np.float32).reshape(-1)
     _require(vals.size >= 2 and pinned_block_kv >= 1, "Invalid attention values or block size")
+    bsz = int(batch_size)
+    trow = int(target_row)
+    _require(bsz >= 2 and 0 <= trow < bsz, "Invalid batch_size or target_row")
 
-    def _left_fold(arr: np.ndarray) -> np.float32:
-        acc = np.float32(0.0)
-        for v in arr:
-            acc = np.float32(acc + v)
-        return acc
+    def _left_fold_rows(mat: np.ndarray) -> np.ndarray:
+        out = np.zeros((mat.shape[0],), dtype=np.float32)
+        for j in range(mat.shape[1]):
+            out = (out + mat[:, j]).astype(np.float32)
+        return out
 
-    def _blocked_fold(arr: np.ndarray, blk: int) -> np.float32:
+    def _blocked_fold_rows(mat: np.ndarray, blk: int) -> np.ndarray:
         partials = []
-        for i in range(0, arr.size, blk):
-            partials.append(_left_fold(arr[i : i + blk]))
-        return _left_fold(np.array(partials, dtype=np.float32))
+        for i in range(0, mat.shape[1], blk):
+            partials.append(_left_fold_rows(mat[:, i : i + blk]))
+        part_mat = np.stack(partials, axis=1).astype(np.float32)
+        return _left_fold_rows(part_mat)
 
-    unpinned_b1 = np.float32(_left_fold(vals) + np.float32(delta_f32))
-    unpinned_b16 = np.float32(_blocked_fold(vals, pinned_block_kv) + np.float32(delta_f32))
-    pinned_b1 = np.float32(_blocked_fold(vals, pinned_block_kv) + np.float32(delta_f32))
-    pinned_b16 = np.float32(_blocked_fold(vals, pinned_block_kv) + np.float32(delta_f32))
+    # Construct distinct standalone [1, N] and heterogeneous batched [B, N] buffers
+    batch1 = vals.reshape(1, -1).copy()
+    rng = np.random.default_rng(20260904)
+    batch_b = rng.standard_normal((bsz, vals.size)).astype(np.float32) * np.float32(1e3)
+    batch_b[trow, :] = vals
+    d32 = np.float32(delta_f32)
+
+    unpinned_b1 = np.float32(_left_fold_rows(batch1)[0] + d32)
+    unpinned_b16 = np.float32(_blocked_fold_rows(batch_b, pinned_block_kv)[trow] + d32)
+    pinned_b1 = np.float32(_blocked_fold_rows(batch1, pinned_block_kv)[0] + d32)
+    pinned_b16 = np.float32(_blocked_fold_rows(batch_b, pinned_block_kv)[trow] + d32)
     return {
         "unpinned_bit_diff": int(unpinned_b1.view(np.uint32) != unpinned_b16.view(np.uint32)),
         "pinned_bit_diff": int(pinned_b1.view(np.uint32) != pinned_b16.view(np.uint32)),

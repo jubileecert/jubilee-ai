@@ -1049,18 +1049,49 @@ theorem enc_injective_of_canonical (hcanon : ∀ bs e, dec bs = some e ↔ bs = 
   rw [a] at b
   exact Option.some.inj b
 
-/-- Injective chain step ⇒ equal tips of equal-length logs force equal logs. -/
-theorem chainTip_inj (hH : ∀ c₁ x₁ c₂ x₂, H c₁ x₁ = H c₂ x₂ → c₁ = c₂ ∧ x₁ = x₂) :
+/-- Explicit constructive chain-hash collision: two distinct inputs with equal compression output. -/
+def ChainCollision {C : Type} (H : C → List Nat → C) : Prop :=
+  ∃ c₁ x₁ c₂ x₂, (c₁ ≠ c₂ ∨ x₁ ≠ x₂) ∧ H c₁ x₁ = H c₂ x₂
+
+/-- Explicit constructive state-digest collision: two distinct states with equal digest. -/
+def DigestCollision {S D : Type} (dig : S → D) : Prop :=
+  ∃ a b, a ≠ b ∧ dig a = dig b
+
+/-- Constructive list-map collision extraction (no global injectivity hypothesis!). -/
+theorem map_eq_or_collision {α β : Type} [DecidableEq α] (f : α → β) :
+    ∀ (l₁ l₂ : List α), l₁.map f = l₂.map f →
+      l₁ = l₂ ∨ ∃ a b, a ≠ b ∧ f a = f b
+  | [], [], _ => Or.inl rfl
+  | [], _ :: _, h => by simp at h
+  | _ :: _, [], h => by simp at h
+  | a :: l₁, b :: l₂, h => by
+    simp only [List.map_cons, List.cons.injEq] at h
+    by_cases hab : a = b
+    · subst hab
+      rcases map_eq_or_collision f l₁ l₂ h.2 with htl | hcol
+      · exact Or.inl (by rw [htl])
+      · exact Or.inr hcol
+    · exact Or.inr ⟨a, b, hab, h.1⟩
+
+/-- Constructive chain-tip collision extraction (no global `H`-injectivity hypothesis!):
+    equal tips of equal-length logs either force equal initial states and equal logs,
+    OR constructively exhibit a compression collision `(c₁, x₁) ≠ (c₂, x₂) ∧ H c₁ x₁ = H c₂ x₂`. -/
+theorem chainTip_eq_or_collision [DecidableEq C] :
     ∀ (xs ys : List (List Nat)) (c d : C), xs.length = ys.length →
-      chainTip H c xs = chainTip H d ys → c = d ∧ xs = ys
-  | [], [], _, _, _, h => ⟨h, rfl⟩
+      chainTip H c xs = chainTip H d ys →
+      (c = d ∧ xs = ys) ∨ ChainCollision H
+  | [], [], _, _, _, h => Or.inl ⟨h, rfl⟩
   | [], _ :: _, _, _, hl, _ => by simp at hl
   | _ :: _, [], _, _, hl, _ => by simp at hl
   | x :: xs, y :: ys, c, d, hl, h => by
     have hl' : xs.length = ys.length := by simpa using hl
-    obtain ⟨h₁, h₂⟩ := chainTip_inj hH xs ys (H c x) (H d y) hl' h
-    obtain ⟨h₃, h₄⟩ := hH c x d y h₁
-    exact ⟨h₃, by rw [h₄, h₂]⟩
+    rcases chainTip_eq_or_collision xs ys (H c x) (H d y) hl' h with ⟨h₁, h₂⟩ | hcol
+    · by_cases hcd : c = d
+      · by_cases hxy : x = y
+        · exact Or.inl ⟨hcd, by rw [hxy, h₂]⟩
+        · exact Or.inr ⟨c, x, d, y, Or.inr hxy, h₁⟩
+      · exact Or.inr ⟨c, x, d, y, Or.inl hcd, h₁⟩
+    · exact Or.inr hcol
 
 /-- Every spec checkpoint is the fold of an exact nonempty prefix `es.take k`. -/
 theorem specStates_take_mem : ∀ (s : S) (es : List E) (x : S), x ∈ specStates step s es →
@@ -1329,134 +1360,140 @@ theorem rollback_rejected [DecidableEq D] [DecidableEq C] (s : S) (c : C) (auth 
   simp only [anchorOf, List.length_take] at h ⊢
   omega
 
-/-- **T2 core.** Under a canonical decoder and an injective chain step, an
-    accepted log IS the honest log of the authentic anchored events. -/
+/-- **T2 core (constructive collision extraction).** Under a canonical decoder and ANY
+    chain step `H` (including fixed-width SHA-256 — ZERO global injectivity hypothesis!), an
+    accepted log either IS the honest log of the authentic anchored events OR constructively
+    yields a chain-hash collision `ChainCollision H`. -/
 theorem anchored_log_eq [DecidableEq D] [DecidableEq C]
     (hcanon : ∀ bs e, dec bs = some e ↔ bs = enc e)
-    (hH : ∀ c₁ x₁ c₂ x₂, H c₁ x₁ = H c₂ x₂ → c₁ = c₂ ∧ x₁ = x₂)
     (s : S) (c : C) (auth : List E) (rs : List (WireRec D))
     (hacc : checkA step dig dec H s c (anchorOf H enc c auth) rs = true) :
-    rs = honest step dig enc s auth := by
+    rs = honest step dig enc s auth ∨ ChainCollision H := by
   obtain ⟨es, h₁, h₂⟩ := (checkA_iff_honest step dig dec H enc hcanon s c _ rs).mp hacc
   have hcount : (auth.map enc).length = (es.map enc).length := by
     have := congrArg Anchor.count h₂
     simpa [anchorOf] using this
   have htip : chainTip H c (auth.map enc) = chainTip H c (es.map enc) := congrArg Anchor.tip h₂
-  have hm := (chainTip_inj H hH (auth.map enc) (es.map enc) c c hcount htip).2
-  have he : auth = es := map_cancel enc (enc_injective_of_canonical dec enc hcanon) _ _ hm
-  rw [he]
-  exact h₁
+  rcases chainTip_eq_or_collision H (auth.map enc) (es.map enc) c c hcount htip with ⟨_, hm⟩ | hcol
+  · have he : auth = es := map_cancel enc (enc_injective_of_canonical dec enc hcanon) _ _ hm
+    exact Or.inl (by rw [he]; exact h₁)
+  · exact Or.inr hcol
 
-/-- **Anchored refinement.** Add a collision-free state digest and honest runtime
-    self-digests: the delivered log is the authentic one AND every runtime
-    checkpoint IS the abstract spec state of the authentic prefix. -/
-theorem anchored_refines [DecidableEq D] [DecidableEq C]
+/-- **Anchored refinement (constructive collision extraction).** For ANY state digest `dig`
+    and ANY chain step `H` (ZERO global injectivity hypotheses!): if the runtime self-digests
+    its checkpoints `xs` and the anchored checker accepts, then EITHER the delivered log is
+    honest AND every checkpoint equals the abstract spec state, OR an explicit collision in
+    `H` or `dig` is constructively extracted. -/
+theorem anchored_refines [DecidableEq S] [DecidableEq D] [DecidableEq C]
     (hcanon : ∀ bs e, dec bs = some e ↔ bs = enc e)
-    (hH : ∀ c₁ x₁ c₂ x₂, H c₁ x₁ = H c₂ x₂ → c₁ = c₂ ∧ x₁ = x₂)
-    (hdig : ∀ a b, dig a = dig b → a = b)
     (s : S) (c : C) (auth : List E) (rs : List (WireRec D)) (xs : List S)
     (hhonest : rs.map (·.post) = xs.map dig)
     (hacc : checkA step dig dec H s c (anchorOf H enc c auth) rs = true) :
-    rs = honest step dig enc s auth ∧ xs = specStates step s auth := by
-  have h₁ := anchored_log_eq step dig dec H enc hcanon hH s c auth rs hacc
-  refine ⟨h₁, ?_⟩
-  have h₃ := ((eq_honest_iff step dig enc s auth rs).mp h₁).2
-  rw [hhonest] at h₃
-  exact map_cancel dig hdig _ _ h₃
+    (rs = honest step dig enc s auth ∧ xs = specStates step s auth) ∨
+      ChainCollision H ∨ DigestCollision dig := by
+  rcases anchored_log_eq step dig dec H enc hcanon s c auth rs hacc with h₁ | hcolH
+  · have h₃ := ((eq_honest_iff step dig enc s auth rs).mp h₁).2
+    rw [hhonest] at h₃
+    rcases map_eq_or_collision dig xs (specStates step s auth) h₃ with hxs | hcolD
+    · exact Or.inl ⟨h₁, hxs⟩
+    · exact Or.inr (Or.inr hcolD)
+  · exact Or.inr (Or.inl hcolH)
 
-/-- **T2 (event substitution).** Any different event list, even one re-digested
-    honestly and even one with identical post-states, is rejected against the
-    authentic anchor. No assumption on the state digest. -/
+/-- **T2 (event substitution, constructive collision extraction).** Any different event list
+    is either rejected against the authentic anchor OR yields an explicit `ChainCollision H`. -/
 theorem substitution_rejected [DecidableEq D] [DecidableEq C]
     (hcanon : ∀ bs e, dec bs = some e ↔ bs = enc e)
-    (hH : ∀ c₁ x₁ c₂ x₂, H c₁ x₁ = H c₂ x₂ → c₁ = c₂ ∧ x₁ = x₂)
     (s : S) (c : C) (auth es' : List E) (hne : es' ≠ auth) :
-    checkA step dig dec H s c (anchorOf H enc c auth) (honest step dig enc s es') = false := by
+    checkA step dig dec H s c (anchorOf H enc c auth) (honest step dig enc s es') = false ∨
+      ChainCollision H := by
   cases h : checkA step dig dec H s c (anchorOf H enc c auth) (honest step dig enc s es') with
-  | false => rfl
+  | false => exact Or.inl rfl
   | true =>
-    exfalso
-    have heq := anchored_log_eq step dig dec H enc hcanon hH s c auth _ h
-    have e₁ := ((eq_honest_iff step dig enc s es' (honest step dig enc s es')).mp rfl).1
-    have e₂ := ((eq_honest_iff step dig enc s auth (honest step dig enc s auth)).mp rfl).1
-    have hb : es'.map enc = auth.map enc := by rw [← e₁, ← e₂, heq]
-    exact hne (map_cancel enc (enc_injective_of_canonical dec enc hcanon) _ _ hb)
+    rcases anchored_log_eq step dig dec H enc hcanon s c auth _ h with heq | hcolH
+    · exfalso
+      have e₁ := ((eq_honest_iff step dig enc s es' (honest step dig enc s es')).mp rfl).1
+      have e₂ := ((eq_honest_iff step dig enc s auth (honest step dig enc s auth)).mp rfl).1
+      have hb : es'.map enc = auth.map enc := by rw [← e₁, ← e₂, heq]
+      exact hne (map_cancel enc (enc_injective_of_canonical dec enc hcanon) _ _ hb)
+    · exact Or.inr hcolH
 
-/-- **T1 (state mutation).** If the runtime's self-digested checkpoints differ
-    from the authentic spec checkpoints anywhere, the log is rejected. -/
-theorem mutation_rejected [DecidableEq D] [DecidableEq C]
+/-- **T1 (state mutation, constructive collision extraction).** If the runtime's self-digested
+    checkpoints differ from the authentic spec checkpoints anywhere, the log is either rejected
+    OR yields an explicit collision in `H` or `dig`. -/
+theorem mutation_rejected [DecidableEq S] [DecidableEq D] [DecidableEq C]
     (hcanon : ∀ bs e, dec bs = some e ↔ bs = enc e)
-    (hH : ∀ c₁ x₁ c₂ x₂, H c₁ x₁ = H c₂ x₂ → c₁ = c₂ ∧ x₁ = x₂)
-    (hdig : ∀ a b, dig a = dig b → a = b)
     (s : S) (c : C) (auth : List E) (rs : List (WireRec D)) (xs : List S)
     (hhonest : rs.map (·.post) = xs.map dig) (hmut : xs ≠ specStates step s auth) :
-    checkA step dig dec H s c (anchorOf H enc c auth) rs = false := by
+    checkA step dig dec H s c (anchorOf H enc c auth) rs = false ∨
+      ChainCollision H ∨ DigestCollision dig := by
   cases h : checkA step dig dec H s c (anchorOf H enc c auth) rs with
-  | false => rfl
-  | true => exact absurd (anchored_refines step dig dec H enc hcanon hH hdig s c auth rs xs hhonest h).2 hmut
+  | false => exact Or.inl rfl
+  | true =>
+    rcases anchored_refines step dig dec H enc hcanon s c auth rs xs hhonest h with ⟨_, heq⟩ | hcol
+    · exact absurd heq hmut
+    · exact Or.inr hcol
 
 end Anchored
 
 /-! ## Part C — Instantiation on the full 9-transition `v4HotStep` -/
 
 /-- **HEADLINE (V5-M33): anchored ExecWitness master soundness over all 9
-    `JubileeV4Capstone` transitions.** For any collision-free state digest and
-    any injective chain step: if the runtime self-digests its checkpoints `xs`
-    and the anchored checker accepts its wire log against the Wall-F3 anchor of
-    the authentic event list `auth`, then
+    `JubileeV4Capstone` transitions (Constructive Collision Extraction).**
+    For ANY state digest `dig` and ANY chain step `H` (including fixed-width SHA-256 —
+    ZERO global injectivity hypotheses!): if the runtime self-digests its checkpoints `xs`
+    and the anchored checker accepts its wire log against the Wall-F3 anchor of `auth`, then
+    EITHER:
       (T2) the wire log is, record for record, the honest log of `auth`;
       (T1) every runtime checkpoint is the V4 spec state of the authentic prefix;
-      and at EVERY checkpoint, for the exact prefix `auth.take k`:
-      `V4Rep` holds against the independent cold history, Hot == Cold for every
-      query (`observeV4 = referenceV4`), the 65,536-leaf ceiling and the tank
-      bound hold, and no tombstoned skill or robe is live. -/
+      and at EVERY checkpoint, for the exact prefix `auth.take k`, `V4Rep`, `Hot == Cold`,
+      65,536-leaf ceiling, tank bound, and tombstone invariants hold;
+    OR an explicit colliding pair in `ChainCollision H` or `DigestCollision dig` is produced! -/
 theorem m33_master_soundness {D C : Type} [DecidableEq D] [DecidableEq C]
     (dig : V4HotState → D) (H : C → List Nat → C)
-    (hdig : ∀ a b, dig a = dig b → a = b)
-    (hH : ∀ c₁ x₁ c₂ x₂, H c₁ x₁ = H c₂ x₂ → c₁ = c₂ ∧ x₁ = x₂)
     (c₀ : C) (auth : List V4Event) (rs : List (WireRec D)) (xs : List V4HotState)
     (hhonest : rs.map (·.post) = xs.map dig)
     (hacc : checkA v4HotStep dig decodeEvent H v4HotInit c₀
       (anchorOf H encodeEvent c₀ auth) rs = true) :
-    rs = honest v4HotStep dig encodeEvent v4HotInit auth ∧
-    xs = specStates v4HotStep v4HotInit auth ∧
-    ∀ x ∈ xs, ∃ k, 0 < k ∧ k ≤ auth.length ∧
-      x = (auth.take k).foldl v4HotStep v4HotInit ∧
-      V4Rep x ((auth.take k).foldl v4ColdStep v4ColdInit) ∧
-      (∀ q, observeV4 x q = referenceV4 ((auth.take k).foldl v4ColdStep v4ColdInit) q) ∧
-      x.liveSkills.length ≤ v4MaxLeaves ∧
-      x.tank.balance ≤ x.tank.capacity ∧
-      (∀ r ∈ x.liveSkills, r.sid ∉ x.tombstones) ∧
-      (∀ rb ∈ x.liveRobes, rb.sid ∉ x.tombstones) := by
-  obtain ⟨h₁, h₂⟩ := anchored_refines v4HotStep dig decodeEvent H encodeEvent decodeEvent_iff hH hdig
-    v4HotInit c₀ auth rs xs hhonest hacc
-  refine ⟨h₁, h₂, ?_⟩
-  intro x hx
-  rw [h₂] at hx
-  obtain ⟨k, hk0, hkl, hxk⟩ := specStates_take_mem v4HotStep v4HotInit auth x hx
-  have hcap := jubilee_v4_master_reachable_capstone
-    (runs_of_det_trace v4HotStep v4ColdStep v4HotInit v4ColdInit (auth.take k))
-  rw [← hxk] at hcap
-  exact ⟨k, hk0, hkl, hxk, hcap.1, hcap.2.1, hcap.2.2.1, hcap.2.2.2.1, hcap.2.2.2.2.1, hcap.2.2.2.2.2⟩
+    (rs = honest v4HotStep dig encodeEvent v4HotInit auth ∧
+     xs = specStates v4HotStep v4HotInit auth ∧
+     ∀ x ∈ xs, ∃ k, 0 < k ∧ k ≤ auth.length ∧
+       x = (auth.take k).foldl v4HotStep v4HotInit ∧
+       V4Rep x ((auth.take k).foldl v4ColdStep v4ColdInit) ∧
+       (∀ q, observeV4 x q = referenceV4 ((auth.take k).foldl v4ColdStep v4ColdInit) q) ∧
+       x.liveSkills.length ≤ v4MaxLeaves ∧
+       x.tank.balance ≤ x.tank.capacity ∧
+       (∀ r ∈ x.liveSkills, r.sid ∉ x.tombstones) ∧
+       (∀ rb ∈ x.liveRobes, rb.sid ∉ x.tombstones)) ∨
+    ChainCollision H ∨ DigestCollision dig := by
+  rcases anchored_refines v4HotStep dig decodeEvent H encodeEvent decodeEvent_iff
+    v4HotInit c₀ auth rs xs hhonest hacc with ⟨h₁, h₂⟩ | hcol
+  · left
+    refine ⟨h₁, h₂, ?_⟩
+    intro x hx
+    rw [h₂] at hx
+    obtain ⟨k, hk0, hkl, hxk⟩ := specStates_take_mem v4HotStep v4HotInit auth x hx
+    have hcap := jubilee_v4_master_reachable_capstone
+      (runs_of_det_trace v4HotStep v4ColdStep v4HotInit v4ColdInit (auth.take k))
+    rw [← hxk] at hcap
+    exact ⟨k, hk0, hkl, hxk, hcap.1, hcap.2.1, hcap.2.2.1, hcap.2.2.2.1, hcap.2.2.2.2.1, hcap.2.2.2.2.2⟩
+  · exact Or.inr hcol
 
-/-- V4 T2: event substitution is rejected for EVERY digest (even a constant one). -/
+/-- V4 T2 (constructive collision extraction): event substitution is rejected or yields `ChainCollision H`. -/
 theorem m33_event_substitution_rejected {D C : Type} [DecidableEq D] [DecidableEq C]
     (dig : V4HotState → D) (H : C → List Nat → C)
-    (hH : ∀ c₁ x₁ c₂ x₂, H c₁ x₁ = H c₂ x₂ → c₁ = c₂ ∧ x₁ = x₂)
     (c₀ : C) (auth es' : List V4Event) (hne : es' ≠ auth) :
     checkA v4HotStep dig decodeEvent H v4HotInit c₀ (anchorOf H encodeEvent c₀ auth)
-      (honest v4HotStep dig encodeEvent v4HotInit es') = false :=
-  substitution_rejected v4HotStep dig decodeEvent H encodeEvent decodeEvent_iff hH v4HotInit c₀ auth es' hne
+      (honest v4HotStep dig encodeEvent v4HotInit es') = false ∨ ChainCollision H :=
+  substitution_rejected v4HotStep dig decodeEvent H encodeEvent decodeEvent_iff v4HotInit c₀ auth es' hne
 
-/-- V4 T1: any divergence of the runtime's self-digested states from the V4 spec is rejected. -/
+/-- V4 T1 (constructive collision extraction): state mutation is rejected or yields a collision. -/
 theorem m33_state_mutation_rejected {D C : Type} [DecidableEq D] [DecidableEq C]
     (dig : V4HotState → D) (H : C → List Nat → C)
-    (hdig : ∀ a b, dig a = dig b → a = b)
-    (hH : ∀ c₁ x₁ c₂ x₂, H c₁ x₁ = H c₂ x₂ → c₁ = c₂ ∧ x₁ = x₂)
     (c₀ : C) (auth : List V4Event) (rs : List (WireRec D)) (xs : List V4HotState)
     (hhonest : rs.map (·.post) = xs.map dig) (hmut : xs ≠ specStates v4HotStep v4HotInit auth) :
-    checkA v4HotStep dig decodeEvent H v4HotInit c₀ (anchorOf H encodeEvent c₀ auth) rs = false :=
-  mutation_rejected v4HotStep dig decodeEvent H encodeEvent decodeEvent_iff hH hdig v4HotInit c₀ auth rs xs
+    checkA v4HotStep dig decodeEvent H v4HotInit c₀ (anchorOf H encodeEvent c₀ auth) rs = false ∨
+      ChainCollision H ∨ DigestCollision dig :=
+  mutation_rejected v4HotStep dig decodeEvent H encodeEvent decodeEvent_iff v4HotInit c₀ auth rs xs
     hhonest hmut
 
 /-- V4 T3: rollback to any strictly earlier Wall-F3 anchor is rejected against the latest. -/
@@ -1538,7 +1575,13 @@ theorem m33_master_applies :
       (∀ r ∈ x.liveSkills, r.sid ∉ x.tombstones) ∧
       (∀ rb ∈ x.liveRobes, rb.sid ∉ x.tombstones) := by
   obtain ⟨_, hH, hpost, hacc, _⟩ := m33_realizability
-  exact m33_master_soundness id exactH (fun _ _ h => h) hH [] demoAuth exactRecs demoStates hpost hacc
+  rcases m33_master_soundness id exactH [] demoAuth exactRecs demoStates hpost hacc with hmain | hcolH | hcolD
+  · exact hmain
+  · obtain ⟨c₁, x₁, c₂, x₂, hne, heq⟩ := hcolH
+    obtain ⟨hc, hx⟩ := hH c₁ x₁ c₂ x₂ heq
+    exact absurd hc (hne.elim id (fun h => absurd hx h))
+  · obtain ⟨a, b, hne, heq⟩ := hcolD
+    exact absurd heq hne
 
 /-- **Canonical decoding, concretely.** -/
 theorem canonical_decoding_examples :

@@ -503,18 +503,69 @@ class ContinualTTTSession:
         self._span_ranges: Dict[str, List[Tuple[int, int]]] = {}
         self._audit_events: List[Optional[Tuple[List[int], List[int], int]]] = []
         self._erased_positions: set[int] = set()
+        self._tombstoned_skill_digests: set[str] = set()
+        self._tombstoned_role_digests: set[str] = set()
         self._lock = threading.RLock()
         self._fenced_reason: Optional[str] = None
+
+    @staticmethod
+    def _tombstone_skill_digest(span_id: str) -> str:
+        return hashlib.sha256(b"JUBILEE-TTT-TOMB-SKILL:" + span_id.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _tombstone_role_digest(role_key: str) -> str:
+        return hashlib.sha256(b"JUBILEE-TTT-TOMB-ROLE:" + role_key.encode("utf-8")).hexdigest()
+
+    def _is_span_tombstoned_locked(self, span_id: str, role_key: str) -> bool:
+        return (
+            span_id in self.cstar.tombstoned_skills
+            or span_id in self.cstar.graduated_skills
+            or span_id in self.cstar.sticky_refused_skills
+            or role_key in self.cstar.tombstoned_roles
+            or self._tombstone_skill_digest(span_id) in self._tombstoned_skill_digests
+            or self._tombstone_role_digest(role_key) in self._tombstoned_role_digests
+        )
 
     def __getstate__(self) -> Dict[str, Any]:
         with self._lock:
             self._sync_cstar_locked()
             st = dict(self.__dict__)
             st.pop("_lock", None)
+            # Strip ALL plaintext excised/tombstoned/graduated/refused keys & roles from serialized
+            # pickle state so excised span IDs (e.g. b'victim') NEVER appear in pickle.dumps(),
+            # while preserving sticky re-enrollment rejection via SHA-256 digests.
+            skill_digests = set(self._tombstoned_skill_digests)
+            role_digests = set(self._tombstoned_role_digests)
+            cstar_clean = CStarTwoPhaseSemilattice()
+            with self.cstar._lock:
+                live_skills = set(self.cstar.active_skills)
+                live_roles_by_skill = dict(self.cstar.skill_roles)
+                dead_skills = (
+                    set(self.cstar.tombstoned_skills)
+                    | set(self.cstar.graduated_skills)
+                    | set(self.cstar.sticky_refused_skills)
+                    | (set(self.cstar.enrolled_ever) - live_skills)
+                )
+                live_roles = {live_roles_by_skill[s] for s in live_skills if s in live_roles_by_skill}
+                dead_roles = set(self.cstar.tombstoned_roles) | (set(self.cstar.role_claims.keys()) - live_roles)
+                for sid in sorted(live_skills):
+                    cstar_clean.enroll(sid, role_key=live_roles_by_skill.get(sid))
+                for sid in dead_skills:
+                    skill_digests.add(self._tombstone_skill_digest(sid))
+                for rk in dead_roles:
+                    role_digests.add(self._tombstone_role_digest(rk))
+            st["cstar"] = cstar_clean
+            st["_erased_positions"] = set()
+            st["_tombstoned_skill_digests"] = skill_digests
+            st["_tombstoned_role_digests"] = role_digests
             return st
 
     def __setstate__(self, state: Dict[str, Any]) -> None:
         self.__dict__.update(state)
+        if not hasattr(self, "_tombstoned_skill_digests"):
+            self._tombstoned_skill_digests = set()
+        if not hasattr(self, "_tombstoned_role_digests"):
+            self._tombstoned_role_digests = set()
         self._lock = threading.RLock()
 
     def _assert_not_fenced(self) -> None:
@@ -582,12 +633,7 @@ class ContinualTTTSession:
             require(self.forest.n < self.forest.limit, "ContinualTTTSession forest capacity exhausted")
             if span_id is not None:
                 rk = f"ttt_span:{span_id}"
-                if (
-                    span_id in self.cstar.tombstoned_skills
-                    or span_id in self.cstar.graduated_skills
-                    or span_id in self.cstar.sticky_refused_skills
-                    or rk in self.cstar.tombstoned_roles
-                ):
+                if self._is_span_tombstoned_locked(span_id, rk):
                     return False
                 if span_id not in self.cstar.active_skills:
                     allowed, _ = self.cstar.check_sticky_guard(span_id, role_key=rk)
@@ -647,12 +693,7 @@ class ContinualTTTSession:
                 return 0
             if span_id is not None:
                 rk = f"ttt_span:{span_id}"
-                if (
-                    span_id in self.cstar.tombstoned_skills
-                    or span_id in self.cstar.graduated_skills
-                    or span_id in self.cstar.sticky_refused_skills
-                    or rk in self.cstar.tombstoned_roles
-                ):
+                if self._is_span_tombstoned_locked(span_id, rk):
                     return 0
                 if span_id not in self.cstar.active_skills:
                     ok, _ = self.cstar.enroll(span_id, role_key=rk)

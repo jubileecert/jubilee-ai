@@ -1,4 +1,12 @@
-"""Jubilee AI v9.0.0 — Stage-10 Live NVIDIA A100 Frontier Drop-In Silicon Gauntlet.
+"""[HISTORICAL / DIAGNOSTIC BENCHMARK SCRIPT — QUARANTINED LEGACY SUBTESTS]
+
+WARNING (v10.3.2 Audit Disclosure): Several subtests in this legacy v9.0 script use synthetic
+unit-level probes rather than full end-to-end LLM evaluations — in particular, the Stage 10D
+Forced-JSON jailbreak loop tests a fixed 3-token synthetic logit vector `[1e6, 5e5, -1e6]`
+repeated 100x to verify the lexicographic mask algebra, NOT 100 distinct live adversarial
+LLM prompts. Do NOT cite Stage 10D's synthetic 3-token loop as an empirical LLM jailbreak rate.
+
+Jubilee AI v9.0.0 — Stage-10 Live NVIDIA A100 Frontier Drop-In Silicon Gauntlet.
 
 Verifies all 7 Operation Frontier Drop-In Domains (`F1..F7`) and all 6 shipped-engine fixes
 empirically on live NVIDIA A100 silicon (`Qwen/Qwen2.5-7B-Instruct` + `Qwen/Qwen2.5-0.5B`)

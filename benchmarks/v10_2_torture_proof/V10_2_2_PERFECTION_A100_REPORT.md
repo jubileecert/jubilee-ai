@@ -2,7 +2,9 @@
 
 **Modal Run:** `ap-VhS89ik0mHOgX5h8pVgKcS` (`NVIDIA A100-SXM4-80GB`, PyTorch `2.6.0+cu124`, NumPy `2.2.2`, elapsed `278.96 s`)  
 **Sealed Receipt:** [`V10_2_2_PERFECTION_A100_RECEIPT.json`](V10_2_2_PERFECTION_A100_RECEIPT.json)  
-**Ed25519 Payload SHA-256:** `7ead22d02caa7a94672cabd425cf07aa12786ceb3269e6d8cf7782a625d35b70` (`offline_verified: true`, ephemeral CSPRNG key)
+**Ed25519 Payload SHA-256:** `7ead22d02caa7a94672cabd425cf07aa12786ceb3269e6d8cf7782a625d35b70` (`offline_verified: true`, **`EPHEMERAL_SESSION_CSPRNG`** signing mode)
+
+> **Methodological Disclosure (v10.3.2):** The `100k` and `1M` CHORD scale corpora are synthetic 2-way blends seeded from `5,183` real SciFact `BAAI/bge-m3` docs (`94.8%`–`99.5%` blended). GPU query timings (`0.986 ms`, `1.863 ms`) time device search and survivor transfer, excluding host query packing and host top-k sorting.
 
 ---
 

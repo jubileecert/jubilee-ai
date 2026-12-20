@@ -341,6 +341,7 @@ class ExactGrassmannProjectorBank:
         self._pool_int: List[List[int]] = [[0] * self.dim for _ in range(self.dim)]
         self._tenant_q: Dict[str, List[List[int]]] = {}
         self._tombstones: Set[str] = set()
+        self._private_release_counter: int = 0
 
     def _encode_projector(self, basis: np.ndarray) -> List[List[int]]:
         u = np.asarray(basis, dtype=np.float64)
@@ -462,7 +463,7 @@ class ExactGrassmannProjectorBank:
         _require(math.isfinite(sigma_val) and sigma_val >= 0.0, "sigma_ticks must be finite and >= 0.")
         private = sigma_val > 0.0
 
-        if self.active_count == 0:
+        if not private and self.active_count == 0:
             return GrassmannConsensusResult(
                 basis=np.eye(self.dim, self.rank, dtype=np.float64),
                 eigenvalues=np.zeros((self.dim,), dtype=np.float64),
@@ -478,21 +479,34 @@ class ExactGrassmannProjectorBank:
             [[float(Fraction(v, self.scale)) for v in row] for row in self._pool_int],
             dtype=np.float64,
         )
+        reported_tenants = self.active_count
         if private:
             sigma_exact = Fraction.from_float(sigma_val)
-            rho_step_exact = Fraction(self.scale * self.scale * self.rank, 2) / (sigma_exact * sigma_exact)
+            sigma_count = max(1.0, sigma_val / float(self.scale))
+            sigma_count_exact = Fraction.from_float(sigma_count)
+            rho_mat_exact = Fraction(self.scale * self.scale * self.rank, 2) / (sigma_exact * sigma_exact)
+            rho_cnt_exact = Fraction(1, 2) / (sigma_count_exact * sigma_count_exact)
+            rho_step_exact = rho_mat_exact + rho_cnt_exact
             next_spent_exact = self._zcdp_spent_exact + rho_step_exact
             if next_spent_exact > self._zcdp_budget_exact:
+                # Fail closed WITHOUT leaking un-noised active_count on budget exhaustion!
                 return GrassmannConsensusResult(
                     basis=np.zeros((self.dim, self.rank), dtype=np.float64),
                     eigenvalues=np.zeros((self.dim,), dtype=np.float64),
                     spectral_gap=0.0,
-                    active_tenants=self.active_count,
+                    active_tenants=0,
                     private_released=False,
                     abstained=True,
                     zcdp_rho_spent=self.zcdp_spent,
                 )
-            rng = np.random.default_rng(rng_seed)
+            self._private_release_counter += 1
+            if rng_seed is None:
+                rng = np.random.default_rng()
+            else:
+                if isinstance(rng_seed, (bool, np.bool_)) or not isinstance(rng_seed, int):
+                    raise ValueError("rng_seed must be an int or None.")
+                # Fold monotonic release counter into SeedSequence so repeated calls NEVER reuse noise!
+                rng = np.random.default_rng(np.random.SeedSequence([int(rng_seed), self._private_release_counter]))
             # Symmetric upper-triangular discrete-Gaussian perturbation
             noise = np.zeros((self.dim, self.dim), dtype=np.float64)
             tri = np.triu_indices(self.dim)
@@ -500,6 +514,8 @@ class ExactGrassmannProjectorBank:
             noise[tri] = raw_z
             noise = noise + np.triu(noise, 1).T
             mat_scaled = mat_scaled + (noise / float(self.scale))
+            # Perturb active tenant count under the charged zCDP count budget (zero un-noised count leak!)
+            reported_tenants = max(0, int(round(float(self.active_count) + float(rng.normal(0.0, sigma_count)))))
             self._zcdp_spent_exact = next_spent_exact
             self.zcdp_spent = float(next_spent_exact)
 
@@ -512,7 +528,7 @@ class ExactGrassmannProjectorBank:
             basis=eigvecs[:, : self.rank].copy(),
             eigenvalues=eigvals,
             spectral_gap=gap,
-            active_tenants=self.active_count,
+            active_tenants=reported_tenants,
             private_released=private,
             abstained=False,
             zcdp_rho_spent=self.zcdp_spent,

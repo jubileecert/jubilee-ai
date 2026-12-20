@@ -1,4 +1,11 @@
-"""A100 benchmark. Requires staged data and torchvision ViT-B/16 state dict.
+"""[HISTORICAL / DIAGNOSTIC BENCHMARK SCRIPT — 1-EPOCH BASELINE BUDGET DISCLOSURE]
+
+WARNING (v10.3.2 Audit Disclosure): This legacy comparison harness configures `epochs=1` for
+gradient-based continual-learning baselines (`HiDe-Prompt`, `CODA-Prompt`, `DER++`, `SLCA`) under
+a fixed single-pass budget. Results reflect 1-epoch compute-matched behavior and MUST NOT be cited
+as fully converged multi-epoch baseline accuracy.
+
+A100 benchmark. Requires staged data and torchvision ViT-B/16 state dict.
 No remote imports, telemetry, model hub or dataset downloads. See REPORT.md.
 """
 from __future__ import annotations

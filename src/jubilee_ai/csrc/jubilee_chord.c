@@ -229,7 +229,7 @@ API int chord_pack_hi8_adaptive(
             if (qv > 127) qv = 127;
             if (qv < -127) qv = -127;
             hrow[j] = (i8)qv;
-            r = v - (qv << sx);
+            r = v - qv * (1 << sx);
             h2 += (u64)((i64)qv * (i64)qv);
             e2 += (u64)((i64)r * (i64)r);
         }
@@ -296,7 +296,7 @@ API int chord_pack_hi4_adaptive(
             u8 lo_nib, hi_nib = 8u;
             if (q0 > 7) q0 = 7;
             if (q0 < -7) q0 = -7;
-            r0 = v0 - (q0 << s4);
+            r0 = v0 - q0 * (1 << s4);
             h2 += (u64)((i64)q0 * (i64)q0);
             e2 += (u64)((i64)r0 * (i64)r0);
             lo_nib = (u8)(q0 + 8);
@@ -306,7 +306,7 @@ API int chord_pack_hi4_adaptive(
                 int r1;
                 if (q1 > 7) q1 = 7;
                 if (q1 < -7) q1 = -7;
-                r1 = v1 - (q1 << s4);
+                r1 = v1 - q1 * (1 << s4);
                 h2 += (u64)((i64)q1 * (i64)q1);
                 e2 += (u64)((i64)r1 * (i64)r1);
                 hi_nib = (u8)(q1 + 8);
@@ -368,7 +368,7 @@ API int chord_scan_hi8_adaptive(
         if (qv > 127) qv = 127;
         if (qv < -127) qv = -127;
         q_hi[j] = (i8)qv;
-        r = v - (qv << sq);
+        r = v - qv * (1 << sq);
         q2 += (u64)((i64)v * (i64)v);
         eq2 += (u64)((i64)r * (i64)r);
     }
@@ -420,8 +420,8 @@ API int chord_scan_hi8_adaptive(
                 for (jj = 0; jj < d; jj++) {
                     c += (int)hrow[jj] * (int)q_hi[jj];
                 }
-                ub = ((i64)c << (sx + sq))
-                   + (((i64)sq_eq * (i64)sq_h2[ii]) << sx)
+                ub = ((i64)c * (1LL << (sx + sq)))
+                   + ((i64)((u64)sq_eq * (u64)sq_h2[ii]) * (1LL << sx))
                    + ((i64)sq_q2 * (i64)sq_e2[ii]);
                 if (ub < lfloor) {
                     keep[ii] = 0u;
@@ -462,8 +462,8 @@ API int chord_scan_hi8_adaptive(
             for (j = 0; j < d; j++) {
                 c += (int)hrow[j] * (int)q_hi[j];
             }
-            ub = ((i64)c << (sx + sq))
-               + (((i64)sq_eq * (i64)sq_h2[i]) << sx)
+            ub = ((i64)c * (1LL << (sx + sq)))
+               + ((i64)((u64)sq_eq * (u64)sq_h2[i]) * (1LL << sx))
                + ((i64)sq_q2 * (i64)sq_e2[i]);
             if (ub < floor_val) {
                 keep[i] = 0u;
@@ -542,7 +542,7 @@ API int chord_scan_hi4_hi8_cascade(
         if (qv > 127) qv = 127;
         if (qv < -127) qv = -127;
         q_hi[j] = (i8)qv;
-        r = v - (qv << sq);
+        r = v - qv * (1 << sq);
         q2 += (u64)((i64)v * (i64)v);
         eq2 += (u64)((i64)r * (i64)r);
     }
@@ -611,8 +611,8 @@ API int chord_scan_hi4_hi8_cascade(
                 int h0 = (int)(packed & 0x0Fu) - 8;
                 c4 += h0 * (int)q_hi[d - 1u];
             }
-            ub4 = ((i64)c4 << (s4 + sq))
-                + (((i64)sq_eq * (i64)sq_h4[ii]) << s4)
+            ub4 = ((i64)c4 * (1LL << (s4 + sq)))
+                + ((i64)((u64)sq_eq * (u64)sq_h4[ii]) * (1LL << s4))
                 + ((i64)sq_q2 * (i64)sq_e4[ii]);
             if (ub4 < lfloor) {
                 keep[ii] = 0u;
@@ -637,8 +637,8 @@ API int chord_scan_hi4_hi8_cascade(
                 for (jj = 0; jj < d; jj++) {
                     c8 += (int)hrow[jj] * (int)q_hi[jj];
                 }
-                ub8 = ((i64)c8 << (s8 + sq))
-                    + (((i64)sq_eq * (i64)sq_h8[ii]) << s8)
+                ub8 = ((i64)c8 * (1LL << (s8 + sq)))
+                    + ((i64)((u64)sq_eq * (u64)sq_h8[ii]) * (1LL << s8))
                     + ((i64)sq_q2 * (i64)sq_e8[ii]);
                 if (ub8 < lfloor) {
                     keep[ii] = 0u;
@@ -724,7 +724,7 @@ API int chord_ghost_calibrate_exact_c99(
             if (qv > 127) qv = 127;
             if (qv < -127) qv = -127;
             q0_hi[k] = (i8)qv;
-            r = v - (qv << sq0);
+            r = v - qv * (1 << sq0);
             q0_2 += (u64)((i64)v * (i64)v);
             eq0_2 += (u64)((i64)r * (i64)r);
         }
@@ -751,8 +751,8 @@ API int chord_ghost_calibrate_exact_c99(
             for (k = 0; k < d; k++) {
                 c += (int)hrow[k] * (int)q0_hi[k];
             }
-            ub0 = ((i64)c << (sx + sq0))
-                + (((i64)sq_eq0 * (i64)d0_sq_h2[j]) << sx)
+            ub0 = ((i64)c * (1LL << (sx + sq0)))
+                + ((i64)((u64)sq_eq0 * (u64)d0_sq_h2[j]) * (1LL << sx))
                 + ((i64)sq_q0 * (i64)d0_sq_e2[j]);
             if (ub0 - doc_bias[j] < v2 || ub0 - doc_bias[j] <= 0LL) {
                 continue;

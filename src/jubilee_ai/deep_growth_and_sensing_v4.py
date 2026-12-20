@@ -1,5 +1,10 @@
-"""Jubilee AI v4.0 — Composable Non-Abelian Growth, Bit-Exact Quadratic Shear Silicon,
-Deletion-Stable Top-M Caching, Affine Packet Separation & Active Sensing.
+"""[ANALYTICAL_REFERENCE_MODEL — NOT PRODUCTION HARDWARE/RUNTIME]
+
+Jubilee AI v4.0 — Analytical Reference Model for Composable Non-Abelian Growth, Bit-Exact Quadratic
+Shear Silicon, Deletion-Stable Top-M Caching, Affine Packet Separation & Active Sensing.
+
+Scope notice: Pure-Python/NumPy analytical reference/simulation model mirroring the Lean 4.36.0
+theorems below; not a production silicon/sensor runtime.
 
 Pure NumPy + standard library (zero `assert` statements).
 Directly mirrors the formally verified Lean 4.36.0 theorems in:

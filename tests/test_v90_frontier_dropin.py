@@ -593,7 +593,7 @@ class TestV90FrontierDropIn(unittest.TestCase):
         self.assertFalse(verdict.passed)
 
     def test_08_v90_release_hygiene_zero_asserts_and_paths(self) -> None:
-        self.assertEqual(ja.__version__, "10.3.1")
+        self.assertEqual(ja.__version__, "10.3.2")
         local_user_pat = re.compile(r"C:" + (chr(92) * 2) + r"Users", re.IGNORECASE)
         for fname in (
             "frontier_serving_v9.py",

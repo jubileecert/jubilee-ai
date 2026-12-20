@@ -1,4 +1,9 @@
-"""Jubilee AI v4.0 — Formal Red-Team Obstruction & Non-Vacuity Regression Gates.
+"""[ANALYTICAL_REFERENCE_MODEL — NOT PRODUCTION HARDWARE/RUNTIME]
+
+Jubilee AI v4.0 — Analytical Reference Model for Formal Red-Team Obstruction & Non-Vacuity Regression Gates.
+
+Scope notice: Pure-Python/NumPy analytical simulation model mirroring the mathematical lower bounds
+and obstruction proofs below; not a production inference runtime.
 
 Pure NumPy + standard library (zero `assert` statements).
 Encodes the seven newly proved mathematical obstructions and three `ready_for_v4 = false`

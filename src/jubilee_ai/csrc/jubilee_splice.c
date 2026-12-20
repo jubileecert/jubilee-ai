@@ -134,7 +134,7 @@ static void sha256_oneshot(const u8 *data, u32 len, u8 out[32]) {
     u8 blk[64];
     u32 pos = 0u;
     u32 rem, i;
-    while (pos + 64u <= len) {
+    while (len - pos >= 64u) {
         sha256_compress(st, data + pos);
         pos += 64u;
     }
@@ -214,7 +214,7 @@ static void heapsort_indices_by_key(u32 *idx, u32 n, const u8 *keys32) {
     start = n >> 1;
     while (start > 0u) {
         u32 root = --start;
-        while ((root << 1) + 1u < n) {
+        while (root < (n >> 1) && (u64)root * 2ULL + 1ULL < (u64)n) {
             u32 child = (root << 1) + 1u;
             u32 swap_i = root;
             if (cmp32(keys32 + (u64)idx[swap_i] * 32ULL, keys32 + (u64)idx[child] * 32ULL) < 0) {
@@ -241,7 +241,7 @@ static void heapsort_indices_by_key(u32 *idx, u32 n, const u8 *keys32) {
             idx[end] = idx[0];
             idx[0] = tmp;
         }
-        while ((root << 1) + 1u < end) {
+        while (root < (end >> 1) && (u64)root * 2ULL + 1ULL < (u64)end) {
             u32 child = (root << 1) + 1u;
             u32 swap_i = root;
             if (cmp32(keys32 + (u64)idx[swap_i] * 32ULL, keys32 + (u64)idx[child] * 32ULL) < 0) {
@@ -352,7 +352,7 @@ API int splice_c_build_cold(
         *out_root = SPLICE_NONE;
         return 0;
     }
-    if (!keys32 || !vals32 || !nodes || !order_scratch || arena_cap < count * 2u) {
+    if (!keys32 || !vals32 || !nodes || !order_scratch || count > (arena_cap >> 1)) {
         return -1;
     }
     for (i = 0u; i < count; i++) order_scratch[i] = i;
@@ -431,6 +431,7 @@ API int splice_c_prove(
     cur = root;
     while (nodes[cur].bit < 256u) {
         const SpliceNode *nd = &nodes[cur];
+        if (depth >= 256u) return -3;
         path_bits[depth] = (u8)nd->bit;
         if (key_get_bit(key32, nd->bit)) {
             path_sibs[depth] = nd->left;
@@ -440,7 +441,6 @@ API int splice_c_prove(
             cur = nd->left;
         }
         depth++;
-        if (depth > 256u) return -3;
     }
     need = 72u + depth * 33u;
     if (max_len < need) return -2;
@@ -628,7 +628,7 @@ static u32 insert_one_rec(
         if (diff < cur_bit) {
             u32 lid, fid;
             SpliceNode *lnd, *fnd;
-            if (*io_used + 2u > cap) { *err = -2; return cur; }
+            if (*io_used > cap || cap - *io_used < 2u) { *err = -2; return cur; }
             lid = (*io_used)++;
             fid = (*io_used)++;
             lnd = &nodes[lid];

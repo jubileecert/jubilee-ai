@@ -379,7 +379,8 @@ class TestTrack3NonOrthogonalComposition(unittest.TestCase):
             d_model=self.d_model, d_ff=128, vocab_size=48, num_layers=self.num_layers, seed=123
         )
         Q_last = self.frames[-1].Q_W
-        assert Q_last is not None
+        if Q_last is None:
+            raise AssertionError("Expected non-None Q_W on final frame")
         u_sh_last = Q_last[:, 0]
         for k in range(max_K):
             U_k = Q_last[:, 1 + max_K + k * classes_per_task : 1 + max_K + (k + 1) * classes_per_task]
@@ -418,7 +419,8 @@ class TestTrack3NonOrthogonalComposition(unittest.TestCase):
                     V_k = V_q[:, 1 + k * classes_per_task : 1 + (k + 1) * classes_per_task]
                     for l_idx in range(self.num_layers):
                         Q_l = self.frames[l_idx].Q_W
-                        assert Q_l is not None
+                        if Q_l is None:
+                            raise AssertionError("Expected non-None Q_W on layer frame")
                         b_col0 = w_sh * Q_l[:, 0] + w_aux * Q_l[:, 1 + k]
                         U_un_l = Q_l[:, 1 + max_K + k * classes_per_task : 1 + max_K + (k + 1) * classes_per_task]
                         gain_l = 0.20 if l_idx < self.num_layers - 1 else 1.00

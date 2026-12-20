@@ -336,7 +336,8 @@ class TestOursGDeepGenerativeTrack1(unittest.TestCase):
                 self.assertEqual(hot_ood["emitted_token_ids"], base_ood["emitted_token_ids"])
                 self.assertEqual(hot_ood["kv_sha256"], base_ood["kv_sha256"])
                 self.assertEqual(hot_ood["kv_provenance_sha256"], base_ood["kv_provenance_sha256"])
-                assert hot_ood["last_logits"] is not None and base_ood["last_logits"] is not None
+                if hot_ood["last_logits"] is None or base_ood["last_logits"] is None:
+                    self.fail("Expected non-None last_logits on OOD comparison")
                 np.testing.assert_array_equal(
                     hot_ood["last_logits"].view(np.uint32), base_ood["last_logits"].view(np.uint32)
                 )
@@ -455,7 +456,8 @@ class TestOursGDeepGenerativeTrack1(unittest.TestCase):
                 for p in probe_prompts:
                     rh = hot.generate_turn(p, max_new_tokens=3)
                     rc = cold.generate_turn(p, max_new_tokens=3)
-                    assert rh["last_logits"] is not None and rc["last_logits"] is not None
+                    if rh["last_logits"] is None or rc["last_logits"] is None:
+                        self.fail("Expected non-None last_logits on turn comparison")
                     diff = float(np.max(np.abs(rh["last_logits"].astype(np.float64) - rc["last_logits"].astype(np.float64))))
                     if diff > max_logit_diff_across_50:
                         max_logit_diff_across_50 = diff

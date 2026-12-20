@@ -42,11 +42,11 @@ class TestEndToEndLifecycle(unittest.TestCase):
                 proposer_id="zone_u_researcher_1",
             )
             self.assertTrue(rep_c.admitted)
-            self.assertIsNotNone(rep_c.evidence_verdict)
-            assert rep_c.evidence_verdict is not None
+            if rep_c.evidence_verdict is None:
+                self.fail("Expected non-None evidence_verdict")
             self.assertTrue(rep_c.evidence_verdict.accepted)
-            self.assertIsNotNone(rep_c.p4_lora_spectral_norm)
-            assert rep_c.p4_lora_spectral_norm is not None
+            if rep_c.p4_lora_spectral_norm is None:
+                self.fail("Expected non-None p4_lora_spectral_norm")
             self.assertLessEqual(rep_c.p4_lora_spectral_norm, 0.8 + 1e-6)
 
             rep_f = model.learn_skill("format_json_style", ds["format_json_style"], lane="format")

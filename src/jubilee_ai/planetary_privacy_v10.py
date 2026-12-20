@@ -1631,8 +1631,9 @@ class CrossColumnRobustPrivatePool:
             overlap_ok = False
 
         # Raw additive statistics prepared & validated BEFORE debiting the GDP odometer (R4A-07)!
-        # Scale arbitrary-precision integer sums before narrowing to binary64 so huge grid scales (e.g. 2^350) never overflow.
-        delta_q = Fraction(1, self.grid_scale)
+        # Scale arbitrary-precision integer sums by exact delta = clip_radius / grid_scale so sum_x
+        # and QV share identical physical units with exact_live_statistics() and clip_radius!
+        delta_q = Fraction(self.clip_radius) / Fraction(self.grid_scale)
         sum_x = np.array([float(Fraction(v) * delta_q) for v in self._sum_z], dtype=np.float64)
         max_cross_int = max((abs(v) for row in self._sum_cross for v in row), default=0)
         if max_cross_int <= (1 << 900):

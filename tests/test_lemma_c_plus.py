@@ -309,7 +309,8 @@ class TestLemmaCPlusVerified(unittest.TestCase):
             for sid, lane in perm:
                 rep = m.learn_skill(sid, ds[sid], lane=lane, use_lemma_c_plus=True, hard_w_cert_cap=True)
                 self.assertTrue(rep.admitted)
-                assert rep.w_cert_plus_nats is not None
+                if rep.w_cert_plus_nats is None:
+                    self.fail("Expected non-None w_cert_plus_nats")
                 self.assertLess(rep.w_cert_plus_nats, KV2_TARGET_BAR_NATS)
             z_served, _ = m.serve_logits_with_audit("movie review stellar acting wonderful cinematography rating")
             perm_logits_shas.add(z_served.tobytes())
@@ -478,7 +479,8 @@ class TestLemmaCPlusVerified(unittest.TestCase):
         ds = _demo_skill_datasets()
         llm = ContinualLLM.create_offline_demo(seed=42, root_credential=RootCredential.from_seed(b"qmargin_root"))
         rep = llm.learn_skill("sentiment_reviews", ds["sentiment_reviews"], lane="content", use_lemma_c_plus=True)
-        assert rep.w_cert_plus_nats is not None
+        if rep.w_cert_plus_nats is None:
+            self.fail("Expected non-None w_cert_plus_nats")
         comp_sk = llm.comp_bank.active_skills["sentiment_reviews"]
         if rep.w_cert_plus_nats > 0.0:
             self.assertGreaterEqual(comp_sk.w_cert_nats, rep.w_cert_plus_nats + 1.0 / float(COMP_QUANTUM_SCALE) - 1e-15)

@@ -1762,8 +1762,8 @@ class VisionCILAdversarialGuard:
                 reason="NONFINITE_OR_BAD_SHAPE_GATE_CLOSED",
             )
         if self.neurogenesis_ctrl is not None:
-            uid = getattr(unit, "unit_id", None)
-            if uid is not None and not self.neurogenesis_ctrl.cstar.is_live(str(uid)):
+            uid = getattr(unit, "key", None)
+            if uid is None or not self.neurogenesis_ctrl.cstar.is_live(str(uid)):
                 closed_out = unit.apply(h_arr, gate_open=False)
                 return NeuroGenesisGuardResult(
                     gate_opened=False,

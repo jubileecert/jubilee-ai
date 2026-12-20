@@ -105,7 +105,8 @@ if triton is not None:
 
     @triton.jit
     def _tile(X, rows, col, K, N):
-        idx = rows[:, None].to(tl.int64) * N + col[None, :]
+        n64 = tl.full((), N, tl.int64)
+        idx = rows[:, None].to(tl.int64) * n64 + col[None, :].to(tl.int64)
         ok = (rows[:, None] < K) & (col[None, :] < N)
         return tl.load(X + idx, mask=ok, other=-2147483648).to(tl.int64)
 
@@ -113,10 +114,11 @@ if triton is not None:
     def mw_e5_block_encode_kernel(X, Shift, Top, Meta, Sticky, K, N,
                                   MODE: tl.constexpr, R: tl.constexpr, B: tl.constexpr):
         # MODE 0: inline exponent, 1: prepass for split grids, 2: given common shift
-        block = tl.program_id(0)
-        group = tl.program_id(1)
-        col = block * B + tl.arange(0, B)
-        r = tl.arange(0, R)
+        block = tl.program_id(0).to(tl.int64)
+        group = tl.program_id(1).to(tl.int64)
+        n64 = tl.full((), N, tl.int64)
+        col = block * B + tl.arange(0, B).to(tl.int64)
+        r = tl.arange(0, R).to(tl.int64)
         if MODE == 1:
             peak = tl.full((), 0, tl.int32)
             for j in range(0, K, R):
@@ -141,10 +143,10 @@ if triton is not None:
             total = tl.sum(tl.where(w < 0, -q, q), 0)
             meta = _or_axis(_meta(w, e, (trunc << right) != m))
             fail = _failed(total, meta, s, tl.minimum(K - group * R, R))
-            out = group.to(tl.int64) * N + col
-            tl.store(Top + out, total, mask=col < N)
-            tl.store(Meta + out, meta | (fail.to(tl.int32) << 5), mask=col < N)
-            tl.store(Sticky + group.to(tl.int64) * tl.cdiv(N, B) + block,
+            out = group * n64 + col
+            tl.store(Top + out, total, mask=col < n64)
+            tl.store(Meta + out, meta | (fail.to(tl.int32) << 5), mask=col < n64)
+            tl.store(Sticky + group * tl.cdiv(n64, B) + block,
                      tl.max(fail.to(tl.int32), 0))
 
     @triton.jit
@@ -158,7 +160,7 @@ if triton is not None:
         f = tl.full((B,), 0, tl.int64)
         meta = tl.full((B,), 0, tl.int32)
         for start in range(0, K, R):
-            w = _tile(X, tl.arange(0, R) + start, col, K, N)
+            w = _tile(X, tl.arange(0, R).to(tl.int64) + start, col, K, N)
             exp, mant, pos = _split(w)
             if FULL:
                 meta = meta | _or_axis(_meta(w, exp, mant < 0))
@@ -222,9 +224,11 @@ if triton is not None:
                                               Index, Tails, K, N, Groups, Stride,
                                               ROLE: tl.constexpr, R: tl.constexpr, B: tl.constexpr):
         # ROLE 0 standalone, 1 collapse local groups, 2 global certify, 3 finish with wire tails
-        block = tl.program_id(0)
-        col = block * B + tl.arange(0, B)
-        valid = col < N
+        block = tl.program_id(0).to(tl.int64)
+        n64 = tl.full((), N, tl.int64)
+        stride64 = tl.full((), Stride, tl.int64)
+        col = block * B + tl.arange(0, B).to(tl.int64)
+        valid = col < n64
         s = tl.load(Shift + block).to(tl.int64)
         top = tl.full((B,), 0, tl.int64)
         meta = tl.full((B,), 0, tl.int32)
@@ -233,8 +237,8 @@ if triton is not None:
             meta = tl.load(Meta + col, mask=valid, other=0).to(tl.int32) & 31
         else:
             for start in range(0, Groups, R):
-                rows = start + tl.arange(0, R)
-                off = rows[:, None].to(tl.int64) * N + col[None, :]
+                rows = start + tl.arange(0, R).to(tl.int64)
+                off = rows[:, None] * n64 + col[None, :]
                 ok = (rows[:, None] < Groups) & valid[None, :]
                 top = top + tl.sum(tl.load(Top + off, mask=ok, other=0), 0)
                 meta = meta | _or_axis(tl.load(Meta + off, mask=ok, other=0).to(tl.int32))
@@ -258,10 +262,10 @@ if triton is not None:
                 if ROLE == 0:
                     digits = _digits(X, col, s, K, N, R, B, False)
                 else:
-                    off2 = tl.load(Index + block).to(tl.int64) + tl.arange(0, B)
+                    off2 = tl.load(Index + block).to(tl.int64) + tl.arange(0, B).to(tl.int64)
                     digits = ()
                     for i in tl.static_range(5):
-                        digits += (tl.load(Tails + off2 + i * Stride, mask=valid, other=0),)
+                        digits += (tl.load(Tails + off2 + i * stride64, mask=valid, other=0),)
                     digits += (tl.full((B,), 0, tl.int64),)
                 word = _wide_word(_normal(top, s, digits))
             else:
@@ -271,34 +275,37 @@ if triton is not None:
     @triton.jit
     def _export_kernel(X, Shift, Blocks, Digits, Meta, N, K, Stride, FULL: tl.constexpr,
                        R: tl.constexpr, B: tl.constexpr):
-        idx = tl.program_id(0)
+        idx = tl.program_id(0).to(tl.int64)
+        n64 = tl.full((), N, tl.int64)
+        stride64 = tl.full((), Stride, tl.int64)
         if FULL:
             block = idx
             s = tl.full((), 0, tl.int64)
         else:
-            block = tl.load(Blocks + idx).to(tl.int32)
+            block = tl.load(Blocks + idx).to(tl.int64)
             s = tl.load(Shift + block).to(tl.int64)
-        col = block * B + tl.arange(0, B)
+        col = block * B + tl.arange(0, B).to(tl.int64)
         digits = _digits(X, col, s, K, N, R, B, FULL)
         if FULL:
             norm = _normal(tl.full((B,), 0, tl.int64), s, digits)
             for i in tl.static_range(7):
-                tl.store(Digits + col.to(tl.int64) + i * Stride, norm[i], mask=col < N)
-            tl.store(Meta + col, digits[6], mask=col < N)
+                tl.store(Digits + col + i * stride64, norm[i], mask=col < n64)
+            tl.store(Meta + col, digits[6], mask=col < n64)
         else:
             for i in tl.static_range(5):
-                off = idx.to(tl.int64) * B + tl.arange(0, B) + i * Stride
-                tl.store(Digits + off, digits[i], mask=col < N)
+                off = idx * B + tl.arange(0, B).to(tl.int64) + i * stride64
+                tl.store(Digits + off, digits[i], mask=col < n64)
 
     @triton.jit
     def _uniform_finish(Digits, Meta, Result, N, B: tl.constexpr):
-        col = tl.program_id(0) * B + tl.arange(0, B)
+        n64 = tl.full((), N, tl.int64)
+        col = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B).to(tl.int64)
         digits = ()
         for i in tl.static_range(7):
-            digits += (tl.load(Digits + col.to(tl.int64) + i * N, mask=col < N, other=0),)
-        flags = tl.load(Meta + col, mask=col < N, other=0).to(tl.int32)
+            digits += (tl.load(Digits + col + i * n64, mask=col < n64, other=0),)
+        flags = tl.load(Meta + col, mask=col < n64, other=0).to(tl.int32)
         out = _special(_wide_word(digits), flags)
-        tl.store(Result + col, out.to(tl.int32), mask=col < N)
+        tl.store(Result + col, out.to(tl.int32), mask=col < n64)
 
 def _empty(x, shape, dtype=None):
     if torch is None:

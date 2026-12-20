@@ -1,5 +1,10 @@
-"""Jubilee AI v4.0 — Sub-Linear Causal Unlearning, Logarithmic Boundary Cache,
-Trace-Free Chip Rollback, Finite Healing & Bit-Exact 20-Byte Causal Fork.
+"""[ANALYTICAL_REFERENCE_MODEL — NOT PRODUCTION HARDWARE/RUNTIME]
+
+Jubilee AI v4.0 — Analytical Reference Model for Sub-Linear Causal Unlearning, Logarithmic Boundary
+Cache, Trace-Free Chip Rollback, Finite Healing & Bit-Exact 20-Byte Causal Fork.
+
+Scope notice: Pure-Python analytical reference/simulation model mirroring the Lean 4.36.0 theorems
+below; not a production hardware/chip runtime.
 
 Pure NumPy + standard library (zero `assert` statements).
 Directly mirrors the formally verified Lean 4.36.0 theorems in:

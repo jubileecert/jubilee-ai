@@ -1,4 +1,9 @@
-"""Jubilee AI v9.0 — Domains F2 & F3 Frontier Architecture & Silicon Numerics Engines.
+"""[ANALYTICAL_REFERENCE_MODEL — NOT PRODUCTION HARDWARE/RUNTIME]
+
+Jubilee AI v9.0 — Analytical Reference Model for Domains F2 & F3 Frontier Architecture & Silicon Numerics.
+
+Scope notice: Pure-Python/NumPy analytical simulation/reference implementations corresponding to
+`lean/V9M07..V9M18.lean`; NOT a production GPU/CUDA/TensorRT/MLA/MoE inference kernel.
 
 Pure-NumPy + stdlib runtime implementations certified by `lean/V9M07..V9M18.lean`:
   - `MoERouteMarginCertifier` & `dropless_moe_dispatch` (`V9-M07`, `V9-M08`)

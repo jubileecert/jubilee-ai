@@ -248,17 +248,24 @@ class TestLifelongJubileeTrack4(unittest.TestCase):
         self.assertTrue(r_gdpr.compressed_64kib)
         self.assertLessEqual(r_gdpr.persistent_bytes, 65536)
 
-        # Graduate `mature_sentiment` into Class-W (advancing sleep epoch 0 -> 1), then enroll new epoch-1 skill
-        _, c_payload = cllm.consolidation_payload_digest(["mature_sentiment"], graduate_from_revocable=True)
+        # Graduating consolidation MUST fail closed (refuses silent skill excision without weight distillation)
+        _, c_payload_grad = cllm.consolidation_payload_digest(["mature_sentiment"], graduate_from_revocable=True)
+        c_tok_grad = root.issue_consent_token("consolidate_to_class_w", c_payload_grad)
+        with self.assertRaises(NotImplementedError):
+            cllm.consolidate_to_class_w(["mature_sentiment"], consent_token=c_tok_grad, graduate_from_revocable=True)
+        self.assertIn("mature_sentiment", cllm.heads)
+
+        # Non-graduating sleep-epoch checkpoint advances epoch 0 -> 1, then enroll new epoch-1 skill
+        _, c_payload = cllm.consolidation_payload_digest(["mature_sentiment"], graduate_from_revocable=False)
         c_tok = root.issue_consent_token("consolidate_to_class_w", c_payload)
-        c_rec = cllm.consolidate_to_class_w(["mature_sentiment"], consent_token=c_tok, graduate_from_revocable=True)
+        c_rec = cllm.consolidate_to_class_w(["mature_sentiment"], consent_token=c_tok, graduate_from_revocable=False)
         self.assertEqual(c_rec.sleep_epoch_id, 1)
         r_ep1 = cllm.learn_skill(
             "ep1_content", ds["sentiment_reviews"], lane="content", tier=RevocabilityTier.SINGLE_RECORD_GDPR_EXACT_A2
         )
         self.assertEqual(r_ep1.pinned_epoch_id, 1)
         # Verify Hot == Cold across mixed epochs (epoch-0 pinned GDPR skills + epoch-1 skill)!
-        hc_rep = cllm.verify_hot_eq_cold(survivors=["gdpr_format", "safety_guard", "ep1_content"])
+        hc_rep = cllm.verify_hot_eq_cold(survivors=["gdpr_format", "mature_sentiment", "safety_guard", "ep1_content"])
         self.assertTrue(hc_rep.passed, f"Cross-epoch Hot == Cold failed: {hc_rep.checks}")
         self.assertEqual(hc_rep.max_abs_logit_diff, 0.0)
 

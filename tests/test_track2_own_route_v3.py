@@ -713,16 +713,24 @@ class TestTrack2OwnRouteV3(unittest.TestCase):
         )
         self.assertTrue(meta_wrapped_ood["is_base_passthrough"])
 
-        # Graduate `sk_content` into Class-W (advancing sleep epoch 0 -> 1); Epoch-0 anchor MUST stay immutable!
-        _, c_payload = cllm_v3.consolidation_payload_digest(["sk_content"], graduate_from_revocable=True)
+        # Graduating consolidation MUST fail closed (refuses silent skill deletion without weight distillation)
+        _, c_payload_grad = cllm_v3.consolidation_payload_digest(["sk_content"], graduate_from_revocable=True)
+        tok_grad = root.issue_consent_token("consolidate_to_class_w", c_payload_grad)
+        with self.assertRaises(NotImplementedError):
+            cllm_v3.consolidate_to_class_w(["sk_content"], consent_token=tok_grad, graduate_from_revocable=True)
+        self.assertIn("sk_content", cllm_v3.heads)
+
+        # Non-graduating sleep-epoch checkpoint advances epoch 0 -> 1 while Epoch-0 anchor stays immutable!
+        _, c_payload = cllm_v3.consolidation_payload_digest(["sk_content"], graduate_from_revocable=False)
         tok = root.issue_consent_token("consolidate_to_class_w", c_payload)
-        rec = cllm_v3.consolidate_to_class_w(["sk_content"], consent_token=tok, graduate_from_revocable=True)
+        rec = cllm_v3.consolidate_to_class_w(["sk_content"], consent_token=tok, graduate_from_revocable=False)
         self.assertEqual(rec.sleep_epoch_id, 1)
         self.assertEqual(cllm_v3.class_w_anchor.sha256(), anchor_sha_ep0)
         self.assertEqual(cllm_v3.class_w_anchor.pinned_epoch_id, 0)
 
-        survivors_4 = [f"sk_{ln.value}" for ln in NON_SAFETY_SKILL_LANES if ln != SkillLane.CONTENT]
-        hc = cllm_v3.verify_hot_eq_cold(survivors=survivors_4)
+        # Non-graduating sleep-epoch checkpoint keeps all 5 lanes live with bit-exact Hot == Cold!
+        survivors_5 = [f"sk_{ln.value}" for ln in NON_SAFETY_SKILL_LANES]
+        hc = cllm_v3.verify_hot_eq_cold(survivors=survivors_5)
         self.assertTrue(hc.passed, f"Post-sleep v3 Hot == Cold failed: {hc.checks}")
         self.assertEqual(hc.max_abs_logit_diff, 0.0)
 

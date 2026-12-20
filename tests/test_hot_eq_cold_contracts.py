@@ -122,7 +122,8 @@ class TestHotEqColdContracts(unittest.TestCase):
                 self.assertTrue(cold.enroll(slots[sid]))
 
         self.assertEqual(hot.canonical_table_sha256(), cold.canonical_table_sha256())
-        assert hot.bucket_index is not None and cold.bucket_index is not None
+        if hot.bucket_index is None or cold.bucket_index is None:
+            self.fail("Expected non-None bucket_index on hot and cold routers")
         self.assertEqual(hot.bucket_index.canonical_digest(), cold.bucket_index.canonical_digest())
 
         # Verify 0 false negatives vs brute-force scan AND real sublinear pruning!

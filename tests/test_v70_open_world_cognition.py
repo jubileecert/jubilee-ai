@@ -382,7 +382,7 @@ class TestV70OpenWorldCognition(unittest.TestCase):
         self.assertEqual(stale, (untouched[0],))
 
     def test_07_v70_version_exports_zero_asserts_and_lean_presence(self) -> None:
-        self.assertEqual(jubilee_ai.__version__, "10.3.1")
+        self.assertEqual(jubilee_ai.__version__, "10.3.2")
         v7_mods = [
             REPO_ROOT / "src" / "jubilee_ai" / "deep_grassmann_growth_v7.py",
             REPO_ROOT / "src" / "jubilee_ai" / "adhoc_diamond_compose_v7.py",

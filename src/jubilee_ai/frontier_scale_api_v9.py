@@ -28,6 +28,7 @@ from fractions import Fraction
 import hashlib
 import math
 import struct
+import time
 import unicodedata
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -166,15 +167,49 @@ class PartitionedPacedLRUGate:
             self._evictions[tid] = self._evictions.get(tid, 0) + 1
         cache[key] = bytes(value)
 
-    def get(self, tenant_id: str, key: str, *, raw_latency_us: float = 50.0) -> Tuple[Optional[bytes], float]:
-        """Fetch key strictly inside `tenant_id`'s isolated partition & pace observed latency."""
+    def get(
+        self,
+        tenant_id: str,
+        key: str,
+        *,
+        raw_latency_us: Optional[float] = None,
+        enforce_wall_clock: bool = False,
+        strict_constant_bucket: bool = False,
+    ) -> Tuple[Optional[bytes], float]:
+        """Fetch key strictly inside ``tenant_id``'s isolated partition & pace observed latency.
+
+        When ``enforce_wall_clock=True``, measures actual wall-clock time via ``time.perf_counter_ns()``
+        and pads execution to the next ``pacing_bucket_us`` boundary. When ``raw_latency_us`` is
+        supplied (analytical pacing model), validates finite non-negative input and fails closed if
+        ``strict_constant_bucket=True`` and ``raw_latency_us > pacing_bucket_us`` (preventing
+        multi-bucket hit/miss timing leaks).
+        """
+        t0_ns = time.perf_counter_ns()
         tid = str(tenant_id)
         cache = self._caches.get(tid)
         val: Optional[bytes] = None
         if cache is not None and key in cache:
             cache.move_to_end(key)
             val = cache[key]
-        paced_us = math.ceil(max(float(raw_latency_us), 1e-6) / self.pacing_bucket_us) * self.pacing_bucket_us
+        if raw_latency_us is not None:
+            if isinstance(raw_latency_us, bool) or not isinstance(raw_latency_us, (int, float)):
+                raise ValueError("raw_latency_us must be a finite non-negative float")
+            obs_us = float(raw_latency_us)
+            if not math.isfinite(obs_us) or obs_us < 0.0:
+                raise ValueError(f"raw_latency_us must be finite and >= 0, got {raw_latency_us!r}")
+        else:
+            obs_us = (time.perf_counter_ns() - t0_ns) / 1000.0
+        if strict_constant_bucket and obs_us > self.pacing_bucket_us:
+            raise ValueError(
+                f"Observed latency {obs_us:.3f} us exceeded constant pacing ceiling {self.pacing_bucket_us:.3f} us"
+            )
+        paced_us = math.ceil(max(obs_us, 1e-6) / self.pacing_bucket_us) * self.pacing_bucket_us
+        if enforce_wall_clock:
+            target_ns = t0_ns + int(round(paced_us * 1000.0))
+            while time.perf_counter_ns() < target_ns:
+                rem_s = (target_ns - time.perf_counter_ns()) / 1e9
+                if rem_s > 0.0005:
+                    time.sleep(rem_s * 0.5)
         return val, float(paced_us)
 
     def tenant_evictions(self, tenant_id: str) -> int:

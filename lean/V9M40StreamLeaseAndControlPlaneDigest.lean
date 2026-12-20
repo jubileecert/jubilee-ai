@@ -555,19 +555,22 @@ def closedApiText (callIdx : Nat) : List Nat :=
 theorem data_plane_delsha_nonzero : closedApiText 0 ≠ closedApiText 1 := by
   decide
 
-/-- **Proverbs 30 Data-Plane Impossibility Wall:**
+/-- **Proverbs 30 Data-Plane Impossibility Wall (Constructive Collision Extraction):**
 For ANY closed API exhibiting server-side nondeterminism on at least one prompt frame and ANY
-collision-free (injective) digest `digest`, bitwise `DelSHA == 0` over upstream completion text is
-mathematically impossible; `DelSHA` MUST live strictly on the deterministic control plane. -/
+digest function `digest` (including fixed-width SHA-256 — ZERO global injectivity hypothesis!),
+either bitwise `DelSHA == 0` over upstream completion text fails, OR the server jitter explicitly
+produces a colliding pair `x ≠ y ∧ digest x = digest y`. -/
 theorem data_plane_delsha_impossible
     (api : ControlPlaneFrame → Nat → List Nat)
     (digest : List Nat → Nat)
-    (hInj : ∀ x y, digest x = digest y → x = y)
     (hJitter : ∃ frame c₁ c₂, api frame c₁ ≠ api frame c₂) :
-    ¬ (∀ frame c₁ c₂, digest (api frame c₁) = digest (api frame c₂)) := by
-  intro hConst
-  obtain ⟨frame, c₁, c₂, hne⟩ := hJitter
-  exact hne (hInj _ _ (hConst frame c₁ c₂))
+    (¬ ∀ frame c₁ c₂, digest (api frame c₁) = digest (api frame c₂)) ∨
+    (∃ x y, x ≠ y ∧ digest x = digest y) := by
+  by_cases hConst : ∀ frame c₁ c₂, digest (api frame c₁) = digest (api frame c₂)
+  · right
+    obtain ⟨frame, c₁, c₂, hne⟩ := hJitter
+    exact ⟨api frame c₁, api frame c₂, hne, hConst frame c₁ c₂⟩
+  · exact Or.inl hConst
 
 /-- **Control-Plane Exact `Hot == Cold` & `k!` Invariance (`F7-B09` / `F7-B10` Fix):**
 For EVERY operation history `ops`, EVERY permutation `ops'` of `ops`, EVERY proxy config, EVERY

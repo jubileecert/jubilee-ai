@@ -642,45 +642,53 @@ class RLVRHomotopyTrustRegionRouter:
         max_seen_sq = 0.0
         steps = 0
 
-        for _ in range(self.max_steps):
-            others = np.delete(z, t)
-            max_other = float(np.max(others)) if others.size > 0 else -np.inf
-            gap = float(z[t]) - max_other
-            if gap >= float(target_margin):
-                break
-            needed = float(target_margin) - gap
-            comp_mask = np.ones(z.size, dtype=bool)
-            comp_mask[t] = False
-            top_comp = int(np.argmax(np.where(comp_mask, z, -np.inf)))
-            delta = np.zeros_like(z)
-            if not math.isfinite(needed):
-                # Extreme finite logits (e.g. -1e308 vs 1e308): step at exact trust-region cap
-                half_cap = step_cap / math.sqrt(2.0)
-                delta[t] = half_cap
-                delta[top_comp] = -half_cap
-                norm = step_cap
-            else:
-                half = 0.5 * needed
-                delta[t] = half
-                delta[top_comp] = -half
-                norm = float(np.linalg.norm(delta))
-                if not math.isfinite(norm) or norm > step_cap:
+        if z.size >= 2:
+            for _ in range(self.max_steps):
+                others = np.delete(z, t)
+                max_other = float(np.max(others))
+                gap = float(z[t]) - max_other
+                if gap >= float(target_margin):
+                    break
+                needed = float(target_margin) - gap
+                comp_mask = np.ones(z.size, dtype=bool)
+                comp_mask[t] = False
+                top_comp = int(np.argmax(np.where(comp_mask, z, -np.inf)))
+                delta = np.zeros_like(z)
+                if not math.isfinite(needed):
+                    # Extreme finite logits (e.g. -1e308 vs 1e308): step at exact trust-region cap
                     half_cap = step_cap / math.sqrt(2.0)
                     delta[t] = half_cap
                     delta[top_comp] = -half_cap
-                    norm = step_cap
-            z = z + delta
-            max_seen_sq = max(max_seen_sq, norm * norm)
-            steps += 1
+                else:
+                    half = 0.5 * needed
+                    delta[t] = half
+                    delta[top_comp] = -half
+                    norm = float(np.linalg.norm(delta))
+                    if not math.isfinite(norm) or norm > step_cap:
+                        half_cap = step_cap / math.sqrt(2.0)
+                        delta[t] = half_cap
+                        delta[top_comp] = -half_cap
+                z_next = z + delta
+                actual_delta = z_next - z
+                actual_sq = float(np.dot(actual_delta, actual_delta))
+                z = z_next
+                max_seen_sq = max(max_seen_sq, actual_sq)
+                steps += 1
 
         all_fin = bool(np.all(np.isfinite(z))) and math.isfinite(max_seen_sq)
+        if z.size >= 2 and all_fin:
+            final_others = np.delete(z, t)
+            final_gap = float(z[t]) - float(np.max(final_others))
+            margin_achieved = final_gap >= float(target_margin) - 1e-9
+        else:
+            margin_achieved = all_fin
         probs = _softmax(z) if all_fin else np.full_like(z, float("nan"))
         return HomotopyStepResult(
             final_logits=z,
             steps_taken=steps,
             max_step_norm_sq=max_seen_sq,
             target_prob=float(probs[t]) if all_fin else float("nan"),
-            certified_v5m08=(all_fin and (max_seen_sq <= self.max_step_norm_sq + 1e-9)),
+            certified_v5m08=(all_fin and margin_achieved and (max_seen_sq <= self.max_step_norm_sq + 1e-9)),
         )
 
 

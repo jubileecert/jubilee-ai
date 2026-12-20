@@ -195,6 +195,7 @@ class StatelessQuorumEpochGovernor:
         self._live: Dict[str, int] = {}
         self._tombstones: set[str] = set()
         self.rdp_spent: float = 0.0
+        self._rdp_release_counter: int = 0
 
     @property
     def minimal_quorum_size(self) -> int:
@@ -225,17 +226,57 @@ class StatelessQuorumEpochGovernor:
             h.update(f"{tid}={self._live[tid]};".encode("utf-8"))
         return h.hexdigest()
 
-    def evaluate_stateless(self, *, charge_rdp: bool = False) -> QuorumGraduationDecision:
-        """Evaluate stateless quorum graduation (pure function of live multiset!)."""
+    def evaluate_stateless(
+        self,
+        *,
+        charge_rdp: bool = False,
+        rng_seed: Optional[int] = None,
+    ) -> QuorumGraduationDecision:
+        """Evaluate stateless quorum graduation (pure deterministic audit when ``charge_rdp=False``,
+        or genuinely Gaussian-noised RDP mechanism when ``charge_rdp=True``).
+        """
         live_sum = sum(self._live.values())
-        exhausted = False
         if charge_rdp:
             step_cost = self.per_query_rdp_cost
             if self.rdp_spent + step_cost > self.rdp_cap + 1e-12:
-                exhausted = True
+                # Fail closed WITHOUT leaking exact live sum, count, or digest on exhaustion!
+                return QuorumGraduationDecision(
+                    epoch_active=False,
+                    live_clipped_sum=0,
+                    live_tenant_count=0,
+                    threshold=self.threshold,
+                    clip_cap=self.clip_cap,
+                    nonpivotal_slack=0,
+                    rdp_spent=float(self.rdp_spent),
+                    rdp_cap=float(self.rdp_cap),
+                    odometer_exhausted=True,
+                    canonical_digest="",
+                )
+            self.rdp_spent += step_cost
+            self._rdp_release_counter += 1
+            if rng_seed is None:
+                rng = np.random.default_rng()
             else:
-                self.rdp_spent += step_cost
-        fires = (not exhausted) and (live_sum >= self.threshold)
+                if isinstance(rng_seed, (bool, np.bool_)) or not isinstance(rng_seed, int):
+                    raise ValueError("rng_seed must be an int or None.")
+                rng = np.random.default_rng(np.random.SeedSequence([int(rng_seed), self._rdp_release_counter]))
+            noisy_sum = int(round(float(live_sum) + float(rng.normal(0.0, self.noise_sigma))))
+            fires = noisy_sum >= self.threshold
+            slack = max(0, noisy_sum - self.threshold)
+            return QuorumGraduationDecision(
+                epoch_active=bool(fires),
+                live_clipped_sum=noisy_sum,
+                live_tenant_count=-1,
+                threshold=self.threshold,
+                clip_cap=self.clip_cap,
+                nonpivotal_slack=int(slack),
+                rdp_spent=float(self.rdp_spent),
+                rdp_cap=float(self.rdp_cap),
+                odometer_exhausted=False,
+                canonical_digest="PRIVATE_RDP_RELEASE",
+            )
+
+        fires = live_sum >= self.threshold
         slack = max(0, live_sum - self.threshold)
         return QuorumGraduationDecision(
             epoch_active=bool(fires),
@@ -246,7 +287,7 @@ class StatelessQuorumEpochGovernor:
             nonpivotal_slack=int(slack),
             rdp_spent=float(self.rdp_spent),
             rdp_cap=float(self.rdp_cap),
-            odometer_exhausted=bool(exhausted),
+            odometer_exhausted=False,
             canonical_digest=self.canonical_live_digest(),
         )
 

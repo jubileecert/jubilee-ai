@@ -944,6 +944,7 @@ import ctypes as _ctypes
 import os as _os
 from pathlib import Path as _Path
 import shutil as _shutil
+import stat as _stat
 import subprocess as _subprocess
 import tempfile as _tempfile
 import threading as _threading
@@ -955,11 +956,207 @@ _NATIVE_SPLICE_CACHE: dict[str, Optional[_ctypes.CDLL]] = {}
 _SPLICE_NONE_U32 = 0xFFFFFFFF
 
 
+def _is_reparse_or_symlink(path: _Path) -> bool:
+    try:
+        st = _os.lstat(path)
+    except OSError:
+        return False
+    if _stat.S_ISLNK(st.st_mode):
+        return True
+    reparse_flag = getattr(_stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    if reparse_flag and (getattr(st, "st_file_attributes", 0) & reparse_flag):
+        return True
+    return False
+
+
+def _validate_private_native_dir(path: _Path) -> None:
+    """Fail-closed validation that ``path`` is a private, non-symlink, owner-only directory."""
+    if _is_reparse_or_symlink(path):
+        raise PermissionError(f"Refusing symlink/reparse native cache directory: {path}")
+    st = _os.lstat(path)
+    if not _stat.S_ISDIR(st.st_mode):
+        raise PermissionError(f"Native cache path is not a directory: {path}")
+    if _os.name != "nt":
+        if st.st_uid != _os.getuid():
+            raise PermissionError(f"Native cache directory not owned by current user: {path}")
+        if (st.st_mode & 0o077) != 0:
+            raise PermissionError(
+                f"Refusing group/world-accessible native cache directory (mode {oct(st.st_mode & 0o777)}): {path}"
+            )
+
+
+def _prepare_private_native_cache_dir(explicit_dir: Optional[_Path] = None) -> _Path:
+    """Create and validate a private per-user native binary cache directory (``0o700`` on POSIX)."""
+    if explicit_dir is not None:
+        cand = _Path(explicit_dir)
+        if not cand.exists() and not _is_reparse_or_symlink(cand):
+            cand.parent.mkdir(parents=True, exist_ok=True)
+            _os.mkdir(cand, 0o700)
+            if _os.name != "nt":
+                _os.chmod(cand, 0o700)
+        _validate_private_native_dir(cand)
+        return cand
+
+    if _os.name == "nt":
+        local_app = _os.environ.get("LOCALAPPDATA", "").strip()
+        base = (_Path(local_app) / "jubilee_ai" / "native_cache") if local_app else None
+    else:
+        xdg = _os.environ.get("XDG_CACHE_HOME", "").strip()
+        root_cache = _Path(xdg) if xdg else (_Path.home() / ".cache")
+        base = root_cache / "jubilee_ai" / "native_cache"
+
+    if base is not None:
+        try:
+            parent = base.parent
+            if not parent.exists() and not _is_reparse_or_symlink(parent):
+                parent.mkdir(parents=True, exist_ok=True)
+            if not _is_reparse_or_symlink(parent):
+                if not base.exists() and not _is_reparse_or_symlink(base):
+                    _os.mkdir(base, 0o700)
+                    if _os.name != "nt":
+                        _os.chmod(base, 0o700)
+                _validate_private_native_dir(base)
+                return base
+        except OSError:
+            pass
+
+    fallback = _Path(_tempfile.mkdtemp(prefix="jubilee_ai_native_"))
+    if _os.name != "nt":
+        _os.chmod(fallback, 0o700)
+    _validate_private_native_dir(fallback)
+    return fallback
+
+
+def _verify_native_lib_digest(
+    lib_path: _Path,
+    digest_path: _Path,
+    expected_src_sha256: str,
+) -> bool:
+    """Verify non-symlink regular file, owner-only POSIX perms, and exact SHA-256 digest binding."""
+    try:
+        if _is_reparse_or_symlink(lib_path) or _is_reparse_or_symlink(digest_path):
+            return False
+        st_lib = _os.lstat(lib_path)
+        st_dig = _os.lstat(digest_path)
+        if not (_stat.S_ISREG(st_lib.st_mode) and _stat.S_ISREG(st_dig.st_mode)):
+            return False
+        if st_lib.st_size <= 0:
+            return False
+        if _os.name != "nt":
+            uid = _os.getuid()
+            if st_lib.st_uid != uid or st_dig.st_uid != uid:
+                return False
+            if (st_lib.st_mode & 0o077) != 0 or (st_dig.st_mode & 0o077) != 0:
+                return False
+        meta = digest_path.read_text(encoding="utf-8").strip()
+        parts = meta.split(":")
+        if len(parts) != 3 or parts[0] != "v1":
+            return False
+        rec_src, rec_bin = parts[1], parts[2]
+        if len(rec_bin) != 64 or not hmac.compare_digest(rec_src, expected_src_sha256):
+            return False
+        actual_bin = sha256(lib_path.read_bytes()).hexdigest()
+        return hmac.compare_digest(actual_bin, rec_bin)
+    except OSError:
+        return False
+
+
+def _compile_and_verify_native_shared_lib(
+    c_src: _Path,
+    stem: str,
+    cc_candidates: Sequence[str],
+    extra_flag_sets: Sequence[Sequence[str]],
+    *,
+    cache_dir: Optional[_Path] = None,
+) -> Optional[_Path]:
+    """Atomically compile ``c_src`` into a private ``0o700`` cache dir and verify SHA-256 before load."""
+    suffix = ".dll" if _os.name == "nt" else ".so"
+    src_sha256 = sha256(c_src.read_bytes()).hexdigest()
+    src_short = src_sha256[:16]
+    out_dir = _prepare_private_native_cache_dir(cache_dir)
+    lib_path = out_dir / f"{stem}_{src_short}{suffix}"
+    digest_path = out_dir / f"{stem}_{src_short}{suffix}.sha256"
+
+    if _verify_native_lib_digest(lib_path, digest_path, src_sha256):
+        return lib_path
+
+    # If a pre-existing file failed verification (corrupt, tampered, or untrusted perms),
+    # isolate fresh compilation in a dedicated private directory when explicit_dir is None.
+    if (lib_path.exists() or _is_reparse_or_symlink(lib_path)) and cache_dir is None:
+        try:
+            if not _is_reparse_or_symlink(lib_path):
+                lib_path.unlink(missing_ok=True)
+            if not _is_reparse_or_symlink(digest_path):
+                digest_path.unlink(missing_ok=True)
+        except OSError:
+            out_dir = _Path(_tempfile.mkdtemp(prefix=f"{stem}_priv_"))
+            if _os.name != "nt":
+                _os.chmod(out_dir, 0o700)
+            _validate_private_native_dir(out_dir)
+            lib_path = out_dir / f"{stem}_{src_short}{suffix}"
+            digest_path = out_dir / f"{stem}_{src_short}{suffix}.sha256"
+
+    fd, tmp_name = _tempfile.mkstemp(prefix=f"{stem}_{src_short}_", suffix=suffix, dir=str(out_dir))
+    _os.close(fd)
+    tmp_path = _Path(tmp_name)
+    compiled = False
+    try:
+        for cc in cc_candidates:
+            for extra_flags in extra_flag_sets:
+                cmd = [cc, "-std=c99", "-O3", *extra_flags, "-shared"]
+                if _os.name != "nt":
+                    cmd.append("-fPIC")
+                cmd.extend([str(c_src), "-o", str(tmp_path)])
+                try:
+                    proc = _subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+                except OSError:
+                    continue
+                if proc.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 0:
+                    compiled = True
+                    break
+            if compiled:
+                break
+
+        if not compiled:
+            tmp_path.unlink(missing_ok=True)
+            return None
+
+        if _os.name != "nt":
+            _os.chmod(tmp_path, 0o600)
+        bin_sha256 = sha256(tmp_path.read_bytes()).hexdigest()
+
+        final_lib = lib_path
+        final_digest = digest_path
+        try:
+            _os.replace(str(tmp_path), str(final_lib))
+        except OSError:
+            final_lib = tmp_path
+            final_digest = out_dir / f"{tmp_path.name}.sha256"
+
+        dfd, dtmp_name = _tempfile.mkstemp(prefix=f"{stem}_{src_short}_", suffix=".sha256", dir=str(out_dir))
+        try:
+            _os.write(dfd, f"v1:{src_sha256}:{bin_sha256}\n".encode("utf-8"))
+        finally:
+            _os.close(dfd)
+        dtmp_path = _Path(dtmp_name)
+        if _os.name != "nt":
+            _os.chmod(dtmp_path, 0o600)
+        _os.replace(str(dtmp_path), str(final_digest))
+
+        if not _verify_native_lib_digest(final_lib, final_digest, src_sha256):
+            return None
+        return final_lib
+    except OSError:
+        tmp_path.unlink(missing_ok=True)
+        return None
+
+
 def load_native_splice_lib(compiler: Optional[str] = None) -> Optional[_ctypes.CDLL]:
     """Optionally compile and cache freestanding C99 ``csrc/jubilee_splice.c``.
 
     Produces 100% bit-identical roots and proof bytes to pure-Python ``splice_radix.py``
-    at 15x-300x higher throughput. Returns ``None`` cleanly when no C99 compiler is found.
+    using a private per-user ``0o700`` cache and SHA-256 binary verification before ``CDLL``.
+    Returns ``None`` cleanly when no C99 compiler is found.
     """
     cache_key = compiler or "__auto__"
     with _NATIVE_SPLICE_LOCK:
@@ -991,36 +1188,13 @@ def load_native_splice_lib(compiler: Optional[str] = None) -> Optional[_ctypes.C
             _NATIVE_SPLICE_CACHE[cache_key] = None
             return None
 
-        suffix = ".dll" if _os.name == "nt" else ".so"
-        src_hash = sha256(c_src.read_bytes()).hexdigest()[:16]
-        out_dir = _Path(_tempfile.gettempdir()) / "jubilee_ai_native_cache"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        lib_path = out_dir / f"jubilee_splice_{src_hash}{suffix}"
-
-        compiled = lib_path.is_file() and lib_path.stat().st_size > 0
-        if not compiled:
-            tmp_path = out_dir / f"jubilee_splice_{src_hash}_{_os.getpid()}{suffix}"
-            for cc in cc_candidates:
-                for extra_flags in (["-march=native", "-fopenmp"], ["-march=native"], []):
-                    cmd = [cc, "-std=c99", "-O3", *extra_flags, "-shared"]
-                    if _os.name != "nt":
-                        cmd.append("-fPIC")
-                    cmd.extend([str(c_src), "-o", str(tmp_path)])
-                    try:
-                        proc = _subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
-                    except OSError:
-                        continue
-                    if proc.returncode == 0 and tmp_path.is_file():
-                        try:
-                            _os.replace(str(tmp_path), str(lib_path))
-                        except OSError:
-                            lib_path = tmp_path
-                        compiled = True
-                        break
-                if compiled:
-                    break
-
-        if not compiled:
+        lib_path = _compile_and_verify_native_shared_lib(
+            c_src,
+            "jubilee_splice",
+            cc_candidates,
+            (["-march=native", "-fopenmp"], ["-march=native"], []),
+        )
+        if lib_path is None:
             _NATIVE_SPLICE_CACHE[cache_key] = None
             return None
 
@@ -1179,7 +1353,7 @@ class NativeSpliceTree:
         kb = splice_key_bytes(key) if type(key) is int else _require_digest32(key, "key")
         vb = None if value is None else _require_digest32(value, "value")
         db = None if deleted_root is None else _require_digest32(deleted_root, "deleted_root")
-        if type(proof) is not bytes:
+        if type(proof) is not bytes or len(proof) > _MAX_PROOF_BYTES:
             return False
         res = self._lib.splice_c_verify(cfg_b, exp_b, kb, vb, proof, len(proof), db)
         return res == 1
@@ -1262,20 +1436,41 @@ def build_dual_tree_deletion_proof_native(
         raise ValueError("seq must be >= 1")
     kb = _require_digest32(key_bytes32, "key_bytes32")
     blk = _require_digest32(blocked_value, "blocked_value")
+    if type(domain_tag) is not bytes or not (1 <= len(domain_tag) <= _MAX_DOMAIN_TAG_BYTES):
+        raise ValueError("domain_tag must be non-empty bytes within maximum domain tag length")
     if type(seed32) is not bytes or len(seed32) != 32:
         raise ValueError("seed32 must be 32 raw bytes")
+    derived_pub = ed25519_public_key(seed32)
+    if public_key is not None:
+        pub = _require_digest32(public_key, "public_key")
+        if not hmac.compare_digest(pub, derived_pub):
+            raise ValueError("public_key does not match seed32")
+    else:
+        pub = derived_pub
 
     cfg_live = splice_tree_config(cfg_d, b"L")
     cfg_dead = splice_tree_config(cfg_d, b"D")
     old_live_root = live_tree.root(cfg_live)
     old_dead_root = dead_tree.root(cfg_dead)
 
+    # Atomic fail-closed preflight: verify presence in live_tree and absence from dead_tree
+    # BEFORE mutating either native arena.
     live_proof = live_tree.prove(kb)
+    if live_tree.verify(cfg_live, old_live_root, kb, None, live_proof):
+        raise ValueError("key_bytes32 is absent from live_tree")
+    dead_pre_proof = dead_tree.prove(kb)
+    if not dead_tree.verify(cfg_dead, old_dead_root, kb, None, dead_pre_proof):
+        raise ValueError("key_bytes32 is already tombstoned in dead_tree")
+
     val_hash = live_tree.delete_one(kb)
     if val_hash is None:
         raise ValueError("key_bytes32 is absent from live_tree")
-    if not dead_tree.insert_one(kb, blk):
-        raise ValueError("key_bytes32 is already tombstoned in dead_tree")
+    try:
+        if not dead_tree.insert_one(kb, blk):
+            raise ValueError("key_bytes32 is already tombstoned in dead_tree")
+    except Exception:
+        live_tree.insert_one(kb, val_hash)
+        raise
 
     new_live_root = live_tree.root(cfg_live)
     new_dead_root = dead_tree.root(cfg_dead)
@@ -1293,7 +1488,6 @@ def build_dual_tree_deletion_proof_native(
         value_hash=val_hash,
     )
     sig = ed25519_sign(seed32, header)
-    pub = public_key if public_key is not None else ed25519_public_key(seed32)
     env = SpliceDualTreeProof(
         domain_tag=domain_tag,
         config_digest=cfg_d,
