@@ -22,7 +22,7 @@ Lean 4.36.0 with targeted Mathlib imports, compiled with `-DwarningAsError=true`
 No proof holes, no custom axioms, no kernel-bypassing evaluation (see the `#print axioms`
 block at the end of the file).
 
-Fuses Claude Stage-1 `F4-B01` (scalar trace compounding, span-sparse envelope) with Neon
+Fuses Claude Stage-1 `F4-B01` (scalar trace compounding, span-sparse envelope) with Track-B
 Stage-1 `F4-B03` (exact autoregressive KL chain rule, softmax KL bridge) and `F4-B05`
 (V5-M12 `geom` depth amplification vs tail isolation).
 
@@ -139,7 +139,7 @@ theorem witness_trace_span_2 :
   · norm_num [traceDiv, dW2, gW2, Finset.sum_range_succ]
   · decide
 
-/-! ## Part II — Softmax single-step bridge (Neon `F4-B03`) -/
+/-! ## Part II — Softmax single-step bridge (Track-B `F4-B03`) -/
 
 /-- Softmax probability distribution. -/
 def softmax {n : ℕ} (z : Fin n → ℝ) : Fin n → ℝ :=
@@ -624,7 +624,7 @@ theorem span_sparse_cot_kl_bound {n : ℕ} (P Q : AutoKernel n)
     _ ≤ ε * (S.card : ℝ) := mul_le_mul_of_nonneg_left hc hε
     _ = (S.card : ℝ) * ε := mul_comm _ _
 
-/-- **Softmax form (Neon `F4-B03` Fix 3).** Logit-delta skip gating with `‖d h‖² ≤ Δ²` on active
+/-- **Softmax form (Track-B `F4-B03` Fix 3).** Logit-delta skip gating with `‖d h‖² ≤ Δ²` on active
 steps gives `seqKL ≤ (1/4) Δ² · E[#active]` for every horizon. -/
 theorem span_sparse_softmax_kl_bound {n : ℕ} [NeZero n]
     (z d : List (Fin n) → Fin n → ℝ) (active : List (Fin n) → Bool) (deltaSq : ℝ)
@@ -859,7 +859,7 @@ theorem witness_excised_span_cold (T : ℕ) :
   rw [span_sparse_upper_eq_lower ∅ T (by simp)]
   simp
 
-/-- **Witness 4 (softmax form, Neon).** A logit delta `(1/2, -1/2)` active only at step 1 of a
+/-- **Witness 4 (softmax form, Track-B).** A logit delta `(1/2, -1/2)` active only at step 1 of a
 4-step trace: `E[#active] = 1` and `seqKL ≤ 1/8`. -/
 theorem witness_span_sparse_step1_only :
     let z : List (Fin 2) → Fin 2 → ℝ := fun _ => fun _ => 0
@@ -896,7 +896,7 @@ theorem witness_span_sparse_step1_only :
   rw [hexp1] at hbound
   linarith
 
-/-! ## Part V — 80-128 layer depth amplification wall vs tail-layer isolation (Neon `F4-B05`) -/
+/-! ## Part V — 80-128 layer depth amplification wall vs tail-layer isolation (Track-B `F4-B05`) -/
 
 /-- V5-M12 layer amplification recurrence: `geom ρ L = ∑_{k<L} ρ^k`. -/
 def geom (ρ : ℝ) : ℕ → ℝ
@@ -1043,7 +1043,7 @@ private theorem pow_16_mul (x : ℝ) (k : ℕ) :
   congr 1
   ring
 
-/-- Neon countermodel: at `L = 80`, `ρ = 21/20` gives `geom > 870`; readout isolation gives `1`. -/
+/-- Track-B countermodel: at `L = 80`, `ρ = 21/20` gives `geom > 870`; readout isolation gives `1`. -/
 theorem witness_depth_80_budget_collapse (L : ℕ) (hL : L = 80) :
     (870 : ℝ) < geom (1 + 1 / 20) L ∧ geom (1 + 1 / 20) 1 = 1 := by
   refine ⟨?_, by simp [geom]⟩

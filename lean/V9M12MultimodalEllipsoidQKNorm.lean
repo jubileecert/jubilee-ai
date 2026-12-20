@@ -14,11 +14,11 @@ import Mathlib.Tactic.FinCases
 /-!
 # V9-M12 — Modality-Keyed Conjugate Robes, Partitioned Multimodal OOD Ellipsoids & QK-Norm Non-Interference
 
-Jubilee AI v9.0 (*Operation Frontier Drop-In*), Stage-2 Miner `V9-M12` (Domain F2, Neon 06/21).
+Jubilee AI v9.0 (*Operation Frontier Drop-In*), Stage-2 Miner `V9-M12` (Domain F2, Track-B 06/21).
 Self-contained Lean 4.36.0 + targeted-Mathlib module (`autoImplicit false`, zero imports of other
 Jubilee files, zero escape hatches, zero custom axioms).
 
-This module unifies Claude `F2-B08` and Neon `F2-B08`/`F2-B09` into a complete formal theory with
+This module unifies Claude `F2-B08` and Track-B `F2-B08`/`F2-B09` into a complete formal theory with
 obstruction countermodels, exact `Upper == Lower` (`iff`) characterizations, constructive fixes,
 and at least two concrete nontrivial realizability witnesses per main fix:
 

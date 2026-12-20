@@ -4,7 +4,7 @@ import Init
 # V9-M03 — Static `K_max` / `R_max` in-place CUDA-graph SGMV bank, `-0.0` zero-sentinel
 # preservation and the sticky first-term symL1 guard (Stage-2 miner 03 / 42, Domain F1, Claude)
 
-Fuses Claude Stage-1 `F1-B04` (CUDA-graph replay vs. rebuild-on-miss banks) with Neon Stage-1
+Fuses Claude Stage-1 `F1-B04` (CUDA-graph replay vs. rebuild-on-miss banks) with Track-B Stage-1
 `F1-B03` (static-shape breaks, `-0.0` sentinel flip, `R_PAD` cliff, mid-graph host sync), and adds
 the two kernel-epilogue items found while reading `sgmv_exact_z_triton.py` for this module:
 
@@ -484,7 +484,7 @@ def laneAdd (F : Fmt) (x y : Nat) : Nat :=
 def lane32 : ZeroSumAdd fp32 := ⟨laneAdd fp32, by decide⟩
 def lane16 : ZeroSumAdd bf16 := ⟨laneAdd bf16, by decide⟩
 
-/-- Count-gated select (Neon `F1-B03` `activeCnt = 0` select): adds the decoded delta whenever
+/-- Count-gated select (Track-B `F1-B03` `activeCnt = 0` select): adds the decoded delta whenever
 the segment is nonempty, even when the active deltas cancel to `0`. -/
 def cntGated (add : Nat → Nat → Nat) (dec : Int → Nat) (W : Logical) (seg : List Nat) (b : Nat)
     (j : Nat) : Nat :=
@@ -706,7 +706,7 @@ abbrev PadPolicy := List Nat → Nat
 def rowReduce (pol : PadPolicy) (batchRanks : List Nat) (xs : List Int) : Int :=
   groupSum (pol batchRanks) xs.length xs
 
-/-- Dynamic `R_PAD` (Neon `F1-B03` item 4): the pad width follows the ranks in the batch. -/
+/-- Dynamic `R_PAD` (Track-B `F1-B03` item 4): the pad width follows the ranks in the batch. -/
 def dynPol : PadPolicy := fun rs => if rs.all (fun r => decide (r ≤ 8)) then 2 else 4
 
 /-- **OBSTRUCTION F-1 (`R_PAD` batch cliff, toy grid).** The same row reduces to `20` next to rank-8

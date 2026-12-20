@@ -3,7 +3,7 @@
 
 Blueprint: Stage-1 Claude scout `V6-C02`, miner slot `V6-C-W2-M05` ("Bitwise zero-drift on GPU
 (skip-not-multiply)"). Stage-1 proved `zero_collateral_drift` (C02 W2-15), which is an equality of
-real-valued readout functions, and Astra A02 proved `no_drift` for the generic `commit` gate. Neither
+real-valued readout functions, and Track-A A02 proved `no_drift` for the generic `commit` gate. Neither
 of them speaks about BYTES. This module works one layer lower, at the IEEE-754 bit patterns that
 `heterogeneous_sgmv_exact_z` (v5.2 P4) and `hf_wrapper._apply_maybe_sliced_delta` actually emit.
 

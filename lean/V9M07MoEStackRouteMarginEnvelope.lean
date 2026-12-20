@@ -14,7 +14,7 @@ import Mathlib.Tactic.Ring
 # V9-M07 — Sparse-MoE top-k gate flips, multi-layer stack margin envelope, stateless router algebra
 
 Jubilee AI v9.0 (Operation Frontier Drop-In), Stage-2 miner `V9-M07`, Domain F2.
-Fuses Claude Stage-1 F2-B01 / F2-B03 / F2-B09 with Neon Stage-1 F2-B01 / F2-B03.
+Fuses Claude Stage-1 F2-B01 / F2-B03 / F2-B09 with Track-B Stage-1 F2-B01 / F2-B03.
 
 Lean 4.36.0 + targeted Mathlib imports, `autoImplicit false`, `-DwarningAsError=true`.
 Self-contained: no Jubilee module is imported. No proof holes, no custom axioms, no
@@ -90,7 +90,7 @@ theorem gate_flip_discontinuity (η : ℝ) (hη : 0 < η) :
       linarith
     · simp
 
-/-- **Countermodel (F2-B01, Neon).** A top-1 MoE layer with distinct expert outputs has no finite
+/-- **Countermodel (F2-B01, Track-B).** A top-1 MoE layer with distinct expert outputs has no finite
 global Lipschitz constant, even with the 1-Lipschitz linear router `x ↦ (x, 0)`. -/
 theorem gate_flip_not_lipschitz (e0 e1 : ℝ) (hne : e0 ≠ e1) :
     let r : ℝ → Fin 2 → ℝ := fun x => ![x, 0]

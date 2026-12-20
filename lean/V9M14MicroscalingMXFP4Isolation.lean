@@ -13,7 +13,7 @@ import Mathlib.Tactic.Positivity
 Domain F3 (Frontier Silicon Numerics) | Targeted Mathlib | Lean 4.36.0 (`-DwarningAsError=true`).
 Zero proof holes, zero custom assumptions, standard kernel checking only.
 
-## Unification of Stage-1 Barriers (Claude `F3-B04` + Neon `F3-B02`)
+## Unification of Stage-1 Barriers (Claude `F3-B04` + Track-B `F3-B02`)
 
 1. **Part 1 — Exact Microscaling Lattice (`E2M1`, `E8M0`, `E4M3FN`) & Scale Selectors:**
    - Exact computable `minPow2Exp` with `Upper == Lower` `iff` binade characterization for

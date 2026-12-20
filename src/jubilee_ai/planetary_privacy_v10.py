@@ -5,7 +5,7 @@ established in Revision 2 of the Planetary Mathematical Synthesis and the v10 Dr
 
 - ``PrecisionBandedAccrualMechanism`` (``V10-D09``, ``CT2``):
   Exact B-banded precision matrix Q = Sigma^{-1} enforcing zero post-deletion privacy
-  accrual beyond tick j + B - 1, including Astra's exact B=1 radical recurrence
+  accrual beyond tick j + B - 1, including the exact B=1 radical recurrence
   (kappa ~ T^{1/4}), precision-banded block-lift & Toeplitz Wtaper constructions
   (beating hard block restarts by ~6x in kappa / ~36x in cohort size N*), and a causal
   forward Cholesky whitener sampler W N = xi needing only B prior noise values.
@@ -13,7 +13,7 @@ established in Revision 2 of the Planetary Mathematical Synthesis and the v10 Dr
 - ``RankOneToeplitzJoinLeaveMechanism`` (``V10-D03``, ``CT2``):
   Signed join-leave lower-triangular Toeplitz square-root mechanism R^2 = A
   (f_k = C(2k,k)/4^k), exact Dirichlet path-Laplacian lower bound sqrt(2)/pi * ln T,
-  and Astra's rank-one precision family H_rho = M - rho * 1 1^T / T^2 (asymptotically
+  and the rank-one precision family H_rho = M - rho * 1 1^T / T^2 (asymptotically
   sharp; cutting finite cohort crossover sizes N* by up to ~19.6% over the CT2 cap).
 
 - ``DiscreteGaussianScaleCalibrator`` (``V10-D05``):
@@ -531,7 +531,7 @@ class PrecisionBandedAccrualMechanism:
 
     Supports:
     - ``B = 0``: Exact instant-freeze diagonal mechanism (``kappa = sqrt(T)``).
-    - ``B = 1``: Astra's exact unique radical optimizer (``kappa ~ T^{1/4}``).
+    - ``B = 1``: Exact unique radical optimizer (``kappa ~ T^{1/4}``).
     - ``B >= 1``: Exact ``Wtaper`` B-banded Toeplitz whitener & analytic block-lift bound
       ``sqrt(v_m) + D_B`` beating hard block restarts by up to ~6x in kappa (~36x in N*).
     """
@@ -566,7 +566,7 @@ class PrecisionBandedAccrualMechanism:
             self._kappa = k1 * (1.0 + 1e-12)
             self._one_tick_r = r
             return
-        # B >= 2: Build Astra's 4-choice Wtaper B-banded Toeplitz whitener (exact horizon <= B)
+        # B >= 2: Build 4-choice Wtaper B-banded Toeplitz whitener (exact horizon <= B)
         p = B + 1
         f = toeplitz_sqrt_coeffs(p)
         g = np.empty(p, dtype=np.float64)
@@ -871,7 +871,7 @@ class RankOneToeplitzJoinLeaveMechanism:
     """Optimal signed join-leave matrix factorization with rank-one Toeplitz precision correction (V10-D03).
 
     Proves the Dirichlet path-Laplacian lower bound ``sqrt(2)/pi * ln T`` is asymptotically tight,
-    while applying Astra's rank-one precision correction ``H_rho = M - rho * 1 1^T / T^2``
+    while applying the rank-one precision correction ``H_rho = M - rho * 1 1^T / T^2``
     (``M_{ij} = 1 / (1 - 4 (i - j)^2)``) to cut finite cohort crossover sizes N* by up to ~19.6%.
     """
 

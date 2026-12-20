@@ -8,7 +8,7 @@ Jubilee AI v9.0 (Operation Frontier Drop-In) · Stage-2 Formal Verification Mine
 Domain F7 · Pure `Init` standalone Lean 4.36.0 (`-DwarningAsError=true`, `autoImplicit false`).
 
 Unifies Claude `F7-B09` (Control-Plane vs. Data-Plane `DelSHA` Boundary & Canonical Wire) and
-Neon `F7-B04` / `F7-B08` (Mid-Stream SSE Epoch-Lease Linearizability & Two-Zone Content-Addressed
+Track-B `F7-B04` / `F7-B08` (Mid-Stream SSE Epoch-Lease Linearizability & Two-Zone Content-Addressed
 Provider Cache Fence) over a single sticky `C*` anti-resurrection canonical bank.
 
 Jubilee Non-Negotiable Invariants Preserved:
@@ -555,21 +555,22 @@ def closedApiText (callIdx : Nat) : List Nat :=
 theorem data_plane_delsha_nonzero : closedApiText 0 ≠ closedApiText 1 := by
   decide
 
-/-- **Proverbs 30 Data-Plane Impossibility Wall (Constructive Collision Extraction):**
+/-- **Proverbs 30 Data-Plane Impossibility Wall (Trace-Pinned Collision Extraction):**
 For ANY closed API exhibiting server-side nondeterminism on at least one prompt frame and ANY
 digest function `digest` (including fixed-width SHA-256 — ZERO global injectivity hypothesis!),
-either bitwise `DelSHA == 0` over upstream completion text fails, OR the server jitter explicitly
-produces a colliding pair `x ≠ y ∧ digest x = digest y`. -/
+either bitwise `DelSHA == 0` over upstream completion text fails, OR the server jitter itself
+produces a trace-pinned colliding pair on the API outputs
+`api frame c₁ ≠ api frame c₂ ∧ digest (api frame c₁) = digest (api frame c₂)`. -/
 theorem data_plane_delsha_impossible
     (api : ControlPlaneFrame → Nat → List Nat)
     (digest : List Nat → Nat)
     (hJitter : ∃ frame c₁ c₂, api frame c₁ ≠ api frame c₂) :
     (¬ ∀ frame c₁ c₂, digest (api frame c₁) = digest (api frame c₂)) ∨
-    (∃ x y, x ≠ y ∧ digest x = digest y) := by
+    (∃ frame c₁ c₂, api frame c₁ ≠ api frame c₂ ∧ digest (api frame c₁) = digest (api frame c₂)) := by
   by_cases hConst : ∀ frame c₁ c₂, digest (api frame c₁) = digest (api frame c₂)
   · right
     obtain ⟨frame, c₁, c₂, hne⟩ := hJitter
-    exact ⟨api frame c₁, api frame c₂, hne, hConst frame c₁ c₂⟩
+    exact ⟨frame, c₁, c₂, hne, hConst frame c₁ c₂⟩
   · exact Or.inl hConst
 
 /-- **Control-Plane Exact `Hot == Cold` & `k!` Invariance (`F7-B09` / `F7-B10` Fix):**

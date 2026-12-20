@@ -15,7 +15,7 @@ import Mathlib.Tactic.FinCases
 # V9-M36 — K=100K-1M Certified Outer-Radius Bucket Pruning vs. Euclidean/HNSW ANN Obstruction
 
 Jubilee AI v9.0 (Operation Frontier Drop-In) · Stage-2 Formal Verification Miner 36 / 42
-Domain F6 | Neon F6-B06 | Backend: Lean 4.36.0 + Targeted Mathlib
+Domain F6 | Track-B F6-B06 | Backend: Lean 4.36.0 + Targeted Mathlib
 
 Self-contained module (`autoImplicit false`, zero imports of other Jubilee Lean files,
 targeted Mathlib imports only, zero proof holes, zero custom axioms, zero kernel-bypassing

@@ -12,7 +12,7 @@ import Mathlib.Tactic
 
 Stage-2 miner. Standalone: imports only Mathlib and re-uses no Jubilee or Stage-1 module.
 It builds on, but does not re-prove, the Stage-1 Wall 5 scouts:
-* Astra `W5.auc_sharp` / `W5.attain` already prove the generic `(ε,δ)` ceiling
+* Track-A `W5.auc_sharp` / `W5.attain` already prove the generic `(ε,δ)` ceiling
   `1 − (1−δ)²/(1+e^ε)` in the *pairwise-ranking* form with a 4-atom witness;
 * Claude `V6C05.auroc_ceiling_isGreatest` already proves the *pure-ε* ROC-chain ceiling.
 
@@ -43,10 +43,10 @@ New here (all fully proved, standard axioms only — see `#print axioms` at the 
    * `gdp_auroc_lower` — `μ ≥ 0.26805 ⇒ Phi(μ/√2) ≥ 0.5751` (the 4-digit window is two-sided);
    * `gdp_killbar_converse` — `μ ≥ 0.44 ⇒ Phi(μ/√2) > 0.62` (the kill bar is not vacuous).
 
-§4 Tight 4-point `(ε,δ)` witness in THRESHOLD-ROC form (new seam to Astra's pairwise form):
+§4 Tight 4-point `(ε,δ)` witness in THRESHOLD-ROC form (new seam to the Stage-1 pairwise form):
    * `fourAtom_hs_pq`, `fourAtom_hs_qp` — the 4-atom pair has hockey-stick exactly `δ` both ways;
    * `fourAtom_chain_feasible` — its threshold-ROC chain satisfies both DP event constraints;
-   * `fourAtom_chain_area` — trapezoid area `= 1 − (1−δ)²/(1+E)` (matches Astra's ceiling);
+   * `fourAtom_chain_area` — trapezoid area `= 1 − (1−δ)²/(1+E)` (matches the Stage-1 ceiling);
    * `frontier_gap` — at the production point `(ε,δ) = (1, 10⁻⁵)` the generic `(ε,δ)`
      guarantee admits AUROC `> 0.7310 > 0.62`, while the Gaussian veil at `μ ≤ 0.26806` is
      `≤ 0.5752`: Gaussian SHAPE (μ-GDP accounting) is necessary for the 0.62 kill bar.

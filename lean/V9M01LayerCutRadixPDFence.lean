@@ -4,8 +4,8 @@ import Init
 # V9-M01 — Layer-Cut KV Reuse Nullspace, Cut-Boundary `H_{l*}` Completeness,
 # RadixAttention Tree Cuts & Disaggregated PD Digest Fence
 
-Stage-2 miner `V9-M01`, Domain F1. Fuses Claude Stage-1 F1-B01 / F1-B03 / F1-B05 with
-Neon Stage-1 F1-B01 / F1-B02 into one self-contained pure-`Init` Lean 4.36.0 module.
+Stage-2 miner `V9-M01`, Domain F1. Fuses cross-track Stage-1 F1-B01 / F1-B02 / F1-B03 / F1-B05
+results into one self-contained pure-`Init` Lean 4.36.0 module.
 
 * Part I   — Layer-cut KV nullspace. A cache that keeps only the lower-layer K/V projections is
              replayable for every robe IFF the plastic tail is constant on the cache's fibers
@@ -23,25 +23,26 @@ Neon Stage-1 F1-B01 / F1-B02 into one self-contained pure-`Init` Lean 4.36.0 mod
 * Part III — Canonical effective-set digest keys. The canonical effective set is a strictly sorted
              list, equal IFF the effective-set predicates agree (`canon_eq_iff`), invariant under all
              `k!` enrollment orders. Adding per-skill content digests makes the key sound across
-             in-place refits via constructive collision extraction (`digest_key_sound`: either
-             equal effective content maps OR an explicit colliding pair `x ≠ y ∧ dig x = dig y`,
-             with ZERO global injectivity assumption on `dig`), while a name-only key aliases
-             (`name_key_aliasing`). The radix key
+             in-place refits via trace-pinned collision extraction (`digest_key_sound`: either
+             equal effective content maps OR a concrete effective skill `k ∈ canon l2 g2` with
+             `v1 k ≠ v2 k ∧ dig (v1 k) = dig (v2 k)`, with ZERO global injectivity assumption on
+             `dig`), while a name-only key aliases (`name_key_aliasing`). The radix key
              `(layer, none below the cut | some (cut config, digest key) above it)` is sound.
 * Part IV  — Disaggregated prefill/decode. A cluster machine with per-node registries, prefill,
              RDMA transfer, host swap-out / swap-in and serve. Node-local generation counters are
              UNSOUND across nodes and INCOMPLETE on one node. The digest-key fence serves, for
              EVERY command trace and ANY finite-width digest (no global injectivity assumption!),
-             either the exact Cold KV of the serving node at the serve instant OR an explicit
-             digest collision (`pd_transfer_linearizable`, `pd_fence_exact`).
+             either the exact Cold KV of the serving node at the serve instant OR a trace-pinned
+             digest collision between an actual prefill registry in the trace and the serving
+             node's registry (`pd_transfer_linearizable`, `pd_fence_exact`).
 
 Every fix theorem has at least two concrete, non-degenerate realizability witnesses.
 
 Scope: abstract models only. Nothing here runs vLLM, SGLang, TensorRT-LLM, RDMA or a GPU. Every
 statement about live multi-GPU serving stays `[UNMEASURED - ABSTAIN]`. All digest-soundness
-theorems use constructive collision extraction (`equality ∨ ∃ x y, x ≠ y ∧ dig x = dig y`), so
-they apply non-vacuously to fixed-width hashes such as SHA-256 without any global injectivity
-hypothesis.
+theorems use trace-pinned collision extraction (`equality ∨ KeyCollision`), pinning any colliding
+pair strictly to the compared states/prefill trace so fixed-width hashes such as SHA-256 never
+collapse via Pigeonhole.
 
 Pure `Init`: zero proof holes, zero custom axioms, zero compiled-evaluation shortcuts
 (see the `#print axioms` block at the end of the file).
@@ -606,18 +607,19 @@ theorem dkey_fst (dig : Nat → Nat) (live : List Nat) (ver : Nat → Nat) (gate
     (dkey dig live ver gates).map Prod.fst = canon live gates := by
   simp [dkey, Function.comp_def]
 
-/-- Constructive collision witness for a digest function `dig` (zero global injectivity hypothesis). -/
-def HasCollision (dig : Nat → Nat) : Prop :=
-  ∃ x y, x ≠ y ∧ dig x = dig y
+/-- Trace-pinned digest collision between two concrete effective skill maps `(v1, v2)` on
+effective skill set `canon l2 g2` (zero global injectivity hypothesis, zero Pigeonhole collapse). -/
+def KeyCollision (dig : Nat → Nat) (v1 v2 : Nat → Nat) (l2 g2 : List Nat) : Prop :=
+  ∃ k ∈ canon l2 g2, v1 k ≠ v2 k ∧ dig (v1 k) = dig (v2 k)
 
-/-- **THEOREM III-3 (`digest_key_sound`, constructive collision extraction).**
+/-- **THEOREM III-3 (`digest_key_sound`, trace-pinned collision extraction).**
 For ANY digest function `dig` (including fixed-width SHA-256 — ZERO global injectivity hypothesis!),
-equal digest keys either force equal effective content maps OR constructively exhibit an explicit
-colliding pair `x ≠ y ∧ dig x = dig y`. -/
+equal digest keys either force equal effective content maps OR exhibit a concrete effective skill
+`k ∈ canon l2 g2` whose distinct content versions collide (`v1 k ≠ v2 k ∧ dig (v1 k) = dig (v2 k)`). -/
 theorem digest_key_sound (dig : Nat → Nat)
     (l1 l2 : List Nat) (v1 v2 : Nat → Nat) (g1 g2 : List Nat)
     (h : dkey dig l1 v1 g1 = dkey dig l2 v2 g2) :
-    effv l1 v1 g1 = effv l2 v2 g2 ∨ HasCollision dig := by
+    effv l1 v1 g1 = effv l2 v2 g2 ∨ KeyCollision dig v1 v2 l2 g2 := by
   have hc : canon l1 g1 = canon l2 g2 := by
     rw [← dkey_fst dig l1 v1 g1, ← dkey_fst dig l2 v2 g2, h]
   have he : eff l1 g1 = eff l2 g2 := (canon_eq_iff l1 g1 l2 g2).1 hc
@@ -632,7 +634,7 @@ theorem digest_key_sound (dig : Nat → Nat)
     obtain ⟨k, hm, hne⟩ := hdiff
     have hp := map_eq_at _ k h' hm
     simp only [Prod.mk.injEq] at hp
-    exact ⟨v1 k, v2 k, hne, hp.2⟩
+    exact ⟨k, hm, hne, hp.2⟩
   · left
     funext k
     unfold effv
@@ -667,10 +669,11 @@ theorem digest_key_complete (dig : Nat → Nat) (l1 l2 : List Nat) (v1 v2 : Nat 
   simp only [effv, hk1, hk2, ite_true, Option.some.injEq] at this
   rw [this]
 
-/-- **THEOREM III-4b (`digest_key_exact`, constructive collision extraction).** -/
+/-- **THEOREM III-4b (`digest_key_exact`, trace-pinned collision extraction).** -/
 theorem digest_key_exact (dig : Nat → Nat)
     (l1 l2 : List Nat) (v1 v2 : Nat → Nat) (g1 g2 : List Nat) :
-    (dkey dig l1 v1 g1 = dkey dig l2 v2 g2 → effv l1 v1 g1 = effv l2 v2 g2 ∨ HasCollision dig) ∧
+    (dkey dig l1 v1 g1 = dkey dig l2 v2 g2 →
+      effv l1 v1 g1 = effv l2 v2 g2 ∨ KeyCollision dig v1 v2 l2 g2) ∧
     (effv l1 v1 g1 = effv l2 v2 g2 → dkey dig l1 v1 g1 = dkey dig l2 v2 g2) :=
   ⟨digest_key_sound dig l1 l2 v1 v2 g1 g2, digest_key_complete dig l1 l2 v1 v2 g1 g2⟩
 
@@ -729,14 +732,14 @@ def kvAt (B : Branch → Nat → (Nat → Option Nat) → List Nat) (base : Nat 
     (b : Branch) (live : List Nat) (ver : Nat → Nat) (gates : List Nat) (L : Nat) : List Nat :=
   if b.touched L then B b L (effv live ver gates) else base L
 
-/-- **THEOREM III-6 (`radix_key_sound`, constructive collision extraction).**
-Equal radix keys give equal layer KV for every body and every base, OR constructively produce an
-explicit collision `HasCollision dig` (zero global injectivity hypothesis!). -/
+/-- **THEOREM III-6 (`radix_key_sound`, trace-pinned collision extraction).**
+Equal radix keys give equal layer KV for every body and every base, OR exhibit a trace-pinned
+collision `KeyCollision dig v1 v2 l2 g2` (zero global injectivity hypothesis!). -/
 theorem radix_key_sound (dig : Nat → Nat)
     (b1 b2 : Branch) (l1 l2 : List Nat) (v1 v2 : Nat → Nat) (g1 g2 : List Nat) (L : Nat)
     (h : radixKey dig b1 l1 v1 g1 L = radixKey dig b2 l2 v2 g2 L)
     (B : Branch → Nat → (Nat → Option Nat) → List Nat) (base : Nat → List Nat) :
-    kvAt B base b1 l1 v1 g1 L = kvAt B base b2 l2 v2 g2 L ∨ HasCollision dig := by
+    kvAt B base b1 l1 v1 g1 L = kvAt B base b2 l2 v2 g2 L ∨ KeyCollision dig v1 v2 l2 g2 := by
   unfold radixKey at h
   unfold kvAt
   cases t1 : b1.touched L <;> cases t2 : b2.touched L <;> simp [t1, t2] at h ⊢
@@ -863,13 +866,20 @@ def runEv (q : Req) (F : Fence) : Cluster → List Cmd → List Event
   | _, [] => []
   | c, x :: xs => emit q F c x ++ runEv q F (step q c x) xs
 
-/-- Invariant (collision-extracting): every stored block (device or host) holds the Cold KV of
-EVERY registry whose digest key equals the block's pinned key, unless `q.dig` has a collision. -/
-def Good (q : Req) (c : Cluster) : Prop :=
-  ∀ (i : Nat) (b : Blk), (c.slot i = some b ∨ c.host i = some b) →
-    ∀ n : Node, b.key = keyOn q n → b.data = coldOn q n ∨ HasCollision q.dig
+/-- Exact finite list of node registries on which `.prefill i` executes along trace `(c, xs)`. -/
+def prefillNodes (q : Req) : Cluster → List Cmd → List Node
+  | _, [] => []
+  | c, .prefill i :: xs => c.nodes i :: prefillNodes q (step q c (.prefill i)) xs
+  | c, x :: xs => prefillNodes q (step q c x) xs
 
-theorem good_empty (q : Req) (nodes : Nat → Node) : Good q ⟨nodes, fun _ => none, fun _ => none⟩ := by
+/-- Invariant (trace-pinned provenance): every stored block (device or host) was produced from a
+concrete provenance registry `p ∈ provs` (`b.key = keyOn q p ∧ b.data = coldOn q p`). -/
+def Good (q : Req) (provs : List Node) (c : Cluster) : Prop :=
+  ∀ (i : Nat) (b : Blk), (c.slot i = some b ∨ c.host i = some b) →
+    ∃ p ∈ provs, b.key = keyOn q p ∧ b.data = coldOn q p
+
+theorem good_empty (q : Req) (provs : List Node) (nodes : Nat → Node) :
+    Good q provs ⟨nodes, fun _ => none, fun _ => none⟩ := by
   intro i b hb
   simp at hb
 
@@ -886,54 +896,53 @@ theorem upd_none_some {α : Type} (f : Nat → Option α) (i m : Nat) (b : α)
   · cases h'
   · exact h'
 
-/-- **Lemma IV-1.** Every command preserves the invariant (zero global injectivity hypothesis!). -/
-theorem step_good (q : Req) (c : Cluster)
-    (hc : Good q c) (x : Cmd) : Good q (step q c x) := by
-  intro m b hb n hk
+/-- **Lemma IV-1.** Every command preserves trace-pinned block provenance, extending `provs` ONLY
+with the exact prefilling node registry on `.prefill i` (zero global injectivity hypothesis!). -/
+theorem step_good (q : Req) (provs : List Node) (c : Cluster)
+    (hc : Good q provs c) (x : Cmd) :
+    Good q (match x with | .prefill i => c.nodes i :: provs | _ => provs) (step q c x) := by
+  intro m b hb
   cases x with
-  | edit i e => exact hc m b hb n hk
+  | edit i e => exact hc m b hb
   | prefill i =>
     simp only [step] at hb
     rcases hb with hb | hb
     · rcases upd_some _ _ _ _ _ hb with h | h
       · injection h with h
         subst h
-        have hk' : dkey q.dig (c.nodes i).live (c.nodes i).ver q.gates =
-            dkey q.dig n.live n.ver q.gates := hk
-        rcases digest_key_sound q.dig _ _ _ _ _ _ hk' with he | hcol
-        · left
-          show q.body (effv (c.nodes i).live (c.nodes i).ver q.gates) =
-            q.body (effv n.live n.ver q.gates)
-          rw [he]
-        · exact Or.inr hcol
-      · exact hc m b (Or.inl h) n hk
-    · exact hc m b (Or.inr hb) n hk
+        exact ⟨c.nodes i, List.mem_cons_self, rfl, rfl⟩
+      · obtain ⟨p, hp, hk, hd⟩ := hc m b (Or.inl h)
+        exact ⟨p, List.mem_cons_of_mem _ hp, hk, hd⟩
+    · obtain ⟨p, hp, hk, hd⟩ := hc m b (Or.inr hb)
+      exact ⟨p, List.mem_cons_of_mem _ hp, hk, hd⟩
   | transfer s d =>
     simp only [step] at hb
     rcases hb with hb | hb
     · rcases upd_some _ _ _ _ _ hb with h | h
-      · exact hc s b (Or.inl h) n hk
-      · exact hc m b (Or.inl h) n hk
-    · exact hc m b (Or.inr hb) n hk
+      · exact hc s b (Or.inl h)
+      · exact hc m b (Or.inl h)
+    · exact hc m b (Or.inr hb)
   | swapOut i =>
     simp only [step] at hb
     rcases hb with hb | hb
-    · exact hc m b (Or.inl (upd_none_some _ _ _ _ hb)) n hk
+    · exact hc m b (Or.inl (upd_none_some _ _ _ _ hb))
     · rcases upd_some _ _ _ _ _ hb with h | h
-      · exact hc i b (Or.inl h) n hk
-      · exact hc m b (Or.inr h) n hk
+      · exact hc i b (Or.inl h)
+      · exact hc m b (Or.inr h)
   | swapIn i =>
     simp only [step] at hb
     rcases hb with hb | hb
     · rcases upd_some _ _ _ _ _ hb with h | h
-      · exact hc i b (Or.inr h) n hk
-      · exact hc m b (Or.inl h) n hk
-    · exact hc m b (Or.inr (upd_none_some _ _ _ _ hb)) n hk
-  | serve i => exact hc m b hb n hk
+      · exact hc i b (Or.inr h)
+      · exact hc m b (Or.inl h)
+    · exact hc m b (Or.inr (upd_none_some _ _ _ _ hb))
+  | serve i => exact hc m b hb
 
-/-- **Lemma IV-2.** Under the invariant the digest fence serves Cold KV or extracts a collision. -/
-theorem served_cold (q : Req) (c : Cluster) (hc : Good q c) (i : Nat) :
-    served q (digestFence q) c i = coldOn q (c.nodes i) ∨ HasCollision q.dig := by
+/-- **Lemma IV-2.** Under the provenance invariant the digest fence serves Cold KV OR exhibits a
+trace-pinned digest collision between a provenance registry `p ∈ provs` and `c.nodes i`. -/
+theorem served_cold (q : Req) (provs : List Node) (c : Cluster) (hc : Good q provs c) (i : Nat) :
+    served q (digestFence q) c i = coldOn q (c.nodes i) ∨
+      ∃ p ∈ provs, KeyCollision q.dig p.ver (c.nodes i).ver (c.nodes i).live q.gates := by
   unfold served
   cases hs : c.slot i with
   | none => exact Or.inl rfl
@@ -941,46 +950,77 @@ theorem served_cold (q : Req) (c : Cluster) (hc : Good q c) (i : Nat) :
     simp only []
     by_cases hk : b.key = keyOn q (c.nodes i)
     · simp only [digestFence, hk, decide_true, ite_true]
-      exact hc i b (Or.inl hs) (c.nodes i) hk
+      obtain ⟨p, hp, hpk, hpd⟩ := hc i b (Or.inl hs)
+      have hk' : dkey q.dig p.live p.ver q.gates =
+          dkey q.dig (c.nodes i).live (c.nodes i).ver q.gates := hpk.symm.trans hk
+      rcases digest_key_sound q.dig _ _ _ _ _ _ hk' with he | hcol
+      · left
+        rw [hpd]
+        show q.body (effv p.live p.ver q.gates) =
+          q.body (effv (c.nodes i).live (c.nodes i).ver q.gates)
+        rw [he]
+      · exact Or.inr ⟨p, hp, hcol⟩
     · simp [digestFence, hk]
 
-/-- **THEOREM IV-3 (`pd_transfer_linearizable`, constructive collision extraction).**
+/-- **THEOREM IV-3 (`pd_transfer_linearizable`, trace-pinned collision extraction).**
 For EVERY trace of edits, prefills, RDMA transfers, host swap-outs / swap-ins and serves, on ANY
 number of nodes and ANY digest `q.dig` (including fixed-width SHA-256 — ZERO global injectivity
 hypothesis!), every reply served under the digest-key fence either equals the exact Cold KV of the
-serving node's registry at the serve instant (`Hot == Cold`, `DelSHA == 0`) OR constructively
-exhibits a digest collision `HasCollision q.dig`. -/
+serving node's registry at the serve instant (`Hot == Cold`, `DelSHA == 0`) OR exhibits a
+trace-pinned digest collision between an actual provenance/prefill registry
+`p ∈ provs ++ prefillNodes q c xs` and `ev.reg` on an effective skill `k ∈ canon ev.reg.live q.gates`. -/
 theorem pd_transfer_linearizable (q : Req) :
-    ∀ (xs : List Cmd) (c : Cluster), Good q c →
+    ∀ (xs : List Cmd) (c : Cluster) (provs : List Node), Good q provs c →
       ∀ ev ∈ runEv q (digestFence q) c xs,
-        ev.reply = coldOn q ev.reg ∨ HasCollision q.dig := by
+        ev.reply = coldOn q ev.reg ∨
+          ∃ p ∈ provs ++ prefillNodes q c xs,
+            KeyCollision q.dig p.ver ev.reg.ver ev.reg.live q.gates := by
   intro xs
   induction xs with
-  | nil => intro c _ ev hev; simp [runEv] at hev
+  | nil => intro c _ _ ev hev; simp [runEv] at hev
   | cons x xs ih =>
-    intro c hc ev hev
+    intro c provs hc ev hev
     simp only [runEv, List.mem_append] at hev
     rcases hev with h | h
     · cases x with
       | serve i =>
         simp only [emit, List.mem_singleton] at h
         subst h
-        exact served_cold q c hc i
+        rcases served_cold q provs c hc i with hok | ⟨p, hp, hcol⟩
+        · exact Or.inl hok
+        · exact Or.inr ⟨p, List.mem_append_left _ hp, hcol⟩
       | edit _ _ => simp [emit] at h
       | prefill _ => simp [emit] at h
       | transfer _ _ => simp [emit] at h
       | swapOut _ => simp [emit] at h
       | swapIn _ => simp [emit] at h
-    · exact ih (step q c x) (step_good q c hc x) ev h
+    · rcases ih (step q c x) _ (step_good q provs c hc x) ev h with hok | ⟨p, hp, hcol⟩
+      · exact Or.inl hok
+      · right
+        refine ⟨p, ?_, hcol⟩
+        cases x with
+        | prefill i =>
+          simp only [List.mem_append, List.mem_cons, prefillNodes] at hp ⊢
+          rcases hp with (rfl | hp') | hp'
+          · exact Or.inr (Or.inl rfl)
+          · exact Or.inl hp'
+          · exact Or.inr (Or.inr hp')
+        | edit _ _ => exact hp
+        | transfer _ _ => exact hp
+        | swapOut _ => exact hp
+        | swapIn _ => exact hp
+        | serve _ => exact hp
 
-/-- **THEOREM IV-4 (`pd_fence_exact`, constructive collision extraction).**
+/-- **THEOREM IV-4 (`pd_fence_exact`, trace-pinned collision extraction).**
 For blocks built on registry `p` and read on registry `d` under ANY digest `dig`:
-  (1) Equal digest keys force Cold to agree for EVERY body of EVERY type, OR yield `HasCollision dig`.
+  (1) Equal digest keys force Cold to agree for EVERY body of EVERY type, OR yield a trace-pinned
+      collision `KeyCollision dig p.ver d.ver d.live gates`.
   (2) If Cold agrees for every body, the digest keys are unconditionally equal. -/
 theorem pd_fence_exact (gates : List Nat) (dig : Nat → Nat) (p d : Node) :
     (dkey dig p.live p.ver gates = dkey dig d.live d.ver gates →
       (∀ (β : Type) (B : (Nat → Option Nat) → β),
-        B (effv p.live p.ver gates) = B (effv d.live d.ver gates)) ∨ HasCollision dig) ∧
+        B (effv p.live p.ver gates) = B (effv d.live d.ver gates)) ∨
+        KeyCollision dig p.ver d.ver d.live gates) ∧
     ((∀ (β : Type) (B : (Nat → Option Nat) → β),
         B (effv p.live p.ver gates) = B (effv d.live d.ver gates)) →
       dkey dig p.live p.ver gates = dkey dig d.live d.ver gates) := by

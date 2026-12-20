@@ -1,6 +1,6 @@
-# Jubilee (`jubilee_ai` v10.3.2) Deployment Security & Hardware Isolation Guide
+# Jubilee (`jubilee_ai` v10.3.3) Deployment Security & Hardware Isolation Guide
 
-This document defines the non-negotiable hardware, cryptographic, and operational security boundaries for production multi-tenant deployments of **Jubilee (`jubilee_ai` v10.3.2, Apache-2.0)**. Every claim carries an explicit epistemic tag (`[PROVED in Lean 4]`, `[EMPIRICAL on Silicon]`, `[OBSTRUCTION]`, `[DESIGN SPEC]`, or `[UNMEASURED - ABSTAIN]`).
+This document defines the non-negotiable hardware, cryptographic, and operational security boundaries for production multi-tenant deployments of **Jubilee (`jubilee_ai` v10.3.3, Apache-2.0)**. Every claim carries an explicit epistemic tag (`[PROVED in Lean 4]`, `[EMPIRICAL on Silicon]`, `[OBSTRUCTION]`, `[DESIGN SPEC]`, or `[UNMEASURED - ABSTAIN]`).
 
 ---
 

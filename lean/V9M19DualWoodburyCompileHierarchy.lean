@@ -13,7 +13,7 @@ import Mathlib.Tactic.Positivity
 /-!
 # V9-M19 — Dual-Woodbury compile hierarchy (Domain F4, Claude brain)
 
-Fuses Claude Stage-1 barriers F4-B05 / F4-B06 with Neon Stage-1 barrier F4-B01.
+Fuses Claude Stage-1 barriers F4-B05 / F4-B06 with Track-B Stage-1 barrier F4-B01.
 Lean 4.36.0, targeted Mathlib imports, `autoImplicit false`, compiled with `-DwarningAsError=true`.
 No proof holes, no custom axioms, no kernel-bypassing evaluation (see the `#print axioms` block).
 

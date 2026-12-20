@@ -13,7 +13,7 @@ import Mathlib.Tactic.Ring
 # V9-M11 — Exact RoPE / YaRN / M-RoPE orthogonal centralizer classification
 #          and Abelian block-SO(2) phase robes
 
-Fuses Stage-1 seeds Claude `F2-B06` and Neon `F2-B07`.
+Fuses Stage-1 seeds Claude `F2-B06` and Track-B `F2-B07`.
 
 Model.  A rotary plane is `ℝ²`; a real `2×2` matrix is the structure `M2`
 (`[[a, b], [c, d]]`).  `rot θ` is the RoPE plane rotation, `refl c s` an in-plane

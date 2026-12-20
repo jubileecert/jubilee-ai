@@ -9,13 +9,13 @@ together with Open Frontiers V10-D01, V10-D02, and V10-D08:
   ``O(1)`` worst-case record rewrites (``1 + (b - 1) * k``) while strictly improving
   the VI.1 per-level bit budget.
 
-- ``TernaryDifferenceCohortTree`` (``V10-D01``, ``CT5``, Fable Re-Check #2):
+- ``TernaryDifferenceCohortTree`` (``V10-D01``, ``CT5``, Re-Check #2):
   Exact branching-factor optimizer proving ternary ``b* = 3`` beats binary ``b = 2``
   for immediate erasure at planetary scale (``60`` vs ``62`` rewrites at ``U = 1.5B``),
   plus synchronized re-encoding epochs achieving global cold-rebuild equality per
   latency window ``tau``.
 
-- ``CanonicalCoveringZeroFNRouter`` (``V10-D02``, ``CT4``, Fable Re-Check #1):
+- ``CanonicalCoveringZeroFNRouter`` (``V10-D02``, ``CT4``, Re-Check #1):
   Deterministic canonical (``DelSHA == 0``) zero-false-negative geometric router with
   both (a) Packing-Number Ratio Guard (``r < 1/2 => 1`` bucket; explicitly auditing
   the 3D icosahedron ``r = 0.951`` and ``E8`` ``241``-survivor regimes) and
@@ -25,7 +25,7 @@ together with Open Frontiers V10-D01, V10-D02, and V10-D08:
 
 - ``ConeColdWatermarkReplica`` & ``BalancedTradeClosureAuditor`` (``CT1``, ``V10-D08``):
   Multi-region ``Cone == Cold`` served-view watermark replica enforcing erasure at
-  ``Delta_hr`` and finality at region eccentricity, plus Astra's exact integer
+  ``Delta_hr`` and finality at region eccentricity, plus the exact integer
   Finite Balanced-Trade Closure decision procedure (detecting non-additive 3-switch
   gadgets and certifying the minimal ``6/5`` additive lift).
 """
@@ -387,7 +387,7 @@ class TernaryDifferenceCohortTree:
         latency_window_tau: float,
         branching: int = 3,
     ) -> Dict[str, float]:
-        """Exact synchronized-epoch (S) global-cold-rebuild rewrite cost & CT5.c lower bound L (Fable Re-Check #2)."""
+        """Exact synchronized-epoch (S) global-cold-rebuild rewrite cost & CT5.c lower bound L (Re-Check #2)."""
         U = _require_pos_int(population_U, "population_U")
         lam = _require_pos_finite_float(deletion_rate_lambda, "deletion_rate_lambda")
         tau = _require_nonneg_finite_float(latency_window_tau, "latency_window_tau")
@@ -447,7 +447,7 @@ class TernaryDifferenceCohortTree:
 
 @dataclass(frozen=True)
 class PackingRatioAudit:
-    """Packing-number ratio trichotomy audit (CT4, V10-D02, Fable Re-Check #1)."""
+    """Packing-number ratio trichotomy audit (CT4, V10-D02, Re-Check #1)."""
 
     ratio_r: float
     regime: str
@@ -459,14 +459,14 @@ class PackingRatioAudit:
 class CanonicalCoveringZeroFNRouter:
     """Deterministic canonical (DelSHA == 0) zero-false-negative covering router (V10-D02, CT4).
 
-    Implements Astra's V10-D02 Alternative (b) deterministic covering-replication router using
+    Implements the V10-D02 Alternative (b) deterministic covering-replication router using
     **exact rational grid arithmetic** (``Fraction``) matching Lean ``V10D02.lean`` ``Grid`` verbatim:
       - Maps keys in ``R^m`` into exact integer grid cells of step ``h = eps * rho / sqrt(m)``
         via exact ``Fraction(c) // Fraction(h)`` and replicates each key into EVERY grid cell
         whose closed box intersects the exact closed Euclidean ball ``B(key, rho)``.
       - Guarantees **0 false negatives** AND **0 outside-ball false positives** in **1 single read**
         across all finite IEEE-754 float64 coordinates (including ``1e12``, ``1e-9``, and grid seams).
-      - Also provides the sharp **Packing-Number Ratio Guard** (Fable Re-Check #1 + V10-D02) with
+      - Also provides the sharp **Packing-Number Ratio Guard** (Re-Check #1 + V10-D02) with
         the exact 3D regular icosahedron circumradius ``sin(2 pi / 5) = sqrt(10 + 2 sqrt(5)) / 4 ~= 0.951057``.
     """
 
@@ -661,7 +661,7 @@ class CanonicalCoveringZeroFNRouter:
         centroid_separation: float,
         ambient_dim: int = 3,
     ) -> PackingRatioAudit:
-        """Audit bucket envelope-to-separation ratio r (Fable Re-Check #1 + V10-D02)."""
+        """Audit bucket envelope-to-separation ratio r (Re-Check #1 + V10-D02)."""
         env = _require_nonneg_finite_float(envelope_radius, "envelope_radius")
         sep = _require_pos_finite_float(centroid_separation, "centroid_separation")
         dim = _require_pos_int(ambient_dim, "ambient_dim")
@@ -697,7 +697,7 @@ class CanonicalCoveringZeroFNRouter:
 
 @dataclass(frozen=True)
 class WatermarkErasureAudit:
-    """Served-view multi-region Cone == Cold audit (CT1, Fable Part IV & Re-Check #1)."""
+    """Served-view multi-region Cone == Cold audit (CT1, Part IV & Re-Check #1)."""
 
     region_id: str
     served_watermark_time: float
@@ -708,7 +708,7 @@ class WatermarkErasureAudit:
 
 
 class ConeColdWatermarkReplica:
-    """Multi-region geo-replica enforcing Cone == Cold on the served view (Fable Part IV).
+    """Multi-region geo-replica enforcing Cone == Cold on the served view (Part IV).
 
     Uses exact rational timestamps (``Fraction``) so integer ticks beyond ``2^53`` never suffer
     float64 cutoff rounding, and canonicalizes ``-0.0 -> +0.0`` on event ingestion.
@@ -969,7 +969,7 @@ class BalancedTradeClosureAuditor:
 
     @staticmethod
     def three_switch_six_state_additive_lift() -> Dict[str, object]:
-        """Astra's canonical 3-switch 5-color obstruction & exact 6-state additive lift (V10-D08)."""
+        """Canonical 3-switch 5-color obstruction & exact 6-state additive lift (V10-D08)."""
         target = [0, 1, 2, 3, 3, 2, 1, 4]
         weights = (1, 4, 3)
         modulus = 6

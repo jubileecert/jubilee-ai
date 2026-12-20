@@ -10,7 +10,7 @@ import Mathlib.Tactic.NormNum
 
 Jubilee AI v9.0 (Operation Frontier Drop-In) · Domain F6 · Stage-2 Formal Verification Miner (`34 / 42`).
 
-Unifies Claude `F6-B6`/`F6-B7` and Neon `F6-B05` into a single self-contained Lean 4.36.0 + targeted-Mathlib
+Unifies Claude `F6-B6`/`F6-B7` and Track-B `F6-B05` into a single self-contained Lean 4.36.0 + targeted-Mathlib
 formal verification module anchored to the external monotonic transparency witness contract (`ExternalAnchorF3`).
 
 ## Contents

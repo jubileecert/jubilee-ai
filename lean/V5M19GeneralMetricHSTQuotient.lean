@@ -19,7 +19,7 @@ Inherited from Stage 1 (READ-ONLY, not re-proved here):
   quotients. Its dossier §2.1 marks the general-metric sandwich `[DERIVED-ANALYTIC]` and hands
   it to M19 together with targets `general_set_lower`, `general_set_upper`,
   `line_gap_countermodel`, `hst_quotient_exact`.
-* Astra scout S04 §6 — "When does a single-task cover tensorize?": product formula under a
+* Track-A scout S04 §6 — "When does a single-task cover tensorize?": product formula under a
   matching disjoint-witness family; four-cycle versus paired ultrametric, square cover sizes
   3 and 4 at radius 1.
 

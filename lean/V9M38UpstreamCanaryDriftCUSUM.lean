@@ -6,7 +6,7 @@ import Init
 
 Jubilee AI v9.0 (Operation Frontier Drop-In) · Stage-2 Formal Verification Miner (38 / 42).
 Domain F7 · Pure `Init` (Lean 4.36.0, `-DwarningAsError=true`).
-Unifies Stage-1 Dual-Brain Seeds (Claude F7-B03 & Neon F7-B02) into one self-contained module.
+Unifies Stage-1 Dual-Brain Seeds (Claude F7-B03 & Track-B F7-B02) into one self-contained module.
 
 Zero proof holes, zero custom axioms, zero kernel-bypassing evaluation, zero compiler overrides.
 

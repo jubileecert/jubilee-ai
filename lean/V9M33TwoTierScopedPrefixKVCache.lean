@@ -3,7 +3,7 @@
   Two-tier layer-l* scoped prefix-KV cache (zero ghost resurrection) and
   cold-start in-flight load TOCTOU guard.
 
-  Fuses Claude F6-B5 / F6-B8 with Neon F6-B04 / F6-B05 (cold-start herd part).
+  Fuses Claude F6-B5 / F6-B8 with Track-B F6-B04 / F6-B05 (cold-start herd part).
 
   Pure `Init` (no Mathlib, no Std). Lean 4.36.0, `-DwarningAsError=true`.
   0 proof holes, 0 custom axioms, no kernel-bypassing evaluation.
@@ -191,7 +191,7 @@ theorem kvDemo_frozen : Frozen kvDemo 2 := by
   intro l hl p d d'
   simp only [kvDemo, ite_eq_left hl]
 
-/-- **Obstruction 1 (ghost resurrection, Neon F6-B04 / Claude F6-B5a).** Tenant 1 enrolls
+/-- **Obstruction 1 (ghost resurrection, Track-B F6-B04 / Claude F6-B5a).** Tenant 1 enrolls
 skills `[7, 3]` and caches prefix 5. Skill 7 is excised. The token-only cache keeps serving
 the pre-excision KV `[50, 51, 982, 983]`; cold recompute is `[50, 51, 82, 83]`: Hot ≠ Cold. -/
 theorem unscoped_kv_ghost_resurrection :
@@ -271,7 +271,7 @@ def fill0 (kv : KVLaw) (c : Nat) (c0 : List (K0 × List Nat)) (scope p : Nat) (d
     List (K0 × List Nat) :=
   ((scope, p), span (fun l => kv l p d) 0 c) :: c0
 
-/-- **Obstruction 3 (frozen-tier probe, Neon F6-B04 boundary).** Even an exact frozen-only
+/-- **Obstruction 3 (frozen-tier probe, Track-B F6-B04 boundary).** Even an exact frozen-only
 tier, if shared across tenants, has a hit bit that reveals whether a co-tenant touched the
 prefix: same probe, two worlds, two answers. -/
 theorem shared_frozen_probe :
@@ -351,7 +351,7 @@ theorem frozen_part_eq (kv : KVLaw) (c : Nat) (hf : Frozen kv c) (c0 : List (K0 
     intro i hi
     exact hf (0 + i) (by omega) p [] d
 
-/-- **Fix A (Neon `two_tier_kv_hot_eq_cold`).** With layers `< c` frozen and both tiers sound,
+/-- **Fix A (Track-B `two_tier_kv_hot_eq_cold`).** With layers `< c` frozen and both tiers sound,
 the two-tier hot path equals full cold recompute, for every scope, tenant, epoch, prefix and
 digest: exact Hot == Cold (`DelSHA = 0`). -/
 theorem two_tier_kv_hot_eq_cold (kv : KVLaw) (c L : Nat) (hf : Frozen kv c) (hcL : c ≤ L)

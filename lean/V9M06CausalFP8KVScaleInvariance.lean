@@ -4,7 +4,7 @@ import Init
 # V9-M06 — Dynamic Per-Page FP8/INT8 KV-Cache Scale Backward Leakage,
   Floor-Cell Divisibility Law & Causal Scale Invariance
 
-Standalone pure-`Init` Lean 4.36.0 formalization unifying Neon `F1-B06` and Astra `F1-08`
+Standalone pure-`Init` Lean 4.36.0 formalization unifying Track-B `F1-B06` and Track-A `F1-08`
 for Operation Frontier Drop-In (`v9.0`, Domain F1).
 
 ## Main Results
@@ -179,7 +179,7 @@ theorem pageSlice_append_left (P : Nat) (pfx sfx : List Nat) (t : Nat)
     omega
   rw [List.drop_append, hsub, List.drop_zero, List.take_append_of_le_length hlen]
 
-/-- **Obstruction Countermodel II-1 (`dynamic_kv_amax_leaks_prefix` — Neon F1-B06).**
+/-- **Obstruction Countermodel II-1 (`dynamic_kv_amax_leaks_prefix` — Track-B F1-B06).**
     Under dynamic per-page (`P = 4, qMax = 4`) and dynamic per-request (`qMax = 4`) `amax`
     scaling, an active skill's later outlier token (`100`) raises the shared quantization
     scale from `3` to `25`:
@@ -393,7 +393,7 @@ theorem snapped_page_fork_exact (P qMax t0 : Nat) (hP : 0 < P) (pfx sfx : List N
   exact hdvd
 
 /-! ============================================================================
-    PART III — Sharp Floor-Cell Divisibility Law (`cell_conversion_iff`, Astra F1-08)
+    PART III — Sharp Floor-Cell Divisibility Law (`cell_conversion_iff`, Track-A F1-08)
     ============================================================================ -/
 
 /-- Exact code-only requantization from scale width `a` to scale width `b`: there exists a
@@ -420,7 +420,7 @@ theorem cell_conversion_collision (a b : Nat) (ha : 0 < a) (hb : 0 < b) (hndvd :
   have hself_b : b / b = 1 := Nat.div_self hb
   exact ⟨hdiv_eq, hlt_b, hself_b, by omega⟩
 
-/-- **Sharp Upper == Lower Theorem III-2 (`cell_conversion_iff` — Astra F1-08).**
+/-- **Sharp Upper == Lower Theorem III-2 (`cell_conversion_iff` — Track-A F1-08).**
     An exact code-only requantization map from floor-cell width `a` to width `b` exists
     for ALL nonnegative inputs `x : Nat` IF AND ONLY IF `a ∣ b`. -/
 theorem cell_conversion_iff (a b : Nat) :
@@ -559,7 +559,7 @@ theorem causal_scale_iff_take (pol : ScalePolicy) :
       List.take_append_of_le_length (by omega)
     rw [htake (pfx ++ sfx) t hlt_full, htake_eq, ← htake pfx t ht]
 
-/-- **Sharp Upper == Lower Theorem IV-2 (`causal_scale_hot_eq_cold_iff` — Neon F1-B06).**
+/-- **Sharp Upper == Lower Theorem IV-2 (`causal_scale_hot_eq_cold_iff` — Track-B F1-B06).**
     A KV quantization scale policy preserves exact prefix `Hot == Cold` across ALL clean
     prefixes `pfx` and ALL downstream skill-contaminated suffixes `sfx` IF AND ONLY IF
     the policy is strictly causal (`CausalScale pol`). -/

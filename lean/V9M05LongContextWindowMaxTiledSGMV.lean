@@ -10,7 +10,7 @@ import Mathlib.Tactic.NormNum
 # window-max SAFETY cover, optimal tiled prefill SGMV and the prefix-cache timing wall
 
 Domain F1, Stage-2 miner `V9-M05` (brain: Claude). Fuses Claude Stage-1 barriers F1-B07/F1-B08
-with Neon Stage-1 barrier F1-B05.
+with Track-B Stage-1 barrier F1-B05.
 
 * Part I   — Mean-pool dilution. With `m` signal tokens and `n` orthonormal distractors the
              pooled cosine is exactly `m / √(m² + n)` (an `O(1/√N)` law, invariant under the

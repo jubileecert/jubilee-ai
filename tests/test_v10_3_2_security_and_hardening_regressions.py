@@ -35,6 +35,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from typing import Any
 import unittest
 
 import numpy as np
@@ -244,12 +245,22 @@ class TestV1032SecurityAndHardeningRegressions(unittest.TestCase):
             lib_rba = sparse_rba.load_native_rba_lib(dll)
             try:
                 # Previously e >= 193 (shift >= 192 -> j=3, k>0) wrote out-of-bounds to a[4]!
+                # v10.3.3: sign-preserving saturation (+/-inf) prevents a[4] OOB without fabricating +qNaN!
                 for bad_exp in (177, 192, 193, 200, 250, 254):
-                    w = (bad_exp << 23) | 0x12345
-                    res = lib_rba.d03_round(w, 1)
-                    self.assertEqual(res, 0x7FC00000, f"Expected fail-closed qNaN for exp={bad_exp}")
+                    w_pos = (bad_exp << 23) | 0x12345
+                    w_neg = 0x80000000 | w_pos
+                    self.assertEqual(
+                        lib_rba.d03_round(w_pos, 1),
+                        0x7F800000,
+                        f"Expected +inf saturation for positive out-of-range exp={bad_exp}",
+                    )
+                    self.assertEqual(
+                        lib_rba.d03_round(w_neg, 1),
+                        0xFF800000,
+                        f"Expected -inf saturation for negative out-of-range exp={bad_exp}",
+                    )
                 # Inf and NaN return x unchanged
-                for sp in (0x7F800000, 0xFF800000, 0x7FC00001):
+                for sp in (0x7F800000, 0xFF800000, 0x7FC00000, 0x7FC00001, 0xFFC00000):
                     self.assertEqual(lib_rba.d03_round(sp, 1), sp)
             finally:
                 if os.name == "nt":
@@ -502,11 +513,325 @@ class TestV1032SecurityAndHardeningRegressions(unittest.TestCase):
             src = (Path(jai.__file__).resolve().parent / mod_name).read_text(encoding="utf-8")
             self.assertIn("ANALYTICAL_REFERENCE_MODEL", src, f"Missing analytical disclosure in {mod_name}")
 
-        # Verify ZERO bare assert statements across src/jubilee_ai/*.py
-        for pyf in sorted(Path(jai.__file__).resolve().parent.glob("*.py")):
-            tree = ast.parse(pyf.read_text(encoding="utf-8"))
-            asserts = [n.lineno for n in ast.walk(tree) if isinstance(n, ast.Assert)]
-            self.assertEqual(asserts, [], f"Forbidden assert in {pyf.name}")
+        # Verify ZERO bare assert statements across BOTH src/ and tests/
+        scan_dirs = [Path(jai.__file__).resolve().parent, REPO_ROOT / "tests"]
+        if (REPO_ROOT / "src").is_dir():
+            scan_dirs.append(REPO_ROOT / "src")
+        seen_paths: set[Path] = set()
+        for root_dir in scan_dirs:
+            for pyf in sorted(root_dir.rglob("*.py")):
+                rp = pyf.resolve()
+                if rp in seen_paths:
+                    continue
+                seen_paths.add(rp)
+                tree = ast.parse(rp.read_text(encoding="utf-8"))
+                asserts = [n.lineno for n in ast.walk(tree) if isinstance(n, ast.Assert)]
+                self.assertEqual(asserts, [], f"Forbidden assert in {rp.name} at lines {asserts}")
+
+    def test_11_c99_d03_qnan_and_negative_overflow_argmax_regression(self) -> None:
+        cc = _find_c99_compiler()
+        if cc is None:
+            if os.environ.get("JUBILEE_REQUIRE_NATIVE_C99") == "1":
+                self.fail("JUBILEE_REQUIRE_NATIVE_C99=1 set, but no C99 compiler found")
+            self.skipTest("No C99 compiler available")
+
+        csrc_dir = Path(sparse_rba.__file__).resolve().parent / "csrc"
+        d03_c = csrc_dir / "d03_native.c"
+        with tempfile.TemporaryDirectory(prefix="jubilee_d03_qnan_") as tmp:
+            ext = ".dll" if os.name == "nt" else ".so"
+            dll = Path(tmp) / f"d03_native{ext}"
+            cmd = [cc, "-O3", "-std=c99", "-Wall", "-Wextra", "-Werror", "-shared", str(d03_c), "-o", str(dll)]
+            if os.name != "nt":
+                cmd.insert(1, "-fPIC")
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            # Also compile a direct C99 probe for inline d03_key() from d03_bits.h
+            probe_c = Path(tmp) / "d03_key_probe.c"
+            probe_c.write_text(
+                '#include "d03_bits.h"\n'
+                "#if defined(_WIN32)\n#define API __declspec(dllexport)\n#else\n#define API\n#endif\n"
+                "API W probe_d03_key(U x, U t) { return d03_key(x, t); }\n",
+                encoding="utf-8",
+            )
+            probe_dll = Path(tmp) / f"d03_key_probe{ext}"
+            cmd_p = [
+                cc,
+                "-O3",
+                "-std=c99",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-shared",
+                f"-I{csrc_dir}",
+                str(probe_c),
+                "-o",
+                str(probe_dll),
+            ]
+            if os.name != "nt":
+                cmd_p.insert(1, "-fPIC")
+            proc_p = subprocess.run(cmd_p, capture_output=True, text=True, check=False)
+            self.assertEqual(proc_p.returncode, 0, proc_p.stderr)
+
+            lib_rba = sparse_rba.load_native_rba_lib(dll)
+            lib_probe = ctypes.CDLL(str(probe_dll))
+            lib_probe.probe_d03_key.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+            lib_probe.probe_d03_key.restype = ctypes.c_uint64
+            try:
+                # (b) Direct d03_key monotonicity: ANY NaN maps strictly below -inf (0ULL)!
+                k_ninf = int(lib_probe.probe_d03_key(0xFF800000, 0))
+                k_neg1 = int(lib_probe.probe_d03_key(0xBF800000, 0))
+                k_nzero = int(lib_probe.probe_d03_key(0x80000000, 0))
+                k_pzero = int(lib_probe.probe_d03_key(0x00000000, 0))
+                k_pos1 = int(lib_probe.probe_d03_key(0x3F800000, 0))
+                k_pinf = int(lib_probe.probe_d03_key(0x7F800000, 0))
+                for nan_word in (0x7FC00000, 0x7F800001, 0x7FFFFFFF, 0xFFC00000, 0xFF800001, 0xFFFFFFFF):
+                    k_nan = int(lib_probe.probe_d03_key(nan_word, 0))
+                    self.assertEqual(k_nan, 0, f"NaN 0x{nan_word:08x} must fail closed to key 0")
+                    self.assertLess(k_nan, k_ninf)
+                    self.assertLess(k_nan, k_pinf)
+                self.assertEqual(k_nzero, k_pzero)
+                self.assertLess(k_ninf, k_neg1)
+                self.assertLess(k_neg1, k_pzero)
+                self.assertLess(k_pzero, k_pos1)
+                self.assertLess(k_pos1, k_pinf)
+
+                # Closed row setup: default_need=999 > budget=1 -> closed row over tokens 0 and 1
+                row = np.ascontiguousarray(np.array([0, 2, 0xFFFFFFFF, 999], dtype="<u4"))
+                edges = np.ascontiguousarray(np.array([[0, 0xFFFFFFFF, 1, 0], [1, 0xFFFFFFFF, 1, 0]], dtype="<u4"))
+                ticks = np.ascontiguousarray(np.array([1, 0], dtype="<i8"))
+
+                # (a) Huge negative out-of-range logit (-2^50 = 0xD8800000) MUST NEVER beat 0.0 or -1.0!
+                neg_2_50 = 0xD8800000  # -2^50 (exp=177, sign=1)
+                for valid_word, label in ((0x00000000, "0.0"), (0xBF800000, "-1.0")):
+                    logits_u32 = np.ascontiguousarray(np.array([neg_2_50, valid_word], dtype="<u4"))
+                    key = int(lib_rba.d03_prepare(row.ctypes.data, edges.ctypes.data, ticks.ctypes.data, 1, logits_u32.ctypes.data))
+                    self.assertNotEqual(key, 0)
+                    winner = ~key & 0xFFFFFFFF
+                    self.assertEqual(winner, 1, f"-2^50 beat valid logit {label}!")
+
+                # (b) qNaN (0x7FC00000) MUST NEVER beat +inf, 0.0, -1.0, or -inf in closed-row argmax!
+                for valid_word, label in (
+                    (0x7F800000, "+inf"),
+                    (0x00000000, "0.0"),
+                    (0xBF800000, "-1.0"),
+                    (0xFF800000, "-inf"),
+                ):
+                    logits_u32 = np.ascontiguousarray(np.array([0x7FC00000, valid_word], dtype="<u4"))
+                    key = int(lib_rba.d03_prepare(row.ctypes.data, edges.ctypes.data, ticks.ctypes.data, 1, logits_u32.ctypes.data))
+                    self.assertNotEqual(key, 0)
+                    winner = ~key & 0xFFFFFFFF
+                    self.assertEqual(winner, 1, f"qNaN beat {label}!")
+
+                # All-NaN closed row MUST fail closed (key == 0)
+                all_nan = np.ascontiguousarray(np.array([0x7FC00000, 0xFFC00001], dtype="<u4"))
+                self.assertEqual(
+                    int(lib_rba.d03_prepare(row.ctypes.data, edges.ctypes.data, ticks.ctypes.data, 1, all_nan.ctypes.data)),
+                    0,
+                )
+
+                # (c) Normal D03 exact argmax parity vs Python rba_select (100% parity!)
+                pol = sparse_rba.RBAPolicy(
+                    "d03_parity",
+                    "C",
+                    (
+                        sparse_rba.RBAState(
+                            -1,
+                            False,
+                            ((0, 1), (1, 1), (2, 1)),
+                            ((0, 4096), (1, -2048), (2, 1024)),
+                        ),
+                        sparse_rba.RBAState(-1, True),
+                    ),
+                )
+                bank = sparse_rba.SparseExactBank(vocab_size=4, eos=3)
+                bank.enroll(pol)
+                sess = bank.start(sparse_rba.RBAContext("C", ()), budget=2)
+                h_tbl, e_tbl, z_tbl = sparse_rba.rba_compile_flat_tables(sess.program)
+                rng = np.random.default_rng(1033)
+                for _ in range(100):
+                    x_f32 = rng.uniform(-10.0, 10.0, size=4).astype(np.float32)
+                    exp_tok, _ = sparse_rba.rba_select(sess.program.rows[0], 2, x_f32)
+                    x_buf = x_f32.copy()
+                    key = int(lib_rba.d03_prepare(h_tbl.ctypes.data, e_tbl.ctypes.data, z_tbl.ctypes.data, 2, x_buf.ctypes.data))
+                    self.assertNotEqual(key, 0)
+                    self.assertEqual(~key & 0xFFFFFFFF, exp_tok)
+            finally:
+                if os.name == "nt":
+                    import _ctypes
+
+                    _ctypes.FreeLibrary(lib_rba._handle)
+                    _ctypes.FreeLibrary(lib_probe._handle)
+
+    def test_12_triton_bool_overflow_flag_staging(self) -> None:
+        from unittest import mock
+
+        class _FakeTensor:
+            def __init__(self, arr: np.ndarray, dtype_tag: str, device: str = "cuda:0") -> None:
+                self._arr = np.asarray(arr)
+                self.dtype = dtype_tag
+                self.device = device
+                self.shape = self._arr.shape
+                self.ndim = self._arr.ndim
+                self.is_cuda = device.startswith("cuda")
+
+            def numel(self) -> int:
+                return int(self._arr.size)
+
+            def element_size(self) -> int:
+                return int(self._arr.dtype.itemsize)
+
+            def is_contiguous(self) -> bool:
+                return bool(self._arr.flags.c_contiguous)
+
+            def contiguous(self) -> "_FakeTensor":
+                return _FakeTensor(np.ascontiguousarray(self._arr), self.dtype, self.device)
+
+            def reshape(self, *shape: Any) -> "_FakeTensor":
+                tgt = shape[0] if len(shape) == 1 and isinstance(shape[0], tuple) else shape
+                return _FakeTensor(self._arr.reshape(tgt), self.dtype, self.device)
+
+            def __ne__(self, other: Any) -> "_FakeTensor":
+                return _FakeTensor(self._arr != other, "bool", self.device)
+
+            def to(self, *args: Any, **kwargs: Any) -> "_FakeTensor":
+                dtype_tag = kwargs.get("dtype", self.dtype)
+                device = kwargs.get("device", self.device)
+                if args:
+                    dtype_tag = args[0]
+                np_dt = {"bool": np.bool_, "int32": np.int32, "int64": np.int64, "float32": np.float32}[dtype_tag]
+                return _FakeTensor(self._arr.astype(np_dt, copy=True), dtype_tag, device)
+
+            def copy_(self, src: "_FakeTensor") -> "_FakeTensor":
+                np_dt = {"bool": np.bool_, "int32": np.int32, "int64": np.int64, "float32": np.float32}[self.dtype]
+                self._arr[...] = src._arr.astype(np_dt)
+                return self
+
+            def item(self) -> Any:
+                return self._arr.item()
+
+            def unsqueeze(self, dim: int) -> "_FakeTensor":
+                return _FakeTensor(np.expand_dims(self._arr, axis=dim), self.dtype, self.device)
+
+            def squeeze(self, dim: int) -> "_FakeTensor":
+                return _FakeTensor(np.squeeze(self._arr, axis=dim), self.dtype, self.device)
+
+        class _FakeTorch:
+            bool = "bool"
+            int32 = "int32"
+            int64 = "int64"
+            float32 = "float32"
+
+            @staticmethod
+            def zeros(shape: tuple[int, ...], *, dtype: str = "float32", device: str = "cuda:0") -> _FakeTensor:
+                np_dt = {"bool": np.bool_, "int32": np.int32, "int64": np.int64, "float32": np.float32}[dtype]
+                return _FakeTensor(np.zeros(shape, dtype=np_dt), dtype, device)
+
+            @staticmethod
+            def empty(shape: tuple[int, ...], *, dtype: str = "float32", device: str = "cuda:0") -> _FakeTensor:
+                np_dt = {"bool": np.bool_, "int32": np.int32, "int64": np.int64, "float32": np.float32}[dtype]
+                return _FakeTensor(np.zeros(shape, dtype=np_dt), dtype, device)
+
+        class _FakeNNF:
+            pass
+
+        class _FakeNN:
+            functional = _FakeNNF
+
+        fake_torch = _FakeTorch()
+        fake_torch.nn = _FakeNN  # type: ignore[attr-defined]
+
+        with mock.patch.dict(sys.modules, {"torch": fake_torch, "torch.nn": _FakeNN, "torch.nn.functional": _FakeNNF}):
+            # 1. Scalar torch.bool(False) -> stages to (1,) int32, writes back True when atomic_max trips!
+            bool_scalar = _FakeTensor(np.array(False, dtype=np.bool_), "bool", "cuda:0")
+            ovf_i32, wb = sgmv._prepare_triton_overflow_flag_i32(bool_scalar, "cuda:0")
+            self.assertTrue(wb)
+            self.assertEqual(ovf_i32.dtype, "int32")
+            self.assertEqual(ovf_i32.shape, (1,))
+            self.assertEqual(int(ovf_i32.item()), 0)
+            ovf_i32._arr[0] = 1  # simulate tl.atomic_max(overflow_ptr, 1)
+            sgmv._commit_triton_overflow_flag_i32(bool_scalar, ovf_i32, wb)
+            self.assertTrue(bool(bool_scalar.item()))
+            self.assertEqual(bool_scalar.dtype, "bool")
+            self.assertEqual(bool_scalar.shape, ())
+
+            # 2. Sticky OR preservation: pre-existing True torch.bool stays True even if new launch doesn't overflow!
+            bool_1d = _FakeTensor(np.array([True], dtype=np.bool_), "bool", "cuda:0")
+            ovf_i32_2, wb2 = sgmv._prepare_triton_overflow_flag_i32(bool_1d, "cuda:0")
+            self.assertTrue(wb2)
+            self.assertEqual(int(ovf_i32_2.item()), 1)
+            sgmv._commit_triton_overflow_flag_i32(bool_1d, ovf_i32_2, wb2)
+            self.assertTrue(bool(bool_1d.item()))
+
+            # 3. Native contiguous (1,) int32 on same device -> zero-copy direct pass-through!
+            i32_1d = _FakeTensor(np.array([0], dtype=np.int32), "int32", "cuda:0")
+            ovf_direct, wb_direct = sgmv._prepare_triton_overflow_flag_i32(i32_1d, "cuda:0")
+            self.assertFalse(wb_direct)
+            self.assertIs(ovf_direct, i32_1d)
+
+            # 4. Multi-element tensor fails closed with ValueError
+            bad_flag = _FakeTensor(np.zeros((2,), dtype=np.bool_), "bool", "cuda:0")
+            with self.assertRaises(ValueError):
+                sgmv._prepare_triton_overflow_flag_i32(bad_flag, "cuda:0")
+
+            # 5. End-to-end mocked Triton launch in heterogeneous_sgmv_exact_z with torch.bool overflow_flag_out!
+            seen_dtypes: list[tuple[str, tuple[int, ...]]] = []
+
+            class _FakeKernel:
+                def __init__(self, trip_overflow: bool) -> None:
+                    self._trip = trip_overflow
+
+                def __getitem__(self, _grid: Any) -> Any:
+                    def _launch(*args: Any, **kwargs: Any) -> None:
+                        if self._trip:
+                            ovf_arg = args[6]
+                            seen_dtypes.append((ovf_arg.dtype, ovf_arg.shape))
+                            if ovf_arg.dtype != "int32":
+                                raise RuntimeError(f"tl.atomic_max unsupported dtype {ovf_arg.dtype}")
+                            ovf_arg._arr[0] = 1
+
+                    return _launch
+
+            x_in = _FakeTensor(np.zeros((1, 1, 4), dtype=np.float32), "float32", "cuda:0")
+            a_t = _FakeTensor(np.zeros((2, 4), dtype=np.float32), "float32", "cuda:0")
+            b_t = _FakeTensor(np.zeros((4, 2), dtype=np.float32), "float32", "cuda:0")
+            caller_bool = _FakeTensor(np.array(False, dtype=np.bool_), "bool", "cuda:0")
+
+            with (
+                mock.patch.object(sgmv, "_ensure_triton", return_value=True),
+                mock.patch.object(sgmv, "_get_triton_sgmv_kernels", return_value=(_FakeKernel(False), _FakeKernel(True))),
+                mock.patch.object(
+                    sgmv,
+                    "_get_or_pack_sgmv_bank",
+                    return_value=(a_t, b_t, a_t, a_t, a_t, a_t, 1),
+                ),
+                mock.patch.object(sgmv, "decode_exact_z_torch_on_device", side_effect=lambda acc, qb, td, use_triton=True: acc.to(td)),
+            ):
+                # check_overflow_sync=False -> no crash, caller_bool updated to True!
+                out = sgmv.heterogeneous_sgmv_exact_z(
+                    x_in,
+                    [["s1"]],
+                    lambda _sid: (a_t, b_t, False),
+                    use_triton=True,
+                    check_overflow_sync=False,
+                    overflow_flag_out=caller_bool,
+                )
+                self.assertIsNotNone(out)
+                self.assertEqual(seen_dtypes, [("int32", (1,))])
+                self.assertTrue(bool(caller_bool.item()))
+
+                # check_overflow_sync=True -> writes back True AND raises fail-closed ValueError!
+                caller_bool2 = _FakeTensor(np.array(False, dtype=np.bool_), "bool", "cuda:0")
+                with self.assertRaises(ValueError):
+                    sgmv.heterogeneous_sgmv_exact_z(
+                        x_in,
+                        [["s1"]],
+                        lambda _sid: (a_t, b_t, False),
+                        use_triton=True,
+                        check_overflow_sync=True,
+                        overflow_flag_out=caller_bool2,
+                    )
+                self.assertTrue(bool(caller_bool2.item()))
 
 
 if __name__ == "__main__":

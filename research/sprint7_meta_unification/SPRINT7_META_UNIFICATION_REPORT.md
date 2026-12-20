@@ -58,7 +58,7 @@ In `v1.0`/`v2.0`, `GESB-Z` (`JubileeUnificationM1M5.lean` / `data_plane.py`) use
 - `100%` hereditary safety across all $2^K$ excision subsets,
 - while unlocking up to **`2×` strictly larger safe dynamic range** whenever composed skills have balanced positive/negative coordinates!
 
-*(Candidate for Sprint 8 / v2.1 engine upgrade pending Frontier Cross-Examination — note: we must check whether `splitBudget` applies per-coordinate or whether matrix spectral norm requires a non-Abelian / PSD-cone analogue; see Prompt 1 for GPT-6.3 Astra!)*
+*(Candidate for Sprint 8 / v2.1 engine upgrade pending Frontier Cross-Examination — note: we must check whether `splitBudget` applies per-coordinate or whether matrix spectral norm requires a non-Abelian / PSD-cone analogue during frontier LLM meta-synthesis!)*
 
 ---
 
@@ -139,11 +139,11 @@ Every surviving wall below is either formally proved (`[PROVED]`) or experimenta
 
 Before ANY Sprint-7 theorem or conjecture enters the **v2.0 Whitepaper** or **NotebookLM Textbook**, it MUST clear a 3-stage hostile gate:
 
-1. **Stage A — Frontier Meta-Synthesis (`PROMPT_1_ASTRA_META_SYNTHESIS.md` → GPT-6.3 Astra):**
-   - Feed `META_SYNTHESIS_BUNDLE.md` + `JubileeGrandMetaUnification.lean` + this report to GPT-6.3 Astra.
-   - Ask Astra to push deeper: test whether `splitBudget` generalizes to matrices/spectral norms or `GESB-Z v4`, whether `Lemma C++` extends to autoregressive sequence KL, whether any stronger categorical collapse unifies `Continual-TTT`'s non-Abelian audit tree with `AbelianBank`, and to derive sharper closed-form bounds for `C-S1`..`C-S5`.
-2. **Stage B — Independent Adversarial Cross-Examination (`PROMPT_2_FABLE_ADVERSARIAL_CROSS_EXAM.md` → Claude Fable 5.2 / Gemini Neon):**
-   - Feed `JubileeGrandMetaUnification.lean` + Astra's output to a **different** frontier model with strict adversarial red-team instructions: hunt for vacuous hypotheses, counterexamples (like Astra's `2^23` FP64 refutation), hidden float/BF16/overflow breaks, and Python↔Lean refinement gaps.
+1. **Stage A — Frontier LLM Meta-Synthesis:**
+   - Feed the extracted theorem-signature catalog + `JubileeGrandMetaUnification.lean` + this report to frontier LLM meta-synthesis.
+   - Push deeper: test whether `splitBudget` generalizes to matrices/spectral norms or `GESB-Z v4`, whether `Lemma C++` extends to autoregressive sequence KL, whether any stronger categorical collapse unifies `Continual-TTT`'s non-Abelian audit tree with `AbelianBank`, and derive sharper closed-form bounds for `C-S1`..`C-S5`.
+2. **Stage B — Independent Adversarial Cross-Examination:**
+   - Feed `JubileeGrandMetaUnification.lean` + the Stage A meta-synthesis output to an independent frontier model with strict adversarial red-team instructions: hunt for vacuous hypotheses, counterexamples (like the earlier `2^23` FP64 refutation), hidden float/BF16/overflow breaks, and Python↔Lean refinement gaps.
 3. **Stage C — Local Kernel & Empirical Certification:**
    - Every surviving Lean theorem compiles under `lean -DwarningAsError=true` (`0` warnings, `0` `sorry`, `0` custom axioms).
    - Every numerical/algorithmic claim passes CPU falsification (`test_sprint7_conjectures.py`) and (where empirical) live Wave-4 GPU receipts (`benchmarks/wave4_v2_outputs/`).

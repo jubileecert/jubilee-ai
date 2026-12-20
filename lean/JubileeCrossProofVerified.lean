@@ -6,7 +6,7 @@
   Scope & Epistemic Discipline:
     Certifies abstract algebraic, combinatorial, and finite-precision contract cores ONLY
     (not verified Python/CUDA code extraction). Incorporates ONLY the theorems that cleared
-    dual-frontier verification (GPT-6.3 Astra synthesis + Claude Fable 5.2 hostile cross-exam),
+    dual-frontier verification (frontier meta-synthesis + adversarial cross-examination),
     with concrete non-vacuity instances and explicit caveat boundaries:
 
     1. Monoid-Action Excision (`Action.*`, `fiber_on_image`) + concrete commutative (`IntAddAction`)

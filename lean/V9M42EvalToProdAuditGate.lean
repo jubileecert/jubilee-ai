@@ -20,7 +20,7 @@ Jubilee AI v9.0 · Operation Frontier Drop-In · Stage-2 formal verification min
 Targeted Mathlib imports ONLY (no monolithic `import Mathlib`), `set_option autoImplicit false`,
 zero proof holes, zero custom axioms, zero kernel-bypassing evaluation.
 
-Unifies Claude `F7-B08` and Neon `F7-B07` into a single machine-checked audit foundation:
+Unifies Claude `F7-B08` and Track-B `F7-B07` into a single machine-checked audit foundation:
 
 * **Part 1 — Exact Bayes Base-Rate OOD Precision Inversion (`bayes_ood_precision_inversion`):**
   - Exact `iff` over `ℝ`: production precision reaches target `P` IFF false-accept rate

@@ -6,7 +6,7 @@ import Init
 Stage-2 miner V9-M13 (Claude). Pure `Init`, Lean 4.36.0, `-DwarningAsError=true`.
 No proof holes, no custom axioms, no compiler-trusted evaluation tactics or attributes.
 
-Fuses Claude Stage-1 F3-B07 / F3-B08 with Neon Stage-1 F3-B01.
+Fuses Claude Stage-1 F3-B07 / F3-B08 with Track-B Stage-1 F3-B01.
 
 * Part 0  list sums, permutation and shard algebra, pigeonhole
 * Part 1  constructive upper bound: the modular wire (`2m+1` residues, any TP order)

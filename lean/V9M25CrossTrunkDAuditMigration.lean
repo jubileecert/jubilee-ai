@@ -12,7 +12,7 @@ no foreign implementations (see the `#print axioms` block at the end).
 Fuses three Stage-1 seeds into one self-contained module:
 * Claude F5-B1 (`procrustes_transport_obstruction`, `replay_exact_iff_factors`),
 * Claude F5-B7 (`sequential_refit_order_countermodel`, `k!` order invariance),
-* Neon  F5-B01 (`non_isometric_procrustes_impossible`, `weight_only_migration_impossible`,
+* Track-B  F5-B01 (`non_isometric_procrustes_impossible`, `weight_only_migration_impossible`,
   `daudit_migration_hot_eq_cold`, `daudit_migration_sticky_tombstone`,
   `daudit_migration_order_invariant`), ported from Mathlib/ℝ to pure-`Init`/`Int`.
 

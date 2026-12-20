@@ -6,7 +6,7 @@ Jubilee AI v9.0 · Operation Frontier Drop-In · Stage-2 formal verification min
 (Claude, Domain F7). Pure `Init` (no Mathlib, no Std). `set_option autoImplicit false`.
 No proof holes, no user-declared axioms, no kernel-bypassing evaluation, no compiler overrides.
 
-Fuses Claude Stage-1 F7-B06 / F7-B07 / F7-B10 with Neon Stage-1 F7-B05 / F7-B06.
+Fuses Claude Stage-1 F7-B06 / F7-B07 / F7-B10 with Track-B Stage-1 F7-B05 / F7-B06.
 
 ## Model
 * A raw document is its content hash `d : Nat`.
@@ -105,7 +105,7 @@ def runStateful : Ledger → List Nat → Ledger
   | acc, [] => acc
   | acc, d :: ds => runStateful (acc ++ [(d, statefulExt acc d)]) ds
 
-/-- **Obstruction (Neon F7-B05):** a bank-conditioned extractor breaks `k!` (doc 2 is extracted
+/-- **Obstruction (Track-B F7-B05):** a bank-conditioned extractor breaks `k!` (doc 2 is extracted
 differently under `[1,2]` and `[2,1]`) AND `Hot == Cold` (excising doc 1 leaves its alias baked
 into doc 2, unlike the cold rebuild from `[2]`). -/
 theorem stateful_extractor_breaks_perm_and_hot_cold :
@@ -142,7 +142,7 @@ theorem naive_cold_witnesses :
 /-- Naive prompt wire: serialize the extracted rules in insertion order. -/
 def naiveWire (ex : Extractor) (docs : List Nat) : List Nat := (docs.filterMap ex).flatMap encode
 
-/-- **Obstruction (Claude F7-B10 / Neon F7-B06):** insertion-order serialization sends different
+/-- **Obstruction (Claude F7-B10 / Track-B F7-B06):** insertion-order serialization sends different
 wire bytes for permuted enrollment (different provider prefix-cache key, different upstream
 positions), so `k!` fails at the prompt-byte level. -/
 theorem insertion_order_prompt_breaks_kfact :
@@ -301,7 +301,7 @@ theorem cap_blocks_safety_iff (cap : Nat) :
   · intro hcap ex docs h r hr
     exact learned_below_safety ex cap docs h r hcap hr
 
-/-- **Obstruction (Neon F7-B05 priority escalation):** an extractor maps `[URGENT]` prose to the
+/-- **Obstruction (Track-B F7-B05 priority escalation):** an extractor maps `[URGENT]` prose to the
 SAFETY tier, and with a cap that is not below SAFETY it lands in the SAFETY block of the wire. -/
 theorem uncapped_extractor_escalates :
     (exUrgent 1).map Rule.prio = some TIER_SAFETY ∧

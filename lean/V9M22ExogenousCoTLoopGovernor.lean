@@ -15,7 +15,7 @@ import Mathlib.Tactic.NormNum
 # V9-M22 — Self-Triggering Mid-Think Absorbing Loop Obstruction, Exogenous Budget/Cooldown Governor & Watermarked KV Rollback
 
 Domain F4 | Lean 4.36.0 + targeted Mathlib imports, compiled with `-DwarningAsError=true`.
-Unifies Stage-1 barriers Claude `F4-B02` and Neon `F4-B04` into a single self-contained formal module.
+Unifies Stage-1 barriers Claude `F4-B02` and Track-B `F4-B04` into a single self-contained formal module.
 
 Zero proof holes, zero custom axioms, zero kernel bypasses, zero foreign hooks.
 
@@ -236,7 +236,7 @@ theorem pre_delta_hidden_gate_still_absorbing {α H : Type*} (base : List α →
     rw [hnext]
     exact hrec _
 
-/-- Coarse-grained reasoning state inside `<think>...</think>` scratchpads (Neon `F4-B04`). -/
+/-- Coarse-grained reasoning state inside `<think>...</think>` scratchpads (Track-B `F4-B04`). -/
 inductive ThinkState where
   | base
   | hypothetical
@@ -709,7 +709,7 @@ theorem gov_quiescent_after_budget_exhausted {α : Type*} (A C : ℕ) (base : �
     change (govStep A C base gate emit (govTrace A C base gate emit x0 (t0 + (k + 1))) _).tok = _
     simp [govStep, hnf']
 
-/-- Budgeted finite-state `<think>` transition (Neon `F4-B04`): tracks `(thinkState, firesRemaining)`. -/
+/-- Budgeted finite-state `<think>` transition (Track-B `F4-B04`): tracks `(thinkState, firesRemaining)`. -/
 def budgetedThinkStep : ThinkState × ℕ → ThinkState × ℕ
   | (.base, rem) => (.base, rem)
   | (.hypothetical, 0) => (.base, 0)

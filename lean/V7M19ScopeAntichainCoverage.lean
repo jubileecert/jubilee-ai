@@ -10,7 +10,7 @@ Synthesis of the two Stage-1 W4 scouts:
 * V7-C04 (Claude) gave the point-query scope lattice, `amb_perm`, `hot_eq_cold`
   on the admitted index and left coverage open (dossier limit 6). Coverage,
   non-emptiness and uniqueness are proved here.
-* V7-A04 (Astra) gave rectangles with joint atoms, sticky deletion and the
+* V7-A04 (Track-A) gave rectangles with joint atoms, sticky deletion and the
   cross-year hull gap. Here a scope is a disjunction (DNF) of rectangles, so
   correlated axes are kept exactly, and the query is itself a DNF of possible
   worlds (`survivor_dnf_iff_joint_atom`).

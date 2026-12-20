@@ -1059,7 +1059,7 @@ def finiteTV {m : ℕ} (p q : Fin m → ℝ) : ℝ :=
 def finiteAUC {m : ℕ} (p q : Fin m → ℝ) (K : Fin m → Fin m → ℝ) : ℝ :=
   ∑ i : Fin m, ∑ j : Fin m, p i * q j * K i j
 
-/-- **Classifier AUC → TV Lower Bound (Fable 5.2 C-S3 Correction):**
+/-- **Classifier AUC → TV Lower Bound (Cross-Exam C-S3 Correction):**
     For ANY finite distributions `p, q` and ANY classifier kernel `K_{ij} ∈ [0, 1]`
     with `K_{ij} + K_{ji} = 1`,
     1. `AUC ≤ 1/2 + TV - TV^2 / 2` (exact area under the piecewise-linear hull `min(1, x + TV)`),

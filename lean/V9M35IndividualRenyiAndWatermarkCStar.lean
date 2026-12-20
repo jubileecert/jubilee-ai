@@ -4,7 +4,7 @@
   O(1) 8-Byte Epoch-Watermark Sticky C* Compaction at K = 1M.
 
   Unifies Claude Stage-1 barrier F6-B9 (global Rényi odometer starvation) and
-  Neon Stage-1 barrier F6-B07 (global odometer cross-tenant halt + unbounded sticky
+  Track-B Stage-1 barrier F6-B07 (global odometer cross-tenant halt + unbounded sticky
   C* tombstone memory / hashing DoS).
 
   Pure `Init` (no Mathlib, no Std). Lean 4.36.0, compiled with `-DwarningAsError=true`.
@@ -483,7 +483,7 @@ theorem wAllow_false_iff (v : WVault) (sid : Sid) :
   unfold wAllow
   by_cases h1 : v.W ≤ sid.1 <;> by_cases h2 : sid ∈ v.active <;> simp [h1, h2] <;> omega
 
-/-- **Neon F6-B07 fix (verbatim statement).** Every scoped id below a watermark stays
+/-- **Track-B F6-B07 fix (verbatim statement).** Every scoped id below a watermark stays
 denied under every later (monotone) watermark, with any active tombstone list. -/
 theorem epoch_watermark_compaction_sticky (W W' : Nat) (hMono : W ≤ W')
     (A : List Sid) (sid : Sid) (hOld : sid.1 < W) : wAllow ⟨W', A⟩ sid = false :=

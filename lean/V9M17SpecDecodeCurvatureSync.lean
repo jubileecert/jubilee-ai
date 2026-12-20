@@ -23,7 +23,7 @@ Stage-2 miner `V9-M17` (Domain F3). Lean 4.36.0 + targeted Mathlib imports,
 axioms, no kernel-bypassing tactics or attributes (see the axiom audit at the end).
 
 Fuses Claude Stage-1 `F3` Part E (scaled acceptance bound, per-token losslessness) with
-Neon Stage-1 `F3-B04` (exact target preservation, `alpha = 1 - TV`, `V5-M08` softmax-curvature
+Track-B Stage-1 `F3-B04` (exact target preservation, `alpha = 1 - TV`, `V5-M08` softmax-curvature
 TV bound, projected draft-skill sync, un-synced collapse witness), and adds:
 
 * the converse for losslessness: every lossless verify kernel accepts at most `1 - TV`,
@@ -890,7 +890,7 @@ theorem spec_decode_unsynced_collapse_unbounded (ε : ℝ) (hε : 0 < ε) :
     nlinarith
   linarith [hm0, hm1, hp0, hq1, hsum]
 
-/-- Sync witness A (Neon seed): 3 tokens, residual `1/4`, lossless and `α > 9/10`. -/
+/-- Sync witness A (Track-B seed): 3 tokens, residual `1/4`, lossless and `α > 9/10`. -/
 theorem spec_decode_sync_witness_a :
     let z : Fin 3 → ℝ := fun _ => 0
     let Δ_t : Fin 3 → ℝ := ![1, -1 / 2, 0]

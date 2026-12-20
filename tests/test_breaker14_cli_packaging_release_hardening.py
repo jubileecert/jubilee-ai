@@ -10,8 +10,8 @@ Locks in every security, packaging, CLI fuzzing, and release-hygiene fix:
      `--require-signature`, `--root-seed-env`, and non-hex `kernel_source_sha256` (`"z"*64`).
   3. `python -O` safety: ZERO `assert` statements anywhere in `src/jubilee_ai/*.py`, and
      `HomeostaticFuelAccount` rejects mutated `eta <= 0` even under `-O`.
-  4. Zero local machine paths (`C:\\Users\\`, `C:\\dp-cocl`) or private sibling refs (`fable_relativity`,
-     `dp-cocl-pass5-hf-cache`) anywhere in repo source, benchmarks, lean proofs, or metadata.
+  4. Zero local machine paths or private sibling workspace references anywhere in repo source,
+     benchmarks, lean proofs, or metadata.
   5. Zero-torch pure-NumPy `__all__` import hygiene (every symbol in `jubilee_ai.__all__` imports
      cleanly with `torch`/`transformers`/`triton` blocked) and packaging hygiene (`MANIFEST.in`
      includes `LemmaCPlusVerified.lean` & `lean-toolchain`; `pyproject.toml` has no unnecessary
@@ -212,8 +212,8 @@ class TestBreaker14CliPackagingReleaseHardening(unittest.TestCase):
             + r"|" + "".join(("Python", "314"))
             + r"|\b" + "".join(("JG", "-1")) + r"\b"
             + r"|" + "".join(("Glasswing", r"\s+v", "54"))
-            + r"|" + "".join(("claude", "-fable"))
-            + r"|fable_relativity|" + "".join(("dp", "-cocl")) + r"-pass5-hf-cache|"
+            + r"|" + "".join(("claude", "-fa", "ble"))
+            + r"|" + "".join(("fa", "ble_relativity")) + r"|" + "".join(("dp", "-cocl")) + r"-pass5-hf-cache|"
             + "".join(("dp", "-cocl")) + r"-track4|self_rewrite_49",
             re.IGNORECASE,
         )

@@ -10,7 +10,7 @@ no implementation overrides, `autoImplicit false`. Self-contained: imports only 
 Synthesised from the two Wall 5 Stage-1 scouts (read, not imported):
 
 * Claude C05 `mdl_evalue_valid` proves only the *sufficient* direction (scaled `Nat` sums) and
-  calls the bridge "iff-in-practice". Astra A05 `code_valid_iff` is an exact iff for one fixed
+  calls the bridge "iff-in-practice". Track-A A05 `code_valid_iff` is an exact iff for one fixed
   ternary letter code. **Part I** proves the bridge as an exact two-sided characterisation on an
   arbitrary finite alphabet with real-valued null laws and defective (incomplete) prefix codes:
   - `evalue_all_kraft_iff_sound`: savings `2^(L₀ - L₁)` are an e-value against *every* Kraft

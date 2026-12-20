@@ -7,7 +7,7 @@ No proof holes, no added postulates, no kernel-bypassing evaluation, no foreign
 implementations. The closing block prints the axiom footprint of every public result.
 
 Fuses Claude Stage-1 seed F5-B5 (`rankAccept_invariant`, fixed-radius countermodel,
-non-monotone wall) with Neon Stage-1 seed F5-B07 (conformal shattering, `1/rho^2`
+non-monotone wall) with Track-B Stage-1 seed F5-B07 (conformal shattering, `1/rho^2`
 contraction leak, drift envelope), restated over `Int` so no Mathlib is needed.
 
 * §1 Order basics (`StrictMonoI`, order-embedding characterisation).
@@ -112,7 +112,7 @@ theorem scale_shift_leaks_ood (r s : Int) (h : r < s) :
   · simp only [fixedAccept, decide_eq_false_iff_not]; omega
   · simp only [fixedAccept, decide_eq_true_eq]; omega
 
-/-- **Conformal shattering (Neon F5-B07).** If post-RLVR test scores all lie strictly
+/-- **Conformal shattering (Track-B F5-B07).** If post-RLVR test scores all lie strictly
 above the stale v1 quantile `tau`, the stale gate covers none of them. -/
 theorem conformal_shift_zero_coverage (test : List Int) (tau : Int)
     (h : ∀ t ∈ test, tau < t) :
@@ -135,7 +135,7 @@ theorem contractK_lattice (k a b : Int) (hk : k ≠ 0) :
     contractK k (k * a, k * b) = (a, b) := by
   simp [contractK, Int.mul_ediv_cancel_left _ hk]
 
-/-- **Subspace-contraction radius leak (Neon F5-B07, general).** Under contraction by
+/-- **Subspace-contraction radius leak (Track-B F5-B07, general).** Under contraction by
 `rho = 1/k` (`k ≥ 2`), the stale gate `nsq (Φ c) ≤ R^2` (outer radius `T R^2 = R^2`)
 passes the vector `c = (k R, 0)` whose true squared norm is `k^2 R^2 > R^2`:
 the certified outer radius is silently inflated by exactly `1 / rho^2 = k^2`. -/
@@ -155,7 +155,7 @@ theorem subspace_contraction_radius_leak (k R : Int) (hk : 2 ≤ k) (hR : 1 ≤ 
       Int.mul_le_mul_of_nonneg_right (by omega) (by omega)
     omega
 
-/-- Neon's concrete numbers: `rho = 1/2`, `R = 2`; the stale gate passes a vector of
+/-- Track-B concrete numbers: `rho = 1/2`, `R = 2`; the stale gate passes a vector of
 squared norm `16` against a certified outer radius of `4`. -/
 theorem contraction_leak_witness :
     nsq (contractK 2 (4, 0)) ≤ 2 * 2 ∧ 2 * 2 < nsq (4, 0) ∧ nsq (4, 0) = 16 := by
@@ -346,7 +346,7 @@ theorem ties_break_exactness : cov [7, 7, 7] 2 = 3 ∧ 3 + 1 - 2 ≠ 3 := by dec
 
 /-! ## §5 Drift-certified spectral envelope and its sharpness -/
 
-/-- **Drift-certified spectral envelope (Neon F5-B07, integerised).** Let the v2 gate
+/-- **Drift-certified spectral envelope (Track-B F5-B07, integerised).** Let the v2 gate
 satisfy the spectral bound `nsqW w ≤ T · quadW w` and the post-RLVR map `Φ` satisfy the
 lower bi-Lipschitz bound `rho^2 ‖c‖^2 ≤ ‖Φ c‖^2` with `rho^2 = num / den`. Then
 `‖c‖^2 ≤ (T / rho^2) · quadW (Φ c)`, i.e. `num · ‖c‖^2 ≤ (den · T) · quadW (Φ c)`. -/
@@ -417,7 +417,7 @@ theorem envelope_witness_hadamard (x y : Int) :
   exact spectral_drift_envelope nsq nsq (fun w => w.1 * w.1 + 4 * (w.2 * w.2))
     (fun c => (c.1 + c.2, c.1 - c.2)) 1 2 1 (by omega) hSB hlow (x, y)
 
-/-- Sharpness witnesses for `k = 2` (Neon's `rho = 1/2`) and `k = 3`. -/
+/-- Sharpness witnesses for `k = 2` (Track-B `rho = 1/2`) and `k = 3`. -/
 theorem envelope_sharp_witnesses :
     nsq (2 * 2, 2 * 0) = (2 * 2) * nsq (contractK 2 (2 * 2, 2 * 0)) ∧
       nsq (3 * 1, 3 * 2) = (3 * 3) * nsq (contractK 3 (3 * 1, 3 * 2)) ∧

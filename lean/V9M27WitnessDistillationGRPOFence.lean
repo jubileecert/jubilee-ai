@@ -9,7 +9,7 @@ No proof holes, no custom axioms, no kernel-bypassing evaluation, no foreign
 implementations. See the `#print axioms` block at the end of the file.
 
 Fuses Claude Stage-1 seed V9-C05 (F5-B3 distillation fence, F5-B4 base laundering)
-with Neon Stage-1 seed V9-A05 (F5-B04 transitive DAG leak, F5-B05 GRPO coupling),
+with Track-B Stage-1 seed V9-A05 (F5-B04 transitive DAG leak, F5-B05 GRPO coupling),
 re-done in pure `Init`: GRPO advantages are compared exactly over `Int`
 (squared standardized advantage as a numerator/denominator pair), so no real
 numbers or square roots are needed.

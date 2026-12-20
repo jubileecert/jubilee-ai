@@ -17,7 +17,7 @@ import Mathlib.Tactic.FinCases
 # Zero-AllReduce Intertwiner & Sharp Disjoint-Support Orbit Wall
 
 Jubilee AI v9.0 (*Operation Frontier Drop-In*), Stage-2 Miner `V9-M16` (Domain F3).
-Unifies Stage-1 discoveries `F3-B09` (Claude) and `F3-B03` (Neon) with the weighted-RMSNorm
+Unifies Stage-1 discoveries `F3-B09` (Claude) and `F3-B03` (Track-B) with the weighted-RMSNorm
 intertwiner and pre-layer un-aliasing foundations into a single self-contained Lean 4.36.0
 module using targeted Mathlib imports only.
 

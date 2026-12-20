@@ -117,7 +117,7 @@ theorem fresh_dead_diverge_on_future_grant :
     ReceiptStatus.fresh.join .live ≠ ReceiptStatus.dead.join .live := by
   decide
 
-/-- Astra's V10-D08 3-switch 5-color cube: opposite-vertex equalities in any abelian group
+/-- the Stage-1 V10-D08 3-switch 5-color cube: opposite-vertex equalities in any abelian group
     (`a = b + c`, `b = a + c`, `c = a + b`) force `a + b + c = 0`, contradicting `4 ≠ 0`. -/
 theorem three_switch_opposite_trade_collapse (a b c : Int)
     (h1 : a = b + c) (h2 : b = a + c) (h3 : c = a + b) :
@@ -255,7 +255,7 @@ theorem ternary_beats_binary_at_1_5_billion :
     3 * 20 < 2 * 31 := by
   decide
 
-/-- Packing-ratio `r < 1/2` unique-bucket theorem (`CT4`, `V10-D02`, Fable Re-Check #1):
+/-- Packing-ratio `r < 1/2` unique-bucket theorem (`CT4`, `V10-D02`, Adversarial Re-Check #1):
     if two bucket centroids are separated by at least `sep` and every bucket's capture radius `rad`
     satisfies `2 * rad < sep`, then no query point can lie inside both buckets simultaneously. -/
 theorem packing_ratio_half_unique_bucket

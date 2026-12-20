@@ -9,7 +9,7 @@ evaluation, no implementation overrides, `autoImplicit false`.
 
 Upgrades over the two Wall 6 Stage-1 scouts (read, not imported):
 
-* Astra A06 `alarm_budget` proves `K · P(T ≤ n) ≤ 1` on a **Bool** tree with **one fixed bet
+* Track-A A06 `alarm_budget` proves `K · P(T ≤ n) ≤ 1` on a **Bool** tree with **one fixed bet
   `1 ± λ`** and null mean `≤ 1/2`. Claude C06 Part B proves only the deterministic first-passage
   core (`⌈θ/δ⌉`). Here:
   - **Part A** proves Ville's inequality for **every nonnegative supermartingale on every
@@ -20,7 +20,7 @@ Upgrades over the two Wall 6 Stage-1 scouts (read, not imported):
     conditional null mean `≤ 1` (`tree_ville`), shows it is **attained with equality** by the
     all-in bet (`ville_tight`), and gives two **necessity countermodels**: a bet with mean
     `> 1` (`super_needed`) and a fair bet that allows negative wealth (`nonneg_needed`).
-  - **Part C** generalises Astra's `alarm_power` (Bool, `λ` fixed) to any alphabet and any
+  - **Part C** generalises the Stage-1 `alarm_power` (Bool, `λ` fixed) to any alphabet and any
     reciprocal contraction `ρ` (`tree_power`), and proves the **memoryless dichotomy**: a
     per-step (memoryless) alarm on an i.i.d. full-support null is anytime-valid at a level
     `α < 1` **iff** its alarm set is empty, hence it has zero power against every alternative
@@ -256,7 +256,7 @@ theorem cross_le_one (p e : List X → X → ℝ) (hp : ∀ h x, 0 ≤ p h x)
 /-- **Tree Ville (general).** For any finite alphabet, any history-dependent nonnegative
 null kernel `p` (it need not even sum to one), any history-dependent nonnegative bets with
 conditional null mean `∑ₓ p h x · e h x ≤ 1`, any level `c` and any starting wealth `w ≥ 0`:
-`c · P(cross within n) ≤ w`. Astra's `alarm_budget` is the Bool, `e = 1 ± λ` special case. -/
+`c · P(cross within n) ≤ w`. the Stage-1 `alarm_budget` is the Bool, `e = 1 ± λ` special case. -/
 theorem tree_ville (p e : List X → X → ℝ) (hp : ∀ h x, 0 ≤ p h x) (he : ∀ h x, 0 ≤ e h x)
     (hmean : ∀ h, ∑ x, p h x * e h x ≤ 1) (c : ℝ) :
     ∀ (n : ℕ) (h : List X) (w : ℝ), 0 ≤ w → c * cross p e c n h w ≤ w := by
@@ -370,7 +370,7 @@ variable {X : Type*} [Fintype X]
 
 /-- **Tree power (general).** If under the alternative kernel `q` the bets satisfy the
 reciprocal contraction `∑ₓ q h x / e h x ≤ ρ`, then `w · P_q(no cross within n) ≤ c · ρⁿ`.
-Astra's `alarm_power` is the Bool, `e = 1 ± λ`, `ρ = 1 − λ²` special case. -/
+the Stage-1 `alarm_power` is the Bool, `e = 1 ± λ`, `ρ = 1 − λ²` special case. -/
 theorem tree_power (q e : List X → X → ℝ) (hq : ∀ h x, 0 ≤ q h x) (hq1 : ∀ h, ∑ x, q h x = 1)
     (he : ∀ h x, 0 < e h x) {ρ : ℝ} (hρ : 0 ≤ ρ) (hrec : ∀ h, ∑ x, q h x / e h x ≤ ρ)
     {c : ℝ} (hc : 0 ≤ c) :

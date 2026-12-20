@@ -8,7 +8,7 @@ zero custom `axiom`, zero `native_decide`, zero `implemented_by`.
 
 ## Model (sharper than both Stage-1 scouts)
 
-* `V6-A03` (Astra) proved `hot_eq_cold` for a replay that *re-reads every agent's
+* `V6-A03` (Track-A) proved `hot_eq_cold` for a replay that *re-reads every agent's
   observation and compares it with an archived copy*, and `diamond_exact` for a
   user-supplied protection predicate `P`.
 * `V6-C03` (Claude) proved prefix exactness and a two-sided bracket for

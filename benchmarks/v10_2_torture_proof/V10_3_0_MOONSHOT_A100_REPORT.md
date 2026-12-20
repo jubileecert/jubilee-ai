@@ -11,6 +11,7 @@
 > 3. **`100M` Act 2B Is a Stage-1 Bandwidth Screen, Not Exact Retrieval:** Act 2B ran `hi4_only=1` with `out_ids=None` (no Stage-2 `hi8` or Stage-3 `int16` refinement); `hi4` pruned `0.001%` on clustered `BGE-M3` embeddings and discarded ~98M survivors beyond the survivor buffer cap.
 > 4. **Apples-to-Apples SPLICE Speedups:** Prior `1,035×` / `347×` ratios compared single-tree C99 `prove()`/`verify()` against full Python dual-tree build+Ed25519 and have been removed. True apples-to-apples C99 vs. pure-Python benchmarks (identical operations, `N = 100,000` local / `N = 1,000,000` 16-core): cold build **`5.82×` (`100k`) / `9.42×` (`1M` OpenMP)**, `200k` batch delete **`4.47×`**, dual-tree Merkle-only build **`2.18×`** (`23.07 µs` vs `50.29 µs`), dual-tree Merkle-only verify **`2.32×`** (`17.62 µs` vs `40.84 µs`), and full dual-tree + pure-Python Ed25519 **`1.05×`–`1.08×`** (dominated by pure-Python Ed25519).
 > 5. **GhostRank `100k` & Suite 5B Breakdown:** Act 4 (`100k` GhostRank) is a cyclic-shift (`np.roll`) throughput stress test. In Act 5 Suite 5B, the raw GhostRank gate alone passed `35/50` excised and `41/50` OOD near-clones, which were then blocked downstream by `CalibratedValueBlindReader` (`n_bias`), yielding `0/236` combined end-to-end false accepts.
+> 6. **Manifest Provenance Disclosure (v10.3.3):** C/CUDA source hashes in [`V10_3_0_MOONSHOT_MANIFEST.sha256`](V10_3_0_MOONSHOT_MANIFEST.sha256) reflect post-run `v10.3.2`/`v10.3.3` overflow/VRAM-wipe hardening patches applied after this archived A100 receipt was recorded.
 
 ---
 

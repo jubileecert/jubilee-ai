@@ -5,7 +5,7 @@ import Init
   Sticky-`C*` Safe Rollback, Pathwise Target-Tape Replay & `EP`/`PP` Distributed Atomicity
 
 Domain F3 | Lean Backend: Pure `Init` (Lean 4.36.0, `-DwarningAsError=true`)
-Unifies Claude `F3-B01` and Neon `F1-B07` / `F3-B05` / `F3-B08` (plus Astra `F1-09`) into a
+Unifies Claude `F3-B01` and Track-B `F1-B07` / `F3-B05` / `F3-B08` (plus Track-A `F1-09`) into a
 single self-contained module with zero proof holes, zero custom axioms, zero compiled-evaluation
 shortcuts, and zero low-level escape hatches.
 
@@ -165,7 +165,7 @@ theorem stepRouter_veto_monotone (ct st : Nat) (s : RouterState) (toks : List Na
 
 /-! ============================================================================
     PART I — Tree-Verify Sibling Leakage, Sticky-`C*` Drift & Typical-Acceptance
-             Obstructions (Claude `F3-B01`, Neon `F3-B05` & `F1-B07`)
+             Obstructions (Claude `F3-B01`, Track-B `F3-B05` & `F1-B07`)
     ============================================================================ -/
 
 /-- **Obstruction I-1 (`F3-B05` — Request-Level `[B]` SGMV Breaks Lossless Tree Verification):**
@@ -829,7 +829,7 @@ theorem witness_tape_replay_b :
   decide
 
 /-- Parallel beam / Best-of-N / speculative branch slot bundling KV digest, active Robe,
-    sticky `C*`, and `SAFETY` veto state (`Astra F1-09`). -/
+    sticky `C*`, and `SAFETY` veto state (`Track-A F1-09`). -/
 structure BranchSlot where
   kvDigest    : Nat
   robe        : Nat
@@ -895,7 +895,7 @@ theorem witness_beam_joint_b :
 /-! ============================================================================
     PART IV — Pipeline-Parallel (`PP`) Microbatch Epoch Atomicity, Bounded RCU
               Grace-Period Drain & Lock-Free `EP` `int64` Arrival-Order Invariance
-              (Neon `F3-B08` & Astra `F1-09`)
+              (Track-B `F3-B08` & Track-A `F1-09`)
     ============================================================================ -/
 
 /-- Cold atomic `P`-stage pipeline execution under a single immutable epoch `e`. -/

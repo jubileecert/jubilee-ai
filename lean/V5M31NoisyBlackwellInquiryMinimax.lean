@@ -44,7 +44,7 @@ posterior Bellman value ("potential") of belief `w`.
 * `noisy2_minimax_eps10`  : same at BSC(1/10): exact minimax risk 713/500;
 * `nonmyopic_continuation`: at prior 87/100 the one-step rule (including the exact purchase) says
   stop, the two-step Bellman law says continue;
-* `astra_one_step_correction`: at posterior 4/5 a one-step rule that may buy the exact answer
+* `stage1_one_step_correction`: at posterior 4/5 a one-step rule that may buy the exact answer
   already CONTINUES (97/50 < 12/5); "stop" holds only for a MAP-only one-step rule (29/10 > 12/5);
 * `xor_myopic_insufficient`, `weak_probe_abstains`, `menu_and_price_flip` : both one-sided tests are
   strictly lossy, and abstention depends on the menu and on one probe's price;
@@ -768,10 +768,10 @@ def w41 : Nat → Nat := fun h => if h == 0 then 4 else 1
 /-- One cheap draw, then MAP only (no exact purchase). -/
 def mapOnly : Pol := .ask 0 (.act 1) (.act 0)
 
-/-- **Correction of the Stage-1 Astra claim.** At posterior 4/5 with one step left, a one-step
+/-- **Correction of the Stage-1 Track-A claim.** At posterior 4/5 with one step left, a one-step
 rule that may also buy the exact answer CONTINUES (Bellman 97 < 120, i.e. 97/50 < 12/5); only the
 MAP-only one-step tree is worse than stopping (145 > 120, i.e. 29/10 > 12/5). -/
-theorem astra_one_step_correction :
+theorem stage1_one_step_correction :
     bell (bsc2 5 1 1) 1 w41 = 97 ∧ 5 * stopR (bsc2 5 1 1) w41 = 120 ∧
     ¬ AbstainOpt (bsc2 5 1 1) 1 w41 ∧ cost (bsc2 5 1 1) 1 mapOnly w41 = 145 := by
   refine ⟨by decide, by decide, ?_, by decide⟩
@@ -912,7 +912,7 @@ end V5M31
 #print axioms V5M31.noisy2_minimax_eps5
 #print axioms V5M31.noisy2_minimax_eps10
 #print axioms V5M31.nonmyopic_continuation
-#print axioms V5M31.astra_one_step_correction
+#print axioms V5M31.stage1_one_step_correction
 #print axioms V5M31.garbling_order_instance
 #print axioms V5M31.floor_sufficient_realised
 #print axioms V5M31.xor_myopic_insufficient

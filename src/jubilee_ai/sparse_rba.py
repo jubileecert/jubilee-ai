@@ -415,6 +415,8 @@ rne32 = rba_rne32
 
 
 def _key(word: int) -> int:
+    if (word & 0x7FFFFFFF) > 0x7F800000:
+        return 0
     if word == 0x80000000:
         word = 0
     return word ^ (0xFFFFFFFF if (word >> 31) else 0x80000000)

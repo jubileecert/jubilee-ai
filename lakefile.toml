@@ -1,5 +1,5 @@
 name = "JubileeAI"
-version = "10.3.2"
+version = "10.3.3"
 defaultTargets = ["LemmaCPlusVerified", "JubileeLean"]
 
 [[require]]

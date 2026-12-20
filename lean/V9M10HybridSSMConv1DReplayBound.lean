@@ -16,7 +16,7 @@ import Mathlib.Tactic.Ring
 # V9-M10 — Selective-SSM Non-Cancellability `2^k` Fiber Bound, Conv1D Rolling-Buffer Ghost, Linear-Attention Denominator & Strided Checkpoint Replay
 
 Jubilee AI v9.0 (Operation Frontier Drop-In) — Domain F2, Stage-2 Formal Verification Miner `V9-M10`.
-Unifies Claude `F2-B05` and Neon `F2-B05`/`F2-B06` into a single self-contained Lean 4.36.0 + targeted-Mathlib
+Unifies Claude `F2-B05` and Track-B `F2-B05`/`F2-B06` into a single self-contained Lean 4.36.0 + targeted-Mathlib
 formalization (`autoImplicit false`, `-DwarningAsError=true`, zero proof holes, zero custom axioms,
 zero kernel-bypass evaluation).
 

@@ -923,7 +923,7 @@ from .ghost_rank import (
     make_subject_masked_shell,
 )
 
-__version__ = "10.3.2"
+__version__ = "10.3.3"
 
 _LAZY_TORCH_EXPORTS = {
     "fused_mw_e5": (".mw_e5_triton_nccl", "fused_mw_e5"),

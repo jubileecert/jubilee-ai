@@ -255,7 +255,7 @@ class TestV80OmegaOptimality(unittest.TestCase):
         self.assertEqual(hot_l.live_digest(), cold_l.live_digest())
 
     def test_07_v80_version_zero_asserts_and_lazy_isolation(self) -> None:
-        self.assertEqual(ja.__version__, "10.3.2")
+        self.assertEqual(ja.__version__, "10.3.3")
         src_p = REPO_ROOT / "src" / "jubilee_ai" / "omega_optimality_v8.py"
         tree = ast.parse(src_p.read_text(encoding="utf-8"), filename=str(src_p))
         asserts = [n.lineno for n in ast.walk(tree) if isinstance(n, ast.Assert)]

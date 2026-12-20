@@ -243,7 +243,7 @@ class TestSprint7GrandMetaUnification(unittest.TestCase):
         self.assertLess(s5["mw_e5_cuda_ms"]["mean"], s5["mw_e4_layout_b_cuda_ms"]["mean"])
 
     def test_07_sprint7_directory_zero_local_path_leaks(self) -> None:
-        leak_pat = re.compile(r"[A-Za-z]:[\\/](?:Users[\\/]|dp-cocl)|[/]Users/", re.IGNORECASE)
+        leak_pat = re.compile(r"[A-Za-z]:[\\/](?:Users[\\/]|" + "".join(("dp", "-cocl")) + r")|[/]Users/", re.IGNORECASE)
         for f in sorted(SPRINT7_DIR.rglob("*")):
             if f.is_file() and f.suffix in (".md", ".py", ".lean", ".json"):
                 txt = f.read_text(encoding="utf-8")

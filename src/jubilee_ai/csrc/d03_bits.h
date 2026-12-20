@@ -26,7 +26,7 @@ D03_FN U d03_rne(U x, I z) {
     if (!z) return x;
     U e = (x >> 23) & 255U, shift = e ? e-1 : 0;
     if (e == 255U) return x;
-    if (shift > 175U) return 0x7fc00000U; /* precondition |base| <= 2^49; prevents a[4] OOB */
+    if (shift > 175U) return (x & 0x80000000U) | 0x7f800000U; /* precondition |base| <= 2^49; sign-preserving saturation prevents a[4] OOB without fabricating +qNaN */
     W m = (x & 8388607U) | (e ? 8388608U : 0U);
     W a[4] = {0,0,0,0};
     U j = shift >> 6, k = shift & 63U;
@@ -64,6 +64,7 @@ D03_FN U d03_rne(U x, I z) {
 }
 
 D03_FN W d03_key(U x, U token) {
+    if ((x & 0x7fffffffU) > 0x7f800000U) return 0; /* fail closed: any NaN sorts strictly below -inf */
     if (x == 0x80000000U) x = 0;
     return ((W)(x ^ ((x >> 31) ? ~0U : 0x80000000U)) << 32) | (U)~token;
 }

@@ -3,7 +3,7 @@
   Per-Row symL1 Fault Containment, Exact Uniform Quota Minimax (cap / K)
   & Zero-Pad Mixed-Rank Pointer-Table SGMV.
 
-  Fuses Stage-1 barriers Claude F6-B1 / F6-B2 (V9-C06) and Neon F6-B02 / F6-B08 (V9-A06)
+  Fuses Stage-1 barriers Claude F6-B1 / F6-B2 (V9-C06) and Track-B F6-B02 / F6-B08 (V9-A06)
   into one self-contained module.
 
   Backend: pure `Init` (no Mathlib, no Std), Lean 4.36.0, `-DwarningAsError=true`.

@@ -7,7 +7,7 @@ three standard foundations are used (see `REPORT.md` for the verbatim foundation
 Compiles standalone under `-DwarningAsError=true`.
 
 Stage-2 deduplicated miner synthesising the two Wall-3 stage-1 scouts
-(Claude `V7-C03`, Astra `V7-A03`). Everything is re-proved here so the file is
+(Claude `V7-C03`, Track-A `V7-A03`). Everything is re-proved here so the file is
 self-contained.
 
 What is proved (all in namespace `JubileeV7.M15`):

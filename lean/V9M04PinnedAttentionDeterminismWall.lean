@@ -6,7 +6,7 @@ import Init
 
 Domain F1 | Pure `Init` Lean 4.36.0 (`-DwarningAsError=true`)
 Unifies Stage-1 Claude `F1-B06` (Split-K / ragged `varlen` batch-dependent reduction schedules)
-and Neon `F1-B04` (FlashDecoding dynamic `num_splits` drift amplified across Exact-Z half-integer
+and Track-B `F1-B04` (FlashDecoding dynamic `num_splits` drift amplified across Exact-Z half-integer
 rounding cliffs, contractive-adapter impossibility wall, and pinned `BLOCK_KV` end-to-end parity).
 
 ## Module Structure
@@ -501,7 +501,7 @@ def rndGrid (x : Int) : Int := if 16 ≤ x then x / 4 * 4 else x
 def fadd (a b : Int) : Int := rndGrid (a + b)
 
 /-- Exact round-to-nearest-even of `z / 8` (models Exact-Z `rint(delta_f32 * 2^Q)` with half-integer
-    ties at `4 mod 8`, Neon `F1-B04`). -/
+    ties at `4 mod 8`, Track-B `F1-B04`). -/
 def rneDiv8 (z : Int) : Int :=
   let q := z / 8
   let r := z % 8
@@ -536,7 +536,7 @@ theorem exactZ_half_integer_cliff :
     rneDiv8 12 = 2 ∧ rneDiv8 11 = 1 ∧ rneDiv8 12 ≠ rneDiv8 11 := by
   decide
 
-/-- **OBSTRUCTION THEOREM II-4 (`splitkv_tree_divergence_obstruction`, Claude F1-B06 + Neon F1-B04).**
+/-- **OBSTRUCTION THEOREM II-4 (`splitkv_tree_divergence_obstruction`, Claude F1-B06 + Track-B F1-B04).**
     Even when Jubilee's own Exact-Z delta has **0 bit difference** between `B = 1` and `B = 16`,
     differing base-attention reduction trees induce:
     1. **Dynamic Split-KV (`B = 1` vs `B = 16`):** row `[3, 5, 7, 9]` evaluates to `6` at `B = 1`

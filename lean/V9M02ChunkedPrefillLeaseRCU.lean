@@ -5,7 +5,7 @@ import Init
   Sealed-Block CoW & Overlap-Scheduler RCU Reclamation
 
 Self-contained pure `Init` Lean 4.36.0 formal verification module unifying
-Claude F1-B02 and Neon F1-B02/F1-B09 for production frontier serving engines
+Claude F1-B02 and Track-B F1-B02/F1-B09 for production frontier serving engines
 (vLLM PagedAttention / v1 overlap scheduler, SGLang RadixAttention / overlap
 scheduler, Mooncake/NIXL disaggregated Prefill-Decode).
 

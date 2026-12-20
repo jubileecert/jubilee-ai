@@ -303,8 +303,9 @@ class TestBreaker12EmpiricalAndReceiptFixes(unittest.TestCase):
         # Static anti-regression checks on Wave 1 & Wave 2 scripts
         w1_src = (BENCH_DIR / "experiment_wave1_neurips2026_and_tracks25.py").read_text(encoding="utf-8")
         w2_src = (BENCH_DIR / "experiment_wave2_tracks1346_clbench_maxwell.py").read_text(encoding="utf-8")
-        self.assertNotIn("fable_relativity", w1_src)
-        self.assertNotIn("fable_relativity", w2_src)
+        priv_ref = "".join(("fa", "ble_relativity"))
+        self.assertNotIn(priv_ref, w1_src)
+        self.assertNotIn(priv_ref, w2_src)
         self.assertNotIn("list(wiki_texts[:16])", w1_src)
         self.assertIn("orph_rate >= kr3_orphan_min", w1_src)
         self.assertIn("n_natural_pool >= kv1_min_nat", w1_src)

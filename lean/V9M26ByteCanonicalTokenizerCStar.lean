@@ -16,7 +16,7 @@ Lean 4.36.0 + targeted Mathlib imports only, compiled with `-DwarningAsError=tru
 Zero proof holes, zero custom axioms, zero kernel bypasses, zero compiler overrides
 (standard axioms only; see end-of-file `#print axioms`).
 
-Unifies Claude `F5-B2` / `F5-B8` and Neon `F5-B02` / `F5-B03` into a single formally
+Unifies Claude `F5-B2` / `F5-B8` and Track-B `F5-B02` / `F5-B03` into a single formally
 verified architecture for frontier base-model vocabulary migrations (`32K -> 128K -> 256K`):
 
 * **Part 1 — Tokenizer Drift Obstructions:**

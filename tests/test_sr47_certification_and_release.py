@@ -285,7 +285,7 @@ class TestSR47CertificationAndRelease(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_release_hygiene_apache2_license_pyproject_v21_mig_guide_and_ci(self) -> None:
-        self.assertEqual(jubilee_ai.__version__, "10.3.2")
+        self.assertEqual(jubilee_ai.__version__, "10.3.3")
 
         lic = (PKG_ROOT / "LICENSE").read_text(encoding="utf-8")
         self.assertIn("Apache License", lic)

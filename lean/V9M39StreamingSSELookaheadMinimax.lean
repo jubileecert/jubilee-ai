@@ -3,7 +3,7 @@
 # buffer `B* = L - 1`
 
 Jubilee AI v9.0 · Operation Frontier Drop-In · Stage-2 miner V9-M39 (Domain F7).
-Fuses Claude Stage-1 F7-B04 / F7-B05 with Neon Stage-1 F7-B03.
+Fuses Claude Stage-1 F7-B04 / F7-B05 with Track-B Stage-1 F7-B03.
 
 Pure `Init`: no library imports. `set_option autoImplicit false`. No proof holes, no
 user-declared axioms, no kernel-bypassing evaluation, no compiler overrides.

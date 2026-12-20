@@ -429,7 +429,7 @@ API int splice_c_prove(
         return 0;
     }
     cur = root;
-    while (nodes[cur].bit < 256u) {
+    while (cur != SPLICE_NONE && nodes[cur].bit < 256u) {
         const SpliceNode *nd = &nodes[cur];
         if (depth >= 256u) return -3;
         path_bits[depth] = (u8)nd->bit;
@@ -440,8 +440,10 @@ API int splice_c_prove(
             path_sibs[depth] = nd->right;
             cur = nd->left;
         }
+        if (cur == SPLICE_NONE || path_sibs[depth] == SPLICE_NONE) return -3;
         depth++;
     }
+    if (cur == SPLICE_NONE) return -3;
     need = 72u + depth * 33u;
     if (max_len < need) return -2;
     store_be64(out_buf, nodes[root].n);
@@ -449,6 +451,7 @@ API int splice_c_prove(
     copy32(out_buf + 40, nodes[cur].val);
     pos = 72u;
     for (d = 0u; d < depth; d++) {
+        if (path_sibs[d] == SPLICE_NONE) return -3;
         out_buf[pos++] = path_bits[d];
         copy32(out_buf + pos, nodes[path_sibs[d]].h);
         pos += 32u;
@@ -553,7 +556,7 @@ static u32 delete_one_rec(
     SpliceNode *nd;
     if (cur == SPLICE_NONE) return SPLICE_NONE;
     nd = &nodes[cur];
-    if (nd->bit == 256u) {
+    if (nd->bit >= 256u) {
         if (eq32(nd->lo, key32)) {
             if (out_val32) copy32(out_val32, nd->val);
             *deleted = 1;
@@ -702,7 +705,7 @@ static u32 delete_batch_rec(
     u32 bit, lo_i, hi_i, mid, sub_a, sub_b, l, r;
     if (cur == SPLICE_NONE || a >= b) return cur;
     nd = &nodes[cur];
-    if (nd->bit == 256u) {
+    if (nd->bit >= 256u) {
         lo_i = a;
         hi_i = b;
         while (lo_i < hi_i) {

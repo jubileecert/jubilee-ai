@@ -1,6 +1,6 @@
-# Jubilee AI (`jubilee_ai` v10.3.2) — Complete Lean 4.36.0 Formal Proof Index
+# Jubilee AI (`jubilee_ai` v10.3.3) — Complete Lean 4.36.0 Formal Proof Index
 
-Every module below compiles cleanly under **Lean 4.36.0 (`-DwarningAsError=true`)** with **zero `sorry`**, **zero custom `axiom`**, **zero `native_decide`**, and **zero `implemented_by`**. *(Lean modules use standard Lean kernel axioms `propext`, `Classical.choice`, and `Quot.sound` where required, and certify abstract algebraic and numeric contract cores rather than verified Python/CUDA extraction. In `v10.3.2`, `JubileeAlgebraicArmor.lean`, `V5M33AnchoredExecWitnessV4.lean`, `V9M01LayerCutRadixPDFence.lean`, and `V9M40StreamLeaseAndControlPlaneDigest.lean` were hardened to constructive collision-extraction statements—eliminating vacuous global finite-hash injectivity hypotheses.)*
+Every module below compiles cleanly under **Lean 4.36.0 (`-DwarningAsError=true`)** with **zero `sorry`**, **zero custom `axiom`**, **zero `native_decide`**, and **zero `implemented_by`**. *(Lean modules use standard Lean kernel axioms `propext`, `Classical.choice`, and `Quot.sound` where required, and certify abstract algebraic and numeric contract cores rather than verified Python/CUDA extraction. In `v10.3.2`–`v10.3.3`, `JubileeAlgebraicArmor.lean`, `V5M33AnchoredExecWitnessV4.lean`, `V9M01LayerCutRadixPDFence.lean`, and `V9M40StreamLeaseAndControlPlaneDigest.lean` were hardened to trace-pinned collision-extraction statements—eliminating vacuous global finite-hash injectivity hypotheses.)*
 
 ## Executive Census
 

@@ -10,7 +10,7 @@ Stage-1 baseline (NOT re-proved here):
 * `V6C04.stride_exact`, `budget_cover`, `budget_exact` — ARITHMETIC window coverage
   (`covers s w j a L : Prop`); `V6C04.fold_scan_invariant` — one substitution `σ` with
   `f ∘ σ = f`, one direction; concrete `decide` sandwiches.
-* `W4.budget_iff` / `cover_all` (Astra) — clamped-start Finset cover; `W4.folded_hit` takes
+* `W4.budget_iff` / `cover_all` (Track-A) — clamped-start Finset cover; `W4.folded_hit` takes
   detector completeness as a HYPOTHESIS (`complete : ∀ a, … → detect … = true`).
 
 V6-M23 sharpens all of these to the LIST level, with exact converses:

@@ -1,10 +1,10 @@
-"""Permanent Regression Lock for Sprint 7 Dual-Frontier Adversarial Gate (GPT-6.3 Astra + Claude Fable 5.2).
+"""Permanent Regression Lock for Sprint 7 Dual-Frontier Adversarial Gate (Meta-Synthesis + Cross-Examination).
 
 Locks every real engine bug caught during Sprint 7 cross-examination:
-  1. `gesb_z_compose_frame_coords` & `gesb_z_compose_torch`: rejects Astra's 7-row
+  1. `gesb_z_compose_frame_coords` & `gesb_z_compose_torch`: rejects the 7-row
      `deletion_breaks_block` bank (`6*(4096,4096) + 1*(-4096,-4096)` at `quantum_bits=16`) and
-     Fable 5.2's 8-row bank upfront via hereditary block-box energy (`sum max(P_j, N_j)^2 <= 2^62 - 1`).
-  2. `ExactCompositionalBank.safe_serve`: rejects Astra's asymmetric-base deletion overflow
+     the 8-row bank upfront via hereditary block-box energy (`sum max(P_j, N_j)^2 <= 2^62 - 1`).
+  2. `ExactCompositionalBank.safe_serve`: rejects the asymmetric-base deletion overflow
      (`base = 7*2^60`, `deltas = +2^61, -2^61`) upfront via `base + P <= 2^63-1` & `base - N >= -2^63`.
   3. `ContinualTTTSession`:
      - `retain_audit_events=True`: scrubs erased `(qk, qv, v_flag)` payloads to `None` in RAM
@@ -47,11 +47,11 @@ class TestSprint7CrossProofGate(unittest.TestCase):
         row_pos = np.array([4096.0, 4096.0], dtype=np.float64)
         row_neg = np.array([-4096.0, -4096.0], dtype=np.float64)
 
-        # Astra's 7-row witness: 6*(4096,4096) + 1*(-4096,-4096) at q=16 -> 72*a^2 > 2^62 - 1
+        # 7-row deletion-overflow witness: 6*(4096,4096) + 1*(-4096,-4096) at q=16 -> 72*a^2 > 2^62 - 1
         with self.assertRaises(ValueError):
             gesb_z_compose_frame_coords([row_pos] * 6 + [row_neg], bids, num_blocks=1, quantum_bits=16)
 
-        # Fable 5.2's 8-row witness: 6*(4096,4096) + 2*(-4096,-4096)
+        # 8-row adversarial witness: 6*(4096,4096) + 2*(-4096,-4096)
         with self.assertRaises(ValueError):
             gesb_z_compose_frame_coords([row_pos] * 6 + [row_neg] * 2, bids, num_blocks=1, quantum_bits=16)
 
@@ -126,7 +126,7 @@ class TestSprint7CrossProofGate(unittest.TestCase):
         self.assertEqual(len(ctrl_fast._erased_positions), 0)
 
     def test_04_lemma_cpp_extreme_logits_fp64_stable_and_support_mass_conserved(self) -> None:
-        # Fable 5.2 Attack 2b extreme logits: z_S = (90, 90), outside = 0 (naive FP32 exp(90) -> NaN!)
+        # Attack 2b extreme logits: z_S = (90, 90), outside = 0 (naive FP32 exp(90) -> NaN!)
         z = np.zeros(1000, dtype=np.float64)
         z[0] = 90.0
         z[1] = 90.0

@@ -905,6 +905,50 @@ def _get_or_pack_sgmv_bank(
     return a_bank, b_bank, pr_t, ps_t, rs_t, rc_t, n_pairs
 
 
+def _prepare_triton_overflow_flag_i32(overflow_flag_out: Optional[Any], device: Any) -> Tuple[Any, bool]:
+    """Prepare a contiguous 1-element `torch.int32` device buffer for Triton `tl.atomic_max`.
+
+    Returns `(ovf_flag_i32, needs_writeback)`:
+      - `None` -> fresh zeroed `(1,)` `int32` tensor on `device` (`needs_writeback=False`).
+      - Already contiguous shape-`(1,)` `torch.int32` tensor on `device` -> reused directly.
+      - Any other 1-element dtype/shape/device (e.g. `torch.bool` scalar `()` or `(1,)`) ->
+        staged through a `(1,)` `torch.int32` scratch tensor initialized with the prior sticky
+        truthiness so `tl.atomic_max` never crashes on `torch.bool` and prior faults are preserved.
+    """
+    import torch  # type: ignore[import-not-found]
+
+    if overflow_flag_out is None:
+        return torch.zeros((1,), dtype=torch.int32, device=device), False
+    if int(overflow_flag_out.numel()) != 1:
+        raise ValueError(
+            f"overflow_flag_out must contain exactly 1 element, got shape {tuple(overflow_flag_out.shape)}."
+        )
+    if (
+        overflow_flag_out.dtype == torch.int32
+        and overflow_flag_out.device == device
+        and tuple(overflow_flag_out.shape) == (1,)
+        and bool(overflow_flag_out.is_contiguous())
+    ):
+        return overflow_flag_out, False
+    scratch = (overflow_flag_out.reshape(-1) != 0).to(device=device, dtype=torch.int32)
+    return scratch, True
+
+
+def _commit_triton_overflow_flag_i32(
+    overflow_flag_out: Optional[Any],
+    ovf_flag_i32: Any,
+    needs_writeback: bool,
+) -> None:
+    """Copy a staged `int32` Triton overflow flag back into `overflow_flag_out` preserving dtype/shape."""
+    if not needs_writeback or overflow_flag_out is None:
+        return
+    tripped = (ovf_flag_i32.reshape(-1) != 0).to(
+        device=overflow_flag_out.device,
+        dtype=overflow_flag_out.dtype,
+    )
+    overflow_flag_out.copy_(tripped.reshape(overflow_flag_out.shape))
+
+
 def heterogeneous_sgmv_exact_z(
     x_in: Any,
     batch_skill_ids: Sequence[Sequence[str]],
@@ -1007,11 +1051,7 @@ def heterogeneous_sgmv_exact_z(
             )
             u_buf = torch.empty((n_pairs, T, r_real), dtype=torch.float32, device=dev)
             acc_i64 = torch.zeros((B, T, d_out), dtype=torch.int64, device=dev)
-            ovf_flag = (
-                overflow_flag_out
-                if overflow_flag_out is not None
-                else torch.zeros((1,), dtype=torch.int32, device=dev)
-            )
+            ovf_flag, ovf_needs_writeback = _prepare_triton_overflow_flag_i32(overflow_flag_out, dev)
 
             proj_k[(n_pairs, T)](
                 x32,
@@ -1042,6 +1082,7 @@ def heterogeneous_sgmv_exact_z(
                 Q_SCALE=scale_q,
                 BLOCK_N=block_n,
             )
+            _commit_triton_overflow_flag_i32(overflow_flag_out, ovf_flag, ovf_needs_writeback)
             if check_overflow_sync and int(ovf_flag.item()) != 0:
                 raise ValueError("REJECT_ABSTAIN: exact_z hereditary symL1 int64 overflow in Triton SGMV.")
             if proximal_l2_cap is not None:

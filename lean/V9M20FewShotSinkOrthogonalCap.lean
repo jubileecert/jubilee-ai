@@ -19,7 +19,7 @@ import Mathlib.Tactic.NormNum
 Lean 4.36.0 + targeted Mathlib imports only, compiled with `-DwarningAsError=true`.
 Zero proof holes, zero custom axioms, zero kernel-bypassing evaluation, zero foreign bindings.
 
-This module formalizes Domain F4 Barrier `F4-B02` (fusing Neon F4-B02 with Claude F4-B05's
+This module formalizes Domain F4 Barrier `F4-B02` (fusing Track-B F4-B02 with Claude F4-B05's
 exact linear-span converse wall) and connects directly to `V5-M08`'s constant-free softmax
 readout trust-region energy `(1 / 4) * ||Delta||_2^2`:
 

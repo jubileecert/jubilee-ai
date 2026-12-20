@@ -14,7 +14,7 @@ import Mathlib.Tactic.Ring
 
 The star game charges classification error only at depth t. Edge privacy tests every
 randomized label statistic, in both directions. The normal calculation adapts the
-O4 Astra scout's integral proof. No analytic ROC hypotheses are supplied by callers.
+O4 Track-A scout's integral proof. No analytic ROC hypotheses are supplied by callers.
 All probabilities in this file refer to the ideal real experiment.
 -/
 

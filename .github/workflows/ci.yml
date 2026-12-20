@@ -131,12 +131,12 @@ jobs:
           "$SMOKE_TMP/wheel-venv/bin/jubilee" audit
           "$SMOKE_TMP/wheel-venv/bin/jubilee" demo
           # Run full test suite against the INSTALLED WHEEL (without src/ shadowing!)
-          JUBILEE_TEST_INSTALLED=1 "$SMOKE_TMP/wheel-venv/bin/python" -O -B -m unittest discover -s tests -v
+          JUBILEE_TEST_INSTALLED=1 JUBILEE_REQUIRE_NATIVE_C99=1 "$SMOKE_TMP/wheel-venv/bin/python" -O -B -m unittest discover -s tests -v
           # Verify freshly built sdist contains all 277 canonical Lean proofs, Lake files, docs, assets, and passes full test discovery!
           mkdir -p "$SMOKE_TMP/sdist"
           tar -xzf dist/jubilee_ai-*.tar.gz -C "$SMOKE_TMP/sdist"
           SDIST_DIR="$(find "$SMOKE_TMP/sdist" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
-          (cd "$SDIST_DIR" && "$SMOKE_TMP/wheel-venv/bin/python" -O -B -m unittest discover -s tests -v)
+          (cd "$SDIST_DIR" && JUBILEE_REQUIRE_NATIVE_C99=1 "$SMOKE_TMP/wheel-venv/bin/python" -O -B -m unittest discover -s tests -v)
 
   lean4-formal-verification:
     name: Lean 4.36.0 Standalone Kernel Verification (Zero sorry / Zero Custom Axioms)

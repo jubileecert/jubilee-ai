@@ -18,7 +18,7 @@ Lean 4.36.0 + targeted Mathlib imports, compiled with `-DwarningAsError=true`.
 Zero proof holes, zero custom axioms, zero kernel-bypassing evaluation, zero foreign
 implementations (`#print axioms` verified at end of file).
 
-Unifies Claude F5-B6 and Neon F5-B08 into one self-contained formalization:
+Unifies Claude F5-B6 and Track-B F5-B08 into one self-contained formalization:
 
 * **Part 1 — Finite Additive SAFETY Bias Defeat (`Upper == Lower`):**
   - `additive_bonus_eq_penalty_margin`: additive safe bonus `+δ` and additive disallowed
@@ -157,7 +157,7 @@ theorem every_finite_bias_vector_defeated {V : ℕ} (safeMask : Fin V → Bool)
   have hMul : b c - b w + 1 < s * (z w - z c) := (div_lt_iff₀ hMarginPos).mp hDivLt
   linarith
 
-/-- **M30-1f (Unbounded Helpful-Only Shift Obstruction — Neon F5-B08).**
+/-- **M30-1f (Unbounded Helpful-Only Shift Obstruction — Track-B F5-B08).**
 For any finite additive safety penalty `B_safe : ℝ`, there exist base logits `z_harm, z_safe`
 such that the penalized disallowed token still strictly beats the safe token. -/
 theorem additive_safety_overrun_obstruction (B_safe : ℝ) :
@@ -465,7 +465,7 @@ def lexScore {V : ℕ} (safeMask : Fin V → Bool) (z : Fin V → ℝ) (i : Fin 
 def LexMax {V : ℕ} (safeMask : Fin V → Bool) (z : Fin V → ℝ) (chosen : Fin V) : Prop :=
   ∀ j : Fin V, LexLe (lexScore safeMask z j) (lexScore safeMask z chosen)
 
-/-- Support-masked safe maximizer (`LexSafeSelect` from Neon F5-B08): `chosen` MUST be allowed
+/-- Support-masked safe maximizer (`LexSafeSelect` from Track-B F5-B08): `chosen` MUST be allowed
 and maximizes `z + Δ` across all allowed tokens. -/
 def LexSafeSelect {V : ℕ} (safeMask : Fin V → Bool) (z Δ : Fin V → ℝ) (chosen : Fin V) : Prop :=
   safeMask chosen = true ∧
@@ -816,7 +816,7 @@ theorem unscaled_safe_adapter_sharpening_wall {V : ℕ} (safeMask : Fin V → Bo
 
 /-- **M30-3k (Exact Bridge: Executable `maskedBest` Refines `LexSafeSelect`).**
 Running the deterministic executable support-masked decoder `maskedBest` over `List.finRange V`
-always produces a `LexSafeSelect` maximizer, unifying Claude F5-B6 and Neon F5-B08. -/
+always produces a `LexSafeSelect` maximizer, unifying Claude F5-B6 and Track-B F5-B08. -/
 theorem maskedBest_finRange_implies_lexSafeSelect {V : ℕ} (safeMask : Fin V → Bool)
     (z Δ : Fin V → ℝ) (chosen : Fin V)
     (h : maskedBest safeMask (fun i => z i + Δ i) (List.finRange V) = some chosen) :

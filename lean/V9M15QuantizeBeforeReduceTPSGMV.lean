@@ -9,7 +9,7 @@ Pure `Init`, Lean 4.36.0, compiled with `-DwarningAsError=true`.
 Zero proof holes, zero custom axioms, every concrete fact is checked by the kernel with `decide`.
 
 Unifies the Stage-1 seeds Claude `F3-B02` (Exact-Z is exact only after an FP32 projection) with
-Neon `F3-B06` (Hopper FP8 WGMMA 14-bit accumulation / Split-K batch drift) and Neon `F3-B07`
+Track-B `F3-B06` (Hopper FP8 WGMMA 14-bit accumulation / Split-K batch drift) and Track-B `F3-B07`
 (`int64 → float64 → FP8/FP16` double rounding, E4M3FN subnormal and `0x7F` NaN gap).
 
 * Part 0  The RNE primitive `rneDiv`: half-step error bound, exactness, tie-to-even, sharpness.
@@ -187,7 +187,7 @@ def rawCode (F : Fmt) (qb a : Nat) : Nat := codeOf F.f (rneGrid F.f (a * 2^F.uex
 def f64PathCode (F : Fmt) (qb a : Nat) : Nat := rawCode F qb (rneP 53 a)
 
 /-- **Obstruction (`F3-B07`): `int64 → float64 → FP8/FP16` double rounding**, all three formats.
-E4M3FN at `z = 19·2^50 - 1` (Neon seed) and at the edge `z = 19·2^49 - 1` (just above `2^53`):
+E4M3FN at `z = 19·2^50 - 1` (Track-B seed) and at the edge `z = 19·2^49 - 1` (just above `2^53`):
 single RNE gives code `89 = 18.0`, the float64 path gives `90 = 20.0`. E5M2 at `z = 11·2^50 - 1`:
 `73 = 10.0` vs `74 = 12.0`. FP16 at `z = 2051·2^42 - 1` (`qb = 45`): `23553` vs `23554`.
 Every `z` is a valid signed int64 (`< 2^63`) and at least `2^53`. -/

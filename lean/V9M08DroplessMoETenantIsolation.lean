@@ -15,7 +15,7 @@ import Mathlib.Tactic.FinCases
 Jubilee AI v9.0 (Operation Frontier Drop-In), Stage-2 Formal Verification Miner `V9-M08`
 (Domain `F2`, Lean 4.36.0 + targeted Mathlib imports, `autoImplicit false`, `-DwarningAsError=true`).
 
-Unifies Claude `F2-B02` / `F3-B03` and Neon `F2-B02` / `F2-B03` into one self-contained module
+Unifies Claude `F2-B02` / `F3-B03` and Track-B `F2-B02` / `F2-B03` into one self-contained module
 establishing both the exact mathematical obstructions (impossibility walls) and the sharp
 `Upper == Lower` isolation characterization for multi-tenant sparse MoE serving with Jubilee:
 

@@ -16,7 +16,7 @@ import Mathlib.Tactic.Ring
 
 Jubilee AI v9.0 (Operation Frontier Drop-In), Stage-2 miner `V9-M09`, Domain F2.
 Fuses Claude Stage-1 `V9-C02` F2-B04 (`mla_absorbed_lowrank`, `mla_stale_cache_drift`,
-`mla_down_delta_poisons_cache`) with Neon Stage-1 `V9-A02` F2-B04
+`mla_down_delta_poisons_cache`) with Track-B Stage-1 `V9-A02` F2-B04
 (`mla_bilinear_residual_identity`, `mla_bilinear_cross_term_obstruction`,
 `mla_single_sided_absorption_exact`).
 

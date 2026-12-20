@@ -21,7 +21,7 @@ together with Open Frontiers V10-D04 and V10-D10:
   ``transport_statistics`` provides float64 algebraic transport subject to standard
   IEEE-754 floating-point rounding.
 
-- ``CompilationFeasibilityCertifier`` (``V10-D04``, Fable Part V):
+- ``CompilationFeasibilityCertifier`` (``V10-D04``, Part V):
   Exact clocked-stripe affine Gaussian minimax relative MSE ``((n - B) S + n^2) / (n (S + n))``
   (``B = min(n, qK, w, p)``, ``S = (N * mu * rho / kappa)^2``), evaluated without
   catastrophic cancellation using exact rational arithmetic on boundary decisions.
@@ -1088,7 +1088,7 @@ class CompilationFeasibilityReport:
 
 
 class CompilationFeasibilityCertifier:
-    """Quantitative Compilation Theorem certifier (V10-D04, Fable Part V).
+    """Quantitative Compilation Theorem certifier (V10-D04, Part V).
 
     Computes the exact affine Gaussian minimax relative MSE for clocked-stripe compilers
     without catastrophic cancellation:

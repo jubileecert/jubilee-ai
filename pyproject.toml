@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jubilee-ai"
-version = "10.3.2"
+version = "10.3.3"
 description = "Jubilee: Formally verified continual learning & bit-exact machine unlearning engine (exact integer updates, order-invariant composition, and deterministic GPU execution)"
 readme = { file = "README.md", content-type = "text/markdown" }
 license = "Apache-2.0"

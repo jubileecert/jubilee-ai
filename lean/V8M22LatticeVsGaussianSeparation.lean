@@ -17,7 +17,7 @@ import Mathlib.Tactic.Ring
 
 The scalar Jacobi and moment arguments are adapted from Jubilee V6-M27 and
 V7-M10 (Apache-2.0), here specialized to a testing obstruction. The Gaussian
-testing argument uses the density comparison of the O4 Astra scout.
+testing argument uses the density comparison of the O4 Track-A scout.
 All results concern exact mathematical laws. The RMS calculation is for
 the linearized off-block in a clean eigenbasis.
 -/

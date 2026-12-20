@@ -16,7 +16,7 @@ identifiers:
     value: "10.5281/zenodo.25123245"
     description: "Zenodo Version DOI for v1.0.0.post1"
 abstract: >-
-  Jubilee AI (jubilee-ai v10.3.2 — Operation Planetary Scale & Exact-Integer
+  Jubilee AI (jubilee-ai v10.3.3 — Operation Planetary Scale & Exact-Integer
   Continual Memory Stack) is an Apache-2.0 licensed continual learning and exact
   unlearning engine built on the Two-World Interface Calculus (D_audit ->> D_serve),
   featuring 277 canonical Lean 4.36.0 modules (11,299 public / 11,934 total
@@ -37,5 +37,5 @@ keywords:
   - orthogonal-cayley
   - differential-privacy
 license: Apache-2.0
-version: "10.3.2"
+version: "10.3.3"
 date-released: "2026-12-20"

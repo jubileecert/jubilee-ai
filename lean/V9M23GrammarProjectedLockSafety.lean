@@ -17,7 +17,7 @@ import Mathlib.Tactic.NormNum
 # and Lexicographic `SAFETY > CFG` Refusal Closure
 
 Stage-2 miner module, Jubilee AI v9.0 (Operation Frontier Drop-In).
-Fuses Claude F4-B03 / F4-B04 and Neon F4-B06 / F4-B07.
+Fuses Claude F4-B03 / F4-B04 and Track-B F4-B06 / F4-B07.
 Lean 4.36.0 + targeted Mathlib imports, `-DwarningAsError=true`, standard axioms only
 (see the `#print axioms` block at the end of the file).
 

@@ -6,7 +6,7 @@ import Mathlib
 Jubilee AI v7.0 (*Operation Open-World Cognition*), Stage-2 miner V7-M27 (Claude), Wall W5.
 Mathlib backend, Lean 4.36.0. No proof holes, no custom axioms, no compiler-trusted evaluation,
 no implementation overrides, `autoImplicit false`. Self-contained: the V6-M33 Le Cam floor and
-the Stage-1 Astra A05 lattice minimax are ported (re-proved here), not imported.
+the Stage-1 Track-A A05 lattice minimax are ported (re-proved here), not imported.
 
 * **Part A (general-KL Wald sandwich).** A finite alphabet `A` with integer alternative weights
   `w ≥ 0` (total `W > 0`) and integer log-likelihood-ratio increments `z` (fixed-point bits),
@@ -18,7 +18,7 @@ the Stage-1 Astra A05 lattice minimax are ported (re-proved here), not imported.
   `z ≤ D` (`wald_upper`); the **lower** bound `θ ≤ δ·E[τ]` for every certified mean bound,
   through a doubling-block harmonic-divergence argument (`wald_lower`). Bundled as
   `wald_delay_sandwich_upper_lower`: `θ/δ ≤ E[τ] ≤ (θ+D−1)/δ < (θ+D)/δ`.
-* **Part B (lattice minimax, Astra A05 port).** On the ternary dyadic lattice (null `1/3, 2/3`,
+* **Part B (lattice minimax, Track-A A05 port).** On the ternary dyadic lattice (null `1/3, 2/3`,
   alternative `2/3, 1/3`, increments exactly `±1` bit, `KL = 1/3` bit) the funded rule `hit k`
   is level `2^-k` with mean `≤ 3k`, and every level-`2^-k` rule has mean `≥ 3k`.
 * **Part C (V6-M33 port).** The event log-sum inequality and the Le Cam window floor
@@ -457,7 +457,7 @@ theorem k_factorial_order_invariance (L : Law α) {A' : List α} (h : L.A.Perm A
 
 end Wald
 /-! ## Part B. The ternary dyadic lattice: funded upper bound and minimax floor
-(Stage-1 Astra A05 core, ported and re-proved here; Mathlib-clean). -/
+(Stage-1 Track-A A05 core, ported and re-proved here; Mathlib-clean). -/
 
 namespace Lattice
 
@@ -981,7 +981,7 @@ theorem tern_exact (k : ℕ) (hk : 0 < k) :
   rw [mass_tern, mu_tern] at this
   linarith
 
-/-- The integer Wald ledger and Astra's funded rule are the same process: equal censored time
+/-- The integer Wald ledger and the Stage-1 funded rule are the same process: equal censored time
 at every horizon, for every gap `j` to the threshold. -/
 theorem bridge_time (θ : ℤ) (n j : ℕ) :
     ((Lattice.run n (Lattice.hit j)).time : ℤ) = tm tern θ n (θ - j) := by
@@ -1006,7 +1006,7 @@ theorem bridge_time (θ : ℤ) (n j : ℕ) :
 
 /-- **Sharp dyadic-lattice delay, exact.** At funded level `2^-k` (`θ = k` bits, `KL = 1/3` bit):
 (i) the birth ledger's mean delay is certified `≤ 3k`; (ii) no certified bound below `3k` exists
-(Upper == Lower = `3k`); (iii) the ledger IS Astra's funded rule `hit k`; (iv) `hit k` is anytime
+(Upper == Lower = `3k`); (iii) the ledger IS the Stage-1 funded rule `hit k`; (iv) `hit k` is anytime
 level `2^-k`; (v) every level-`2^-k` rule has mean `≥ 3k`. Hence autonomous birth attains the
 minimax optimal detection speed, with zero overshoot loss. -/
 theorem sharp_dyadic_lattice_delay_exact (k : ℕ) (hk : 0 < k) :
@@ -1069,7 +1069,7 @@ theorem composed_with_v6m33_delay_floor (k : ℕ) (hk : 0 < k) :
   nlinarith [h2, e1, e2, e3]
 
 /-- [WITNESS] Lattice, `θ = 2` bits, horizon 3: survival 15, censored time 69, censored ledger 23;
-Wald `3·23 = 1·69` exactly; and the integer ledger equals Astra's `run 3 (hit 2)`. -/
+Wald `3·23 = 1·69` exactly; and the integer ledger equals the Stage-1 `run 3 (hit 2)`. -/
 theorem lattice_wald_witness :
     sv tern 2 3 0 = 15 ∧ tm tern 2 3 0 = 69 ∧ sm tern 2 3 0 = 23 ∧
     mass tern * sm tern 2 3 0 = mu tern * tm tern 2 3 0 ∧

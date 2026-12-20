@@ -3,7 +3,7 @@
 #         and the Exact Grey-Box Lemma C++ Observability Law
 
 Jubilee AI v9.0 · Operation Frontier Drop-In · Stage-2 formal-verification miner `V9-M37`
-(Domain F7). Fuses Claude Stage-1 `F7-B01` / `F7-B02` with Neon Stage-1 `F7-B01`.
+(Domain F7). Fuses Claude Stage-1 `F7-B01` / `F7-B02` with Track-B Stage-1 `F7-B01`.
 
 Pure `Init` (Lean 4.36.0, no Mathlib, no Std). `set_option autoImplicit false`.
 No proof holes, no user-declared axioms, no kernel-bypassing evaluation, no compiler overrides.
@@ -181,7 +181,7 @@ theorem prefix_injection_costs_tokens {Out : Type} (api : List Nat → Out)
     simp only [List.cons_append, List.length_cons, List.length_append]
     omega
 
-/-- **Strict capability lattice `T ⊊ L ⊊ W`** (Claude `F7-B01` ⊕ Neon `F7-B01`). -/
+/-- **Strict capability lattice `T ⊊ L ⊊ W`** (Claude `F7-B01` ⊕ Track-B `F7-B01`). -/
 theorem capability_lattice_strict :
     (∀ (β : Type) (law : Model → β), TextRealizable law → LogprobRealizable law) ∧
     (∀ (β : Type) (law : Model → β), LogprobRealizable law → WhiteboxRealizable law) ∧
@@ -700,7 +700,7 @@ theorem greybox_lock_iff_observed (S Obs : Nat → Bool) (b : Nat → Nat) (n : 
       greybox_lemma_cpp_exact_of_observed S Obs b w n q hSub hq
         (boostMass_pos S w b n k hk hSk (hw k hk) (hb k hk hSk))⟩
 
-/-! ### Concrete 4-token countermodel (Neon `F7-B01`) and fix witnesses -/
+/-! ### Concrete 4-token countermodel (Track-B `F7-B01`) and fix witnesses -/
 
 /-- Support `S = {0, 1}`, top-2 observation `Obs = {0, 2}`, boost `×2` on token 1. -/
 def S4 : Nat → Bool := fun t => decide (t < 2)
