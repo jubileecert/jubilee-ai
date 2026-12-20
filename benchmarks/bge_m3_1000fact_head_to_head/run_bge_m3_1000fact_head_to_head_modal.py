@@ -1,7 +1,7 @@
 """run_bge_m3_1000fact_head_to_head_modal.py — 1,000-Fact + 50-Policy Head-to-Head Benchmark:
 Public Apache-2.0 `jubilee_ai` (v10.0.1) vs. Frozen `Qwen2.5-7B-Instruct` + Real `BAAI/bge-m3` RAG.
 
-100% PUBLIC-SAFE (Apache-2.0 `jubilee_ai` only — ZERO private v11 / Glasswing v54 / JG-1 imports).
+100% PUBLIC-SAFE (Apache-2.0 `jubilee_ai` public package imports only).
 Designed to address tough Meta / Google engineering reviewer pushback ("micro-scale 20-fact Cortex;
 no head-to-head frozen LLM + bge-m3 RAG baseline") with fair, non-strawman production baselines:
   1. Base_7B                 : Frozen Qwen2.5-7B-Instruct (no memory; verifies 0% pretraining leakage)

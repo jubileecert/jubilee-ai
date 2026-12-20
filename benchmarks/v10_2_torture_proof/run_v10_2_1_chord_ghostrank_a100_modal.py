@@ -22,7 +22,7 @@
     - Zero label fitting; `subjects=None` on ALL test queries so `extract_prose_subject` runs live!
 
 Run locally:
-  C:\\Python314\\python.exe -O -B benchmarks\\v10_2_torture_proof\\run_v10_2_1_chord_ghostrank_a100_modal.py --gpu A100-80GB
+  python -O -B benchmarks/v10_2_torture_proof/run_v10_2_1_chord_ghostrank_a100_modal.py --gpu A100-80GB
 """
 from __future__ import annotations
 

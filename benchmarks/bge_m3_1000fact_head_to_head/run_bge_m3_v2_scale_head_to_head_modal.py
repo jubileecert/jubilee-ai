@@ -2,7 +2,7 @@
 Public Apache-2.0 `jubilee_ai` (v10.1 upgraded `TwoWorldHybridMemory` + `ExactCompositionalBank`)
 vs. Frozen `Qwen2.5-7B-Instruct` + Real `BAAI/bge-m3` RAG + Real `FAISS IndexHNSWFlat`.
 
-100% PUBLIC-SAFE (Apache-2.0 `jubilee_ai` only — ZERO private v11 / Glasswing v54 / JG-1 code).
+100% PUBLIC-SAFE (Apache-2.0 `jubilee_ai` public package code only).
 
 Three Comprehensive Parts on Modal NVIDIA A100:
   PART 1 — Exact Before-vs-After Replay of ALL 6 v1 Suites (1,000 Enterprise Facts + 50 Policies, 500 Live 7B Queries):

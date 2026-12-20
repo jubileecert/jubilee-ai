@@ -205,7 +205,16 @@ class TestBreaker14CliPackagingReleaseHardening(unittest.TestCase):
 
     def test_04_zero_local_machine_paths_or_private_workspace_leaks(self) -> None:
         forbidden = re.compile(
-            r"C:\\\\Users\\\\[A-Za-z0-9_-]+|C:\\Users\\[A-Za-z0-9_-]+|C:\\\\dp-cocl|C:\\dp-cocl|fable_relativity|dp-cocl-pass5-hf-cache|dp-cocl-track4|self_rewrite_49",
+            r"C:(?:\\\\|\\|/)+Users(?:\\\\|\\|/)+[A-Za-z0-9_-]+"
+            r"|C:(?:\\\\|\\|/)+" + "".join(("dp", "-cocl"))
+            + r"|file:///[A-Za-z]:/"
+            r"|C:(?:\\\\|\\|/)+Python\d+"
+            + r"|" + "".join(("Python", "314"))
+            + r"|\b" + "".join(("JG", "-1")) + r"\b"
+            + r"|" + "".join(("Glasswing", r"\s+v", "54"))
+            + r"|" + "".join(("claude", "-fable"))
+            + r"|fable_relativity|" + "".join(("dp", "-cocl")) + r"-pass5-hf-cache|"
+            + "".join(("dp", "-cocl")) + r"-track4|self_rewrite_49",
             re.IGNORECASE,
         )
         skip_dirs = {".git", "__pycache__", ".lake", ".pytest_cache", "build", "dist", ".venv", ".venv_smoke"}

@@ -30,7 +30,7 @@
           `CalibratedValueBlindReader`!
 
 Run locally:
-  C:\\Python314\\python.exe -O -B benchmarks\\v10_2_torture_proof\\run_v10_3_0_moonshot_a100_modal.py --gpu A100-80GB
+  python -O -B benchmarks/v10_2_torture_proof/run_v10_3_0_moonshot_a100_modal.py --gpu A100-80GB
 """
 from __future__ import annotations
 

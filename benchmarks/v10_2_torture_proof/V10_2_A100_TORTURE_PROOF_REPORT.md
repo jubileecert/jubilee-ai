@@ -2,7 +2,7 @@
 
 **Run Date:** 2026-12-18  
 **Modal Run:** `ap-OdeHOPvYfvII1wCMvJsaqW` (`NVIDIA A100-SXM4-80GB`, CUDA 12.4.1, PyTorch `2.6.0+cu124`, NumPy `2.2.2`, FAISS `1.16.1`, `316 s` wall time)  
-**Signed Receipt:** [V10_2_A100_TORTURE_PROOF_RECEIPT.json](file:///C:/dp-cocl/jubilee_v2_engine/benchmarks/v10_2_torture_proof/V10_2_A100_TORTURE_PROOF_RECEIPT.json)  
+**Signed Receipt:** [V10_2_A100_TORTURE_PROOF_RECEIPT.json](V10_2_A100_TORTURE_PROOF_RECEIPT.json)  
 - File SHA-256: `0a5a4a6dca052173...` (full digest in `V10_2_A100_TORTURE_PROOF_MANIFEST.sha256`)  
 - Ed25519 Payload SHA-256: `41b86e4bce885999...` (`offline_verified: true`)  
 **Public Scope:** 100% public Apache-2.0 `jubilee-ai 10.2.0` & `jubilee-git 0.2.0`, real public UKP BEIR SciFact (`5,183` PubMed abstracts, `300` human-labeled test queries, zip SHA-256 `536e14446a0ba56e...`), frozen `BAAI/bge-m3` (`d=1024`), and frozen `Qwen/Qwen2.5-7B-Instruct` (`7.62B`, `V=152,064`).

@@ -24,7 +24,7 @@
       `50` live excised, `50` never-enrolled OOD, `8` boilerplate guards, and `10` wrong-predicate queries.
 
 Run locally:
-  C:\\Python314\\python.exe -O -B benchmarks\\v10_2_torture_proof\\run_v10_2_2_perfection_a100_modal.py --gpu A100-80GB
+  python -O -B benchmarks/v10_2_torture_proof/run_v10_2_2_perfection_a100_modal.py --gpu A100-80GB
 """
 from __future__ import annotations
 
