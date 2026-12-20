@@ -5,8 +5,8 @@ type: software
 authors:
   - family-names: "Holston"
     given-names: "Thaddeus"
-repository-code: "https://github.com/ThaddeusHolston/jubilee-ai"
-url: "https://github.com/ThaddeusHolston/jubilee-ai"
+repository-code: "https://github.com/jubileecert/jubilee-ai"
+url: "https://github.com/jubileecert/jubilee-ai"
 doi: "10.5281/zenodo.25123244"
 identifiers:
   - type: doi
@@ -16,14 +16,16 @@ identifiers:
     value: "10.5281/zenodo.25123245"
     description: "Zenodo Version DOI for v1.0.0.post1"
 abstract: >-
-  Jubilee AI (jubilee-ai v10.0.1 — Operation Planetary Scale) is an Apache-2.0
-  licensed continual learning and exact unlearning engine built on the Two-World
-  Interface Calculus (D_audit ->> D_serve), featuring 271 canonical Lean 4.36.0
-  modules (11,179 public / 11,814 total theorems, zero sorry, zero custom axioms),
-  299/299 passing offline pure-NumPy tests across 51 test modules, 217/217 Broad
-  Crucible audit closures, exact Hot == Cold excision with DelSHA == 0 and sticky
-  C* tombstones, deterministic single-RNE silicon reduction (MW-E5 / Triton SGMV),
-  and Ed25519-signed live NVIDIA A100 receipts through Stage 11.
+  Jubilee AI (jubilee-ai v10.3.1 — Operation Planetary Scale & Exact-Integer
+  Continual Memory Stack) is an Apache-2.0 licensed continual learning and exact
+  unlearning engine built on the Two-World Interface Calculus (D_audit ->> D_serve),
+  featuring 277 canonical Lean 4.36.0 modules (11,298 public / 11,933 total
+  theorems, zero sorry, zero custom axioms), ARGUS 0-ULP integer retrieval,
+  CHORD 10M-100M exact integer cascade & live 2M-doc GPU excision, GhostRank
+  counterfactual OOD calibration, SPLICE x PORTICO dual-tree Merkle proofs in
+  freestanding C99 & zero-import WebAssembly, deadlock-free sparse RBA CUDA,
+  companion jubilee-git (jbit v0.3.1; legacy alias jit) developer tooling, and
+  Ed25519-signed live NVIDIA A100 receipts.
 keywords:
   - continual-learning
   - machine-unlearning
@@ -35,5 +37,5 @@ keywords:
   - orthogonal-cayley
   - differential-privacy
 license: Apache-2.0
-version: "10.0.1"
-date-released: "2026-12-16"
+version: "10.3.1"
+date-released: "2026-12-20"

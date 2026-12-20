@@ -312,7 +312,7 @@ class TestV100PlanetaryScale(unittest.TestCase):
         self.assertEqual(cli_main(["planetary-audit"]), 0)
 
         # Strict v10.0.0 release hygiene
-        self.assertEqual(ja.__version__, "10.3.0")
+        self.assertEqual(ja.__version__, "10.3.1")
         src_dir = REPO_ROOT / "src" / "jubilee_ai"
         py_files = sorted(src_dir.glob("*.py"))
         self.assertEqual(len(py_files), 69)

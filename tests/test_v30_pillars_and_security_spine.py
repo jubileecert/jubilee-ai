@@ -271,7 +271,7 @@ class TestV30PillarsAndSecuritySpine(unittest.TestCase):
         code = (
             "import sys, jubilee_ai as jai; "
             "bad = [m for m in ('torch','transformers','sentence_transformers','triton','pynvml') if m in sys.modules]; "
-            "raise SystemExit(0 if (not bad and jai.__version__ == '10.3.0') else 1)"
+            "raise SystemExit(0 if (not bad and jai.__version__ == '10.3.1') else 1)"
         )
         r = subprocess.run([sys.executable, "-O", "-B", "-c", code], env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)

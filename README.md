@@ -215,9 +215,10 @@ Every theorem compiled in Lean 4 across **Jubilee** stands strictly on standard 
 
 | Pillar | Role | Public Home |
 |---|---|---|
-| **Jubilee AI (`jubilee_ai`)** (`Apache-2.0`) | **Prove & Erase** — Formally verified continual learning & exact `DelSHA == 0` unlearning core (`271` Lean 4.36.0 modules, `11,288` public theorems) | [`jubileecert/jubilee-ai`](https://github.com/jubileecert/jubilee-ai) *(this repo)* |
+| **Jubilee AI (`jubilee_ai`)** (`Apache-2.0`) | **Prove & Erase** — Formally verified continual learning & exact `DelSHA == 0` unlearning core (`277` Lean 4.36.0 modules, `11,298` public theorems) | [`jubileecert/jubilee-ai`](https://github.com/jubileecert/jubilee-ai) *(this repo)* |
+| **Jubilee Git (`jubilee-git` / `jbit`)** (`Apache-2.0`) | **Agent Memory CLI & MCP** — Local-first Git-for-AI-Memory (`jbit init/commit/query/forget/verify/mcp/demo`; legacy alias `jit`) with `Hot == Cold`, Sticky `C*`, and C99/WASM `SPLICE × PORTICO` Ed25519 deletion receipts | [`jubileecert/jubilee-git`](https://github.com/jubileecert/jubilee-git) |
 | **Jubilee Cert** (`Commercial`) | **Deploy & Audit** — Self-hosted VPC unlearning runtime, compliance certificates, permanent anti-resurrection delete locks (in the audit ledger, invisible to live serving) & zero-upload offline Ed25519 verifier | [`jubileecert.com`](https://jubileecert.com) · [`jubileecert.com/verify`](https://jubileecert.com/verify/) |
-| **Project Glasswing & Jubilee Savant** (`MIT`) | **Read, Crystallize & Steer** — Non-destructive neural crystallography (`25M → 763B`), Frontier `15.65B` Soft-Matter Semantic MRI & Active Immune control, geometry-guided causal steering (`Jubilee Savant`), and `35` zero-float `.gcry` crystals (`36` Pure-Init Lean 4.37.0 modules, `469` theorems) | [`ThaddeusHolston/glasswing`](https://github.com/ThaddeusHolston/glasswing) |
+| **Project Glasswing & Jubilee Savant** (`Apache-2.0`) | **Read, Crystallize & Steer** — Non-destructive neural crystallography (`25M → 763B`), Frontier `15.65B` Soft-Matter Semantic MRI & Active Immune control, geometry-guided causal steering (`Jubilee Savant`), and `35` zero-float `.gcry` crystals (`36` Pure-Init Lean 4.37.0 modules, `469` theorems) | [`ThaddeusHolston/glasswing`](https://github.com/ThaddeusHolston/glasswing) |
 
 ---
 

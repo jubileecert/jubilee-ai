@@ -397,7 +397,7 @@ class TestV60FinalHorizon(unittest.TestCase):
         self.assertEqual(eng.canonical_digest(), eng_cold.canonical_digest())
 
     def test_07_v60_release_hygiene_zero_asserts_and_version(self) -> None:
-        self.assertEqual(jai.__version__, "10.3.0")
+        self.assertEqual(jai.__version__, "10.3.1")
         src_dir = Path(__file__).resolve().parent.parent / "src" / "jubilee_ai"
         v6_files = [
             "deep_evolution_v6.py",
