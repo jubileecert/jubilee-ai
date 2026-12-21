@@ -1,5 +1,9 @@
 # Jubilee AI (`jubilee_ai` v10.3.3) — Formally Verified Continual Learning & Bit-Exact Unlearning
 
+**Jubilee exists to multiply human capability, preserve human knowledge, reduce unnecessary toil and expand the opportunity for every individual to create, contribute and prosper.**
+
+**We believe the benefits of intelligent machines should be reflected in the well-being of the people and communities they serve.**
+
 **Jubilee (`jubilee_ai` v10.3.3 — *Operation Planetary Scale & Exact-Integer Continual Memory Stack*)** is an Apache-2.0-licensed **frozen-backbone modular adapter and exact-integer continual memory engine** (NIV® Scripture quotations and both Smeeple logo images are excluded; see [`LICENSE`](LICENSE) & [`NOTICE`](NOTICE)) built on one unifying rule: **separate the private Audit Vault (`D_audit`) from the clean Live Serving Desk (`D_serve`), accumulate model and memory updates in exact integers before a single final rounding, and enforce machine-checked algebraic guarantees—so deleting a skill or memory record matches a clean rebuild bit-for-bit (`Hot == Cold`, `DelSHA == 0`) and adding entries in any order gives the exact same result (`k!` order invariance).**
 
 > **Upfront Scope Boundaries (Read First — Zero Overclaim):**
