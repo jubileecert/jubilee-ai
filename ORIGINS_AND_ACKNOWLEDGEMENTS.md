@@ -291,9 +291,10 @@ Scripture quotations taken from *The Holy Bible, New International Version® NIV
 ---
 
 ### Related Repository Documents
-- [README.md](README.md) — **Jubilee (`jubilee_ai` v10.0.0)** overview, plain-English glossary, quickstart, verified live NVIDIA A100 silicon scorecard, and Acknowledgments.
-- [WHITEPAPER.md](WHITEPAPER.md) — Complete formal and empirical technical whitepaper (`271` canonical Lean 4.36.0 modules = `11,179` public / `11,814` total theorems; `275` combined = `11,295 / 11,930`, Maxwell Unification, multi-wave audits, and sixteen boundaries `F1–F16`).
-- [AGENCY_BRIEF.md](AGENCY_BRIEF.md) — 1-page executive technical brief for safety, verification, and systems evaluators.
+- [README.md](README.md) — **Jubilee (`jubilee_ai` v10.3.3)** overview, 60-second offline quickstart, Evidence Map, plain-English glossary, Scriptural Foundations, and Acknowledgments.
+- [BENCHMARKS.md](BENCHMARKS.md) — Complete 16-track archived live NVIDIA A100 GPU benchmark scorecard (`v2.1`–`v10.3.3`) with Ed25519 receipt hashes and scope disclosures.
+- [WHITEPAPER.md](WHITEPAPER.md) — Complete formal and empirical technical whitepaper (`277` canonical Lean 4.36.0 modules = `11,299` public / `11,934` total theorems; `281` combined = `11,415 / 12,050`, Maxwell Unification, multi-wave audits, and sixteen boundaries `F1–F16`).
+- [AGENCY_BRIEF.md](AGENCY_BRIEF.md) — Executive technical brief for safety, verification, and systems evaluators.
 - [ARCHITECTURE.md](ARCHITECTURE.md) — 5-plane system diagram and 1:1 code-to-theorem & live-receipt traceability map.
 - [DEPLOYMENT_SECURITY.md](DEPLOYMENT_SECURITY.md) — Mandatory NVIDIA MIG / physical hardware isolation rules and impossibility walls.
 - [Mizpah Upstream Repository](https://github.com/ThaddeusHolston/mizpah) — Earlier Mizpah framework foundations and upstream continual-learning analysis.

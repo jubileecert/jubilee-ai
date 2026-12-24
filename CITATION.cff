@@ -1,5 +1,5 @@
 cff-version: 1.2.0
-title: "Jubilee AI: Formally Verified Reversible Continual Learning (Operation Planetary Scale)"
+title: "Jubilee AI: Formally Verified Continual Learning and Bit-Exact Machine Unlearning"
 message: "If you use Jubilee AI, its Lean 4 specifications, or its continual learning and exact unlearning algorithms in research or software, please cite this repository."
 type: software
 authors:
@@ -16,16 +16,16 @@ identifiers:
     value: "10.5281/zenodo.25123245"
     description: "Zenodo Version DOI for v1.0.0.post1"
 abstract: >-
-  Jubilee AI (jubilee-ai v10.3.3 — Operation Planetary Scale & Exact-Integer
-  Continual Memory Stack) is an Apache-2.0 licensed continual learning and exact
-  unlearning engine built on the Two-World Interface Calculus (D_audit ->> D_serve),
-  featuring 277 canonical Lean 4.36.0 modules (11,299 public / 11,934 total
-  theorems, zero sorry, zero custom axioms), ARGUS 0-ULP integer retrieval,
-  CHORD 10M exact integer cascade & live 2M-doc GPU excision (+ 100M Stage-1
-  hi4 HBM screen), GhostRank counterfactual OOD calibration, SPLICE x PORTICO
-  dual-tree Merkle proofs in freestanding C99 & zero-import WebAssembly,
-  deadlock-free sparse RBA CUDA, companion jubilee-git (jbit v0.3.2; legacy
-  alias jit) developer tooling, and Ed25519-signed live NVIDIA A100 receipts.
+  Jubilee AI (jubilee-ai v10.3.3) is an Apache-2.0 licensed frozen-backbone
+  continual learning and bit-exact machine unlearning engine built on the
+  Two-World Interface Calculus (D_audit ->> D_serve), featuring 277 canonical
+  Lean 4.36.0 modules (11,299 public / 11,934 total theorems, zero sorry, zero
+  custom axioms), ARGUS 0-ULP integer retrieval, CHORD 10M exact integer
+  cascade & live 2M-doc GPU excision (+ 100M Stage-1 hi4 HBM screen), GhostRank
+  counterfactual OOD calibration, SPLICE x PORTICO dual-tree Merkle proofs in
+  freestanding C99 & zero-import WebAssembly, deadlock-free sparse RBA CUDA,
+  companion jubilee-git (jbit v0.3.2; legacy alias jit) developer tooling, and
+  Ed25519-signed live NVIDIA A100 receipts.
 keywords:
   - continual-learning
   - machine-unlearning

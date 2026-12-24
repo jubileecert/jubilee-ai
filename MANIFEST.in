@@ -1,6 +1,7 @@
 include LICENSE
 include NOTICE
 include README.md
+include BENCHMARKS.md
 include ORIGINS_AND_ACKNOWLEDGEMENTS.md
 include ARCHITECTURE.md
 include DEPLOYMENT_SECURITY.md
