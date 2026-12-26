@@ -24,8 +24,10 @@ import ctypes
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, localcontext
 from fractions import Fraction as R
+import os
 from pathlib import Path
 from random import Random
+import shutil
 import struct
 import subprocess
 import sys
@@ -36,7 +38,7 @@ import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
-if str(SRC_DIR) not in sys.path:
+if os.environ.get("JUBILEE_TEST_INSTALLED") != "1" and str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from jubilee_ai import integer_retrieval as ir  # noqa: E402
@@ -81,19 +83,19 @@ def _bruteforce_dense36(
 
 def _find_elan_clang() -> Path | None:
     toolchains = Path.home() / ".elan" / "toolchains"
-    if not toolchains.is_dir():
-        return None
-    preferred = [
-        toolchains / "leanprover--lean4---v4.36.0" / "bin" / "clang.exe",
-        toolchains / "leanprover--lean4---v4.37.0" / "bin" / "clang.exe",
-    ]
-    for candidate in preferred:
-        if candidate.is_file():
-            return candidate
-    for candidate in sorted(toolchains.glob("*/bin/clang*")):
-        if candidate.is_file():
-            return candidate
-    return None
+    if toolchains.is_dir():
+        preferred = [
+            toolchains / "leanprover--lean4---v4.36.0" / "bin" / "clang.exe",
+            toolchains / "leanprover--lean4---v4.37.0" / "bin" / "clang.exe",
+        ]
+        for candidate in preferred:
+            if candidate.is_file():
+                return candidate
+        for candidate in sorted(toolchains.glob("*/bin/clang*")):
+            if candidate.is_file():
+                return candidate
+    sys_clang = shutil.which("clang")
+    return Path(sys_clang) if sys_clang else None
 
 
 class TestV102ArgusIntegerRetrieval(unittest.TestCase):
@@ -607,11 +609,14 @@ class TestV102ArgusIntegerRetrieval(unittest.TestCase):
         c_text = c_src.read_text(encoding="utf-8")
         self.assertNotIn("#include", c_text)
         if clang is None:
-            self.skipTest("optional clang.exe absent from ~/.elan")
+            if os.environ.get("JUBILEE_REQUIRE_NATIVE_C99") == "1":
+                self.fail("JUBILEE_REQUIRE_NATIVE_C99=1 set but clang is absent")
+            self.skipTest("optional clang absent from ~/.elan and PATH")
 
         with tempfile.TemporaryDirectory() as tmp:
             ext = ".dll" if sys.platform == "win32" else ".so"
             lib_path = Path(tmp) / f"jubilee_argus{ext}"
+            pic_flags = ["-fPIC"] if os.name != "nt" else []
             proc = subprocess.run(
                 [
                     str(clang),
@@ -621,6 +626,7 @@ class TestV102ArgusIntegerRetrieval(unittest.TestCase):
                     "-Wextra",
                     "-Werror",
                     "-Wpedantic",
+                    *pic_flags,
                     "-shared",
                     str(c_src),
                     "-o",

@@ -1,4 +1,4 @@
-# Jubilee AI `v10.0.0` — Track C Brief: Assured Autonomy, Continual RL & Robotics Safety
+# Jubilee AI `v10.3.3` — Track C Brief: Assured Autonomy, Continual RL & Robotics Safety
 
 **Audience:** Cyber-Physical Systems, Assured Autonomy, Safe Continual RL & Robotics Labs (ICRA / RSS / CoRL / DARPA)  
 **Core Thesis:** Decouple **provable physical safety** (for the modeled bounded integer plant) from **continual learning plasticity** so an arbitrary online learner stays inside the barrier, receives zero passivity-tank refund on skill deletion, avoids signed-input ReLU dormancy, and gates stale actuator frames fail-closed. *(Reviewed at `v5.2.0`; `v4.0` + `v5.0` Stage 4 evidence unchanged, with `OP77-R3` empty-tank unmetered emergency brake & monotonic epoch hardening added in `v5.2.0`.)*

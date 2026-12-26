@@ -12,6 +12,7 @@ import hashlib
 import math
 import sys
 import threading
+import weakref
 import zlib
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -4741,6 +4742,23 @@ def _decode_combined_orthonormal_basis(
     return np.vstack([B_cw, np.stack(kept, axis=0)])
 
 
+_COMPRESSED_ARTIFACT_ARRAY_FIELDS: Tuple[str, ...] = (
+    "u_E_perp_q8",
+    "u_E_perp_scales",
+    "coeffs_E_q8",
+    "coeffs_E_scales",
+    "u_H_perp_q8",
+    "u_H_perp_scales",
+    "coeffs_H_q8",
+    "coeffs_H_scales",
+    "head_coeffs_q16",
+    "head_scales_fp16",
+    "head_bias_fp16",
+)
+_COMPRESSED_ARTIFACT_ARRAY_FIELD_SET: frozenset[str] = frozenset(_COMPRESSED_ARTIFACT_ARRAY_FIELDS)
+_COMPRESSED_ARTIFACT_SPECS: Dict[int, Dict[str, Tuple[bytes, Tuple[int, ...], str]]] = {}
+
+
 @dataclass(frozen=True)
 class CompressedSkillArtifact:
     """Epoch-pinned `<= 64 KiB/skill` compressed Dual-View Router Slot + Gain-Preconditioned Head."""
@@ -4778,22 +4796,18 @@ class CompressedSkillArtifact:
     codec_sha256: str = ""
 
     def __post_init__(self) -> None:
-        """Own genuinely immutable bytes-backed copies of all NumPy arrays and validate schemas (`VF-0234`, `VF-0200`)."""
-        for fld in (
-            "u_E_perp_q8",
-            "u_E_perp_scales",
-            "coeffs_E_q8",
-            "coeffs_E_scales",
-            "u_H_perp_q8",
-            "u_H_perp_scales",
-            "coeffs_H_q8",
-            "coeffs_H_scales",
-            "head_coeffs_q16",
-            "head_scales_fp16",
-            "head_bias_fp16",
-        ):
-            cur = np.asarray(getattr(self, fld))
-            object.__setattr__(self, fld, _as_immutable_bytes_array(cur, cur.dtype))
+        """Own genuinely immutable bytes-backed copies of all NumPy arrays with fresh-view isolation (`VF-0234`, `W3-04-S04-F07`)."""
+        specs: Dict[str, Tuple[bytes, Tuple[int, ...], str]] = {}
+        for fld in _COMPRESSED_ARTIFACT_ARRAY_FIELDS:
+            cur = np.ascontiguousarray(np.asarray(getattr(self, fld)))
+            raw_b = cur.tobytes()
+            shp = tuple(int(s) for s in cur.shape)
+            dt_s = cur.dtype.str
+            specs[fld] = (raw_b, shp, dt_s)
+            object.__setattr__(self, fld, np.frombuffer(raw_b, dtype=np.dtype(dt_s)).reshape(shp))
+        oid = id(self)
+        _COMPRESSED_ARTIFACT_SPECS[oid] = specs
+        weakref.finalize(self, _COMPRESSED_ARTIFACT_SPECS.pop, oid, None)
         object.__setattr__(self, "thresholds_fp64", tuple(float(x) for x in self.thresholds_fp64))
         object.__setattr__(
             self,
@@ -4802,6 +4816,28 @@ class CompressedSkillArtifact:
         )
         object.__setattr__(self, "medoid_texts", tuple(str(x) for x in self.medoid_texts))
         object.__setattr__(self, "codec_sha256", str(self.codec_sha256))
+
+    def __getattribute__(self, name: str) -> Any:
+        if name in _COMPRESSED_ARTIFACT_ARRAY_FIELD_SET:
+            specs = _COMPRESSED_ARTIFACT_SPECS.get(id(self))
+            if specs is not None:
+                raw_b, shp, dt_s = specs[name]
+                return np.frombuffer(raw_b, dtype=np.dtype(dt_s)).reshape(shp)
+        return object.__getattribute__(self, name)
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        object.__getattribute__(self, "__dict__").update(state)
+        specs: Dict[str, Tuple[bytes, Tuple[int, ...], str]] = {}
+        for fld in _COMPRESSED_ARTIFACT_ARRAY_FIELDS:
+            cur = np.ascontiguousarray(np.asarray(object.__getattribute__(self, "__dict__")[fld]))
+            raw_b = cur.tobytes()
+            shp = tuple(int(s) for s in cur.shape)
+            dt_s = cur.dtype.str
+            specs[fld] = (raw_b, shp, dt_s)
+            object.__setattr__(self, fld, np.frombuffer(raw_b, dtype=np.dtype(dt_s)).reshape(shp))
+        oid = id(self)
+        _COMPRESSED_ARTIFACT_SPECS[oid] = specs
+        weakref.finalize(self, _COMPRESSED_ARTIFACT_SPECS.pop, oid, None)
 
     def persistent_bytes(self) -> int:
         """Exact serialized byte footprint matching Lean `compressedSkillBytes` (including ALL retained strings & metadata, `W03-A18-R2-F13`)."""
@@ -7080,21 +7116,12 @@ class DeepCompiledSkillV2:
     _torch_cache: Dict[Tuple[int, str], Tuple[Any, Any, float]] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
-        """Freeze owned pre-projected frame tensors & sidecar weights (`VF-0206`, `VF-0203`)."""
-        frozen_tb: List[np.ndarray] = []
-        for tb in self.tilde_B_layers:
-            arr = np.array(tb, dtype=np.float64, copy=True, order="C")
-            arr.setflags(write=False)
-            frozen_tb.append(arr)
-        self.tilde_B_layers = tuple(frozen_tb)
+        """Freeze owned pre-projected frame tensors & sidecar weights in bytes-backed immutable arrays (`VF-0206`, `W3-04-S04-F06`)."""
+        self.tilde_B_layers = tuple(_as_immutable_bytes_array(tb, np.float64) for tb in self.tilde_B_layers)
         self.p4_norms = tuple(float(x) for x in self.p4_norms)
         for ly in self.sidecar.layers:
-            a_ro = np.array(ly.lora_A, dtype=np.float64, copy=True, order="C")
-            a_ro.setflags(write=False)
-            b_ro = np.array(ly.lora_B, dtype=np.float64, copy=True, order="C")
-            b_ro.setflags(write=False)
-            ly.lora_A = a_ro
-            ly.lora_B = b_ro
+            ly.lora_A = _as_immutable_bytes_array(ly.lora_A, np.float64)
+            ly.lora_B = _as_immutable_bytes_array(ly.lora_B, np.float64)
 
     def frame_delta_layer(self, layer_idx: int, h_l: np.ndarray) -> np.ndarray:
         layer = self.sidecar.layers[layer_idx]
@@ -8131,16 +8158,12 @@ def build_pure_torch_gesb_lora_hook(
         import torch  # type: ignore
 
         acc_dtype = torch.float64 if h_out.dtype == torch.float64 else torch.float32
-        raw_batch_vetoed = (
-            ctx.get("batch_safety_vetoed")
-            if (isinstance(ctx, dict) and len(h_out.shape) >= 2)
-            else None
-        )
-        raw_batch_mask = (
-            ctx.get("batch_item_mask")
-            if (isinstance(ctx, dict) and len(h_out.shape) >= 2)
-            else None
-        )
+        raw_batch_vetoed = ctx.get("batch_safety_vetoed") if isinstance(ctx, dict) else None
+        raw_batch_mask = ctx.get("batch_item_mask") if isinstance(ctx, dict) else None
+        if (raw_batch_vetoed is not None or raw_batch_mask is not None) and len(h_out.shape) < 2:
+            raise ValueError(
+                "REJECT_ABSTAIN: batch_safety_vetoed/batch_item_mask requires >= 2D batched tensor."
+            )
 
         # Evaluate per-row safety vetoes & item masks BEFORE compose_layer_delta_torch so vetoed or
         # masked-out OOD rows NEVER enter composition, NEVER receive deltas, and NEVER blast clean rows!

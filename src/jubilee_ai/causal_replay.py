@@ -103,7 +103,7 @@ class ExactCausalReplayPlanner:
         graph: dict[V, tuple[V, ...]] = {}
         children: dict[V, list[V]] = {v: [] for v in parents}
         for v, ps in parents.items():
-            _require(isinstance(ps, Sequence) and not isinstance(ps, (str, bytes)),
+            _require(isinstance(ps, Sequence) and not isinstance(ps, (str, bytes, bytearray)),
                      "use a sequence of parent keys")
             row = tuple(ps)
             _require(len(set(row)) == len(row), "duplicate prerequisite")

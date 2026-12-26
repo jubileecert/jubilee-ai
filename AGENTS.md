@@ -18,7 +18,7 @@ Repository instructions for autonomous coding agents working in `jubilee-ai` (`v
 - **Zero `assert` in Library Code:** Never use `assert` for runtime invariants in `src/jubilee_ai/` — all production checks MUST run identically under `python -O -B` (raise explicit `ValueError` / `TypeError` / `RuntimeError`).
 - **Analytical Reference Models:** Six modules (`silicon_robotics_v4.py`, `obstruction_gates_v4.py`, `deep_growth_and_sensing_v4.py`, `causal_unlearning_v4.py`, `stigmergic_multihop_v6.py`, `frontier_arch_silicon_v9.py`) are explicitly marked `[ANALYTICAL_REFERENCE_MODEL — NOT PRODUCTION HARDWARE/RUNTIME]`.
 - **Formal Proofs:** **`277` canonical Lean 4.36.0 modules** (`11,299` public / `11,934` total ASCII line-leading theorems locked by `tests/test_unification_m1_m5.py::test_08`; `156` zero-Mathlib standalone = `155` pure `Init` + `1` `Std`, plus `121` Mathlib) with zero `sorry`, zero custom `axiom`, zero `native_decide`, and zero `implemented_by`.
-- **Public Open-Core IP Firewall:** This repository is strictly public Apache-2.0. NEVER copy, import, or mention private/proprietary external engines, SDKs, or non-public repositories inside `jubilee_v2_engine/`.
+- **Public Open-Core IP Firewall:** This repository is strictly public Apache-2.0. NEVER copy, import, or mention private/proprietary external engines, SDKs, or non-public repositories inside this repository (`jubilee-ai/`).
 - **Legacy Alias Isolation:** `src/cathedral_cl/` is a source-checkout compatibility alias and MUST remain excluded from PyPI wheels (`pyproject.toml` `[tool.setuptools.packages.find]`).
 
 ---
@@ -49,7 +49,7 @@ Repository instructions for autonomous coding agents working in `jubilee-ai` (`v
 
 ## 3. Essential Commands
 
-Run all commands from the package root (`jubilee_v2_engine/`).
+Run all commands from the repository root (`jubilee-ai/`).
 
 ```bash
 # Full offline test suite under optimized mode (-O -B; zero GPU, zero network)
@@ -131,4 +131,4 @@ twine check --strict dist/*
   1. Run targeted unit tests + full `PYTHONPATH=src python -O -B -m unittest discover -s tests -v` (`0` failures).
   2. Run `cli audit`, `cli planetary-audit`, and `cli loom-audit` (`0` exit code).
   3. Re-compile any modified `.lean` file with `-DwarningAsError=true` and confirm `#print axioms` contains zero `sorryAx` and zero custom axioms.
-  4. Confirm zero unintended edits outside `jubilee_v2_engine/`.
+  4. Confirm zero unintended edits outside this repository (`jubilee-ai/`).

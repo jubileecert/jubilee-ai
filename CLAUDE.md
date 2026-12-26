@@ -9,7 +9,7 @@
 Read `AGENTS.md` above as the canonical engineering contract. Public companion resources: [**Neural Crystallography (`ThaddeusHolston/neural-crystallography`)**](https://github.com/ThaddeusHolston/neural-crystallography) (post-hoc read-only weight/representation imaging, `DelSHA == 0` SHA-256 verification, and exact-integer `.gcry` circuit extraction — the white-box imaging companion to Jubilee AI) and [**Jubilee Cert (`jubileecert.com`)**](https://jubileecert.com). When working in this repository with Claude Code, apply these workflow disciplines:
 
 ### 1. Read Before Editing (Large-Module Context Efficiency)
-- Several core modules are large (`hf_wrapper.py` ~450 KB, `data_plane.py` ~375 KB, `silicon.py` ~250 KB, `router.py` ~230 KB, `audit_ledger.py` ~160 KB, `planetary_privacy_v10.py` ~90 KB). Use targeted symbol search and line-range reads instead of loading entire files unnecessarily.
+- Several core modules are large (`hf_wrapper.py` ~507 KB, `data_plane.py` ~439 KB, `silicon.py` ~326 KB, `router.py` ~256 KB, `audit_ledger.py` ~223 KB, `planetary_privacy_v10.py` ~100 KB). Use targeted symbol search and line-range reads instead of loading entire files unnecessarily.
 - Always check `src/jubilee_ai/__init__.py` (`__all__`, currently `801` public exports across `72` modules) whenever adding, renaming, or removing a public symbol.
 - Never import `torch`, `transformers`, `triton`, or `pynvml` at module top level in `src/jubilee_ai/` — keep core imports 100% pure NumPy + stdlib.
 - Never use `assert` for runtime validation in `src/jubilee_ai/` — production invariants must survive `python -O -B`.

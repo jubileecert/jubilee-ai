@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""OP77-V11 Wave-I Security & Hardening Regression Suite (`v10.3.4` public engine closure).
+"""OP77 Public V10 Wave-I Security & Hardening Regression Suite (`v10.3.4` public engine closure).
 
 Covers 100% of confirmed `jubilee_v2_engine` findings across all five Wave-I audit reports:
   - W1-10-S07 (F01, F02, F03, F04, F05, F06, F07, F08, F09, F10, F11)
@@ -471,6 +471,7 @@ class TestOP77Wave1Hardening(unittest.TestCase):
             p_sha = sha256_bytes(p_bytes)
             env = {
                 "schema": "jubilee_v100_stage11_signed_envelope_v1",
+                "signing_mode": "ENV_PROVIDED",
                 "signature_scheme": "ed25519",
                 "ed25519_verified_offline": True,
                 "canonical_payload_sha256": p_sha,

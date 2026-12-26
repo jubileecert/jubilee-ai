@@ -77,8 +77,9 @@ def _hash_length_framed_strings(prefix: bytes, items: Sequence[str]) -> str:
 
 def exact_uniform_quota(cap: int, num_skills: int) -> int:
     """Exact `Upper == Lower` permutation-invariant uniform per-skill quota (`V9-M31`)."""
-    _require(int(cap) >= 0 and int(num_skills) >= 1, "Require cap >= 0 and num_skills >= 1")
-    return int(cap) // int(num_skills)
+    c = require_strict_int(cap, "cap", min_value=0)
+    k = require_strict_int(num_skills, "num_skills", min_value=1)
+    return c // k
 
 
 def per_row_syml1_guard(
@@ -101,6 +102,8 @@ def per_row_syml1_guard(
     c = int(cap)
     _require(0 <= c <= (1 << 63) - 1, "cap must lie in [0, 2^63 - 1]")
 
+    if isinstance(row_terms_int64, np.ma.MaskedArray):
+        raise ValueError("row_terms_int64 forbids MaskedArray inputs")
     if isinstance(row_terms_int64, (str, bytes, bytearray, memoryview)):
         raise ValueError("row_terms_int64 must be an integer array, not bytes/str")
     _reject_bool_tree(row_terms_int64, "row_terms_int64")
@@ -194,9 +197,18 @@ class PartitionedPacedLRUGate:
             raise ValueError(f"MAX_TOTAL_BYTES_EXCEEDED: {raw_len} bytes exceeds max_total_bytes={self.max_total_bytes}")
 
         cache = self._caches.get(tid)
+        if cache is None and len(self._caches) >= self.max_tenants:
+            raise ValueError(f"MAX_TENANTS_EXCEEDED: tenant_count={len(self._caches)} >= max_tenants={self.max_tenants}")
+
+        # Atomic feasibility check BEFORE mutating or evicting any live tenant entries (`W3-04-S06-F01`):
+        # even evicting 100% of `tid`'s own partition cannot free bytes held by other tenants.
+        other_bytes = self._total_bytes - self._tenant_bytes.get(tid, 0)
+        if other_bytes + raw_len > self.max_total_bytes:
+            raise ValueError(
+                f"MAX_TOTAL_BYTES_EXCEEDED: total_bytes={other_bytes + raw_len} > max_total_bytes={self.max_total_bytes}"
+            )
+
         if cache is None:
-            if len(self._caches) >= self.max_tenants:
-                raise ValueError(f"MAX_TENANTS_EXCEEDED: tenant_count={len(self._caches)} >= max_tenants={self.max_tenants}")
             cache = OrderedDict()
             self._caches[tid] = cache
             self._tenant_bytes[tid] = 0
@@ -280,9 +292,17 @@ class PartitionedPacedLRUGate:
             raise ValueError(
                 f"Observed latency {obs_us:.3f} us exceeded constant pacing ceiling {self.pacing_bucket_us:.3f} us"
             )
-        paced_us = math.ceil(max(obs_us, 1e-6) / self.pacing_bucket_us) * self.pacing_bucket_us
+        ratio = max(obs_us, 1e-6) / self.pacing_bucket_us
+        if not math.isfinite(ratio):
+            raise ValueError("Paced latency overflowed finite float64 bounds")
+        paced_us = math.ceil(ratio) * self.pacing_bucket_us
+        if not math.isfinite(paced_us):
+            raise ValueError("Paced latency overflowed finite float64 bounds")
         if enforce_wall_clock:
-            target_ns = t0_ns + int(round(paced_us * 1000.0))
+            paced_ns_f = paced_us * 1000.0
+            if not math.isfinite(paced_ns_f):
+                raise ValueError("Paced latency overflowed wall-clock nanosecond bounds")
+            target_ns = t0_ns + int(round(paced_ns_f))
             while time.perf_counter_ns() < target_ns:
                 rem_s = (target_ns - time.perf_counter_ns()) / 1e9
                 if rem_s > 0.0005:
@@ -344,6 +364,7 @@ class TwoTierScopedPrefixKVCache:
             raise ValueError("kv_tensor forbids MaskedArray inputs")
         if isinstance(kv_tensor, (str, bytes, bytearray, memoryview, bool, np.bool_)):
             raise ValueError(f"kv_tensor must be a numeric array, got {type(kv_tensor).__name__}")
+        _reject_bool_tree(kv_tensor, "kv_tensor")
         arr = np.asarray(kv_tensor)
         if arr.dtype == np.bool_ or arr.dtype.hasobject or arr.dtype.kind not in ("f", "i", "u"):
             raise ValueError(f"kv_tensor must have finite real/integer numeric dtype, got {arr.dtype}")
@@ -631,12 +652,22 @@ def greybox_exact_lemma_cpp_shift(
     missing = [tid for tid in delta_bias if tid not in observed_logprobs]
     _require(len(missing) == 0, f"Unobserved support tokens violate greybox observability law: {missing}")
 
-    logps = np.array([float(observed_logprobs[tid]) for tid in delta_bias], dtype=np.float64)
-    deltas = np.array([float(delta_bias[tid]) for tid in delta_bias], dtype=np.float64)
-    if np.any(np.isnan(logps)) or np.any(np.isposinf(logps)):
-        raise ValueError("observed_logprobs must not contain NaN or +inf (R3B-F07)")
-    if not np.all(np.isfinite(deltas)):
-        raise ValueError("delta_bias must contain only finite values (R3B-F07)")
+    logp_list: List[float] = []
+    delta_list: List[float] = []
+    for tid in delta_bias:
+        lp_raw = observed_logprobs[tid]
+        if isinstance(lp_raw, (bool, np.bool_)) or not isinstance(lp_raw, (int, float, np.integer, np.floating)):
+            raise ValueError(f"observed_logprobs[{tid!r}] must be real numeric, got {type(lp_raw).__name__}")
+        try:
+            lp_f = float(lp_raw)
+        except OverflowError as exc:
+            raise ValueError(f"observed_logprobs[{tid!r}] overflowed float64") from exc
+        if math.isnan(lp_f) or (math.isinf(lp_f) and lp_f > 0.0):
+            raise ValueError("observed_logprobs must not contain NaN or +inf (R3B-F07)")
+        logp_list.append(lp_f)
+        delta_list.append(require_finite_float(delta_bias[tid], f"delta_bias[{tid!r}]"))
+    logps = np.array(logp_list, dtype=np.float64)
+    deltas = np.array(delta_list, dtype=np.float64)
     m1 = float(np.max(logps))
     if math.isinf(m1) and m1 < 0.0:
         # All support tokens have zero base probability; zero shift preserves outside distribution cleanly
@@ -861,9 +892,10 @@ class StreamEpochLeaseFence:
         return len(self._leases)
 
     def control_plane_digest(self) -> str:
-        # Length-framed arbitrary-precision epoch + skills digest (overflow-free & collision-free, `W2-10-S05-F10`)
-        ep_bytes = str(self._current_epoch).encode("ascii")
-        prefix = b"jubilee:v9:cp:v3:" + struct.pack(">Q", len(ep_bytes)) + ep_bytes
+        # Binary length-framed arbitrary-precision epoch + skills digest (immune to 4,300-digit str() DoS)
+        ep_len = max(1, (self._current_epoch.bit_length() + 7) // 8)
+        ep_bytes = self._current_epoch.to_bytes(ep_len, "big")
+        prefix = b"jubilee:v9:cp:v4:" + struct.pack(">Q", len(ep_bytes)) + ep_bytes
         return _hash_length_framed_strings(prefix, sorted(self._active_skills))
 
     def open_stream(self, stream_id: str) -> Tuple[int, str]:
@@ -988,15 +1020,12 @@ def eval_to_prod_bayes_precision(*, tpr: float, fpr: float, prevalence: float) -
     Computed in exact rational arithmetic so extreme tiny rates (e.g. `tpr = prevalence = 1e-200, fpr = 0`)
     never underflow to `0.0` instead of `1.0`.
     """
-    for val, name in ((tpr, "tpr"), (fpr, "fpr"), (prevalence, "prevalence")):
-        if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, float, np.floating, np.integer)):
-            raise ValueError(f"{name} must be a finite real in [0, 1]")
-        if not math.isfinite(float(val)):
-            raise ValueError(f"{name} must be finite")
-    _require(0.0 <= float(tpr) <= 1.0 and 0.0 <= float(fpr) <= 1.0 and 0.0 <= float(prevalence) <= 1.0, "Rates must lie in [0, 1]")
-    tpr_q = Fraction(float(tpr))
-    fpr_q = Fraction(float(fpr))
-    pi_q = Fraction(float(prevalence))
+    tpr_f = require_finite_float(tpr, "tpr", min_value=0.0, max_value=1.0)
+    fpr_f = require_finite_float(fpr, "fpr", min_value=0.0, max_value=1.0)
+    pi_f = require_finite_float(prevalence, "prevalence", min_value=0.0, max_value=1.0)
+    tpr_q = Fraction(tpr_f)
+    fpr_q = Fraction(fpr_f)
+    pi_q = Fraction(pi_f)
     num_q = tpr_q * pi_q
     den_q = num_q + fpr_q * (Fraction(1, 1) - pi_q)
     return 0.0 if den_q <= 0 else float(num_q / den_q)
@@ -1024,11 +1053,28 @@ class EvalToProdAuditGate:
         tv_shift: float = 0.02,
         min_shifted_coverage: float = 0.90,
     ) -> EvalToProdAuditVerdict:
-        prec = eval_to_prod_bayes_precision(tpr=tpr, fpr=fpr, prevalence=prod_prevalence)
-        tv = float(tv_shift)
-        _require(0.0 <= tv <= 1.0 and 0.0 < nominal_alpha < 1.0, "Invalid tv_shift or nominal_alpha")
-        cov_lb = max(0.0, 1.0 - float(nominal_alpha) - tv)
-        ok = (prec >= float(min_prod_precision)) and (cov_lb >= float(min_shifted_coverage))
+        tpr_f = require_finite_float(tpr, "tpr", min_value=0.0, max_value=1.0)
+        fpr_f = require_finite_float(fpr, "fpr", min_value=0.0, max_value=1.0)
+        pi_f = require_finite_float(prod_prevalence, "prod_prevalence", min_value=0.0, max_value=1.0)
+        min_prec_f = require_finite_float(min_prod_precision, "min_prod_precision", min_value=0.0, max_value=1.0)
+        alpha_f = require_finite_float(nominal_alpha, "nominal_alpha", min_value=0.0, max_value=1.0, strict_min=True, strict_max=True)
+        tv = require_finite_float(tv_shift, "tv_shift", min_value=0.0, max_value=1.0)
+        min_cov_f = require_finite_float(min_shifted_coverage, "min_shifted_coverage", min_value=0.0, max_value=1.0)
+
+        tpr_q = Fraction(tpr_f)
+        fpr_q = Fraction(fpr_f)
+        pi_q = Fraction(pi_f)
+        num_q = tpr_q * pi_q
+        den_q = num_q + fpr_q * (Fraction(1, 1) - pi_q)
+        prec_q = Fraction(0, 1) if den_q <= 0 else (num_q / den_q)
+        prec = float(prec_q)
+
+        # Exact rational shifted coverage avoids float64 cancellation false-PASS (`1.0 - 1e-17 - 1e-17 == 1.0`)
+        cov_lb_q = max(Fraction(0, 1), Fraction(1, 1) - Fraction(alpha_f) - Fraction(tv))
+        cov_lb = float(cov_lb_q)
+        if cov_lb > 0.0 and Fraction(cov_lb) > cov_lb_q:
+            cov_lb = math.nextafter(cov_lb, 0.0)
+        ok = (prec_q >= Fraction(min_prec_f)) and (cov_lb_q >= Fraction(min_cov_f))
         return EvalToProdAuditVerdict(
             passed=bool(ok),
             prod_precision=float(prec),

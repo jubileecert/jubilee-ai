@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 import hashlib
 import math
+import sys
 import threading
 from typing import Deque, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -36,7 +37,7 @@ def _fraction_to_float_down(val: Fraction) -> float:
     try:
         f = float(val)
     except OverflowError:
-        return math.inf if val > 0 else -math.inf
+        return sys.float_info.max if val > 0 else -math.inf
     if not math.isfinite(f):
         return f
     if f == 0.0 and val < 0:

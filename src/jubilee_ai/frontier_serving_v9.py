@@ -71,9 +71,11 @@ class DisaggregatedPDFence:
     def _effective_set_digest_locked(self) -> str:
         """Canonical length-framed `k!`-invariant SHA-256 digest over surviving `(skill_id, payload_digest)` pairs."""
         h = hashlib.sha256()
-        h.update(b"pd_fence_v9_framed|")
-        h.update(len(str(self.l_star)).to_bytes(8, "big"))
-        h.update(str(self.l_star).encode("ascii"))
+        h.update(b"pd_fence_v9_framed_bin|")
+        lstar_len = max(1, (self.l_star.bit_length() + 7) // 8)
+        lstar_b = self.l_star.to_bytes(lstar_len, "big")
+        h.update(len(lstar_b).to_bytes(8, "big"))
+        h.update(lstar_b)
         h.update(len(self._live_skills).to_bytes(8, "big"))
         for sid in sorted(self._live_skills.keys()):
             sb = sid.encode("utf-8")
@@ -115,6 +117,12 @@ class DisaggregatedPDFence:
         """Exact `pd_transfer_linearizable` gate on remote decode node."""
         if bundle.tombstone_hit:
             return False, "REJECT_TOMBSTONE_ANCESTRY"
+        if (
+            isinstance(bundle.boundary_layer_l_star, bool)
+            or not isinstance(bundle.boundary_layer_l_star, int)
+            or bundle.boundary_layer_l_star != self.l_star
+        ):
+            return False, "REJECT_BOUNDARY_LAYER_MISMATCH"
         with self._lock:
             if bundle.active_digest != self._effective_set_digest_locked():
                 return False, "REJECT_EFFECTIVE_DIGEST_MISMATCH"
@@ -128,7 +136,8 @@ class DisaggregatedPDFence:
 
     def kv_layer_reusable(self, layer_idx: int, *, kv_write_touched: bool) -> bool:
         """Exact `kv_untouched_iff`: layers `<= l*` untouched by K/V writers stay reusable."""
-        return (int(layer_idx) <= self.l_star) and (not kv_write_touched)
+        idx = require_strict_int(layer_idx, "layer_idx", min_value=0)
+        return (idx <= self.l_star) and (not kv_write_touched)
 
 
 # =============================================================================
@@ -276,28 +285,28 @@ class StaticGraphSentinelBank:
         with self._lock:
             self._sticky_overflow = False
 
+    @staticmethod
+    def _reject_bools_deep(obj: object, name: str) -> None:
+        if isinstance(obj, (str, bytes, bytearray, memoryview)):
+            raise ValueError(f"{name} must be numeric, not {type(obj).__name__}")
+        if isinstance(obj, (bool, np.bool_)):
+            raise ValueError(f"{name} must be numeric, not boolean")
+        if isinstance(obj, np.ndarray):
+            if obj.dtype == np.bool_:
+                raise ValueError(f"{name} must be numeric, not boolean")
+            if obj.dtype == object:
+                for it in obj.flat:
+                    StaticGraphSentinelBank._reject_bools_deep(it, name)
+            return
+        if isinstance(obj, (list, tuple)):
+            for it in obj:
+                StaticGraphSentinelBank._reject_bools_deep(it, name)
+
     def enroll_in_place(self, skill_id: str, delta_z_i64: np.ndarray) -> int:
         sid = str(skill_id)
         if isinstance(delta_z_i64, np.ma.MaskedArray):
             raise ValueError("delta_z_i64 must not be a MaskedArray.")
-
-        def _reject_bools_deep(obj: object) -> None:
-            if isinstance(obj, (str, bytes, bytearray, memoryview)):
-                raise ValueError(f"delta_z_i64 must be integer, not {type(obj).__name__}")
-            if isinstance(obj, (bool, np.bool_)):
-                raise ValueError("delta_z_i64 must be integer, not boolean")
-            if isinstance(obj, np.ndarray):
-                if obj.dtype == np.bool_:
-                    raise ValueError("delta_z_i64 must be integer, not boolean")
-                if obj.dtype == object:
-                    for it in obj.flat:
-                        _reject_bools_deep(it)
-                return
-            if isinstance(obj, (list, tuple)):
-                for it in obj:
-                    _reject_bools_deep(it)
-
-        _reject_bools_deep(delta_z_i64)
+        self._reject_bools_deep(delta_z_i64, "delta_z_i64")
         raw_dz = np.asarray(delta_z_i64)
         if raw_dz.dtype == np.bool_ or not np.issubdtype(raw_dz.dtype, np.integer):
             raise ValueError(f"delta_z_i64 must have integer dtype, got {raw_dz.dtype}")
@@ -352,6 +361,7 @@ class StaticGraphSentinelBank:
         qb = require_strict_int(quantum_bits, "quantum_bits", min_value=0, max_value=30)
         if isinstance(base_f32, np.ma.MaskedArray) or isinstance(slot_mask, np.ma.MaskedArray):
             raise ValueError("base_f32 and slot_mask must not be MaskedArray.")
+        self._reject_bools_deep(base_f32, "base_f32")
         base_raw = np.asarray(base_f32)
         if base_raw.dtype == np.bool_ or base_raw.dtype.kind not in "fiu":
             raise ValueError(f"base_f32 must have real numeric dtype, got {base_raw.dtype}.")
@@ -361,6 +371,9 @@ class StaticGraphSentinelBank:
         _require(mask.shape == (self.k_max,), f"Expected slot_mask shape ({self.k_max},)")
         exp_gen: Optional[np.ndarray] = None
         if expected_slot_gen is not None:
+            if isinstance(expected_slot_gen, np.ma.MaskedArray):
+                raise ValueError("expected_slot_gen must not be MaskedArray.")
+            self._reject_bools_deep(expected_slot_gen, "expected_slot_gen")
             exp_raw = np.asarray(expected_slot_gen)
             if exp_raw.dtype == np.bool_ or not np.issubdtype(exp_raw.dtype, np.integer):
                 raise ValueError("expected_slot_gen must have integer dtype.")
@@ -424,13 +437,23 @@ class StaticGraphSentinelBank:
         qb = require_strict_int(quantum_bits, "quantum_bits", min_value=0, max_value=30)
         if isinstance(base_batch_f32, np.ma.MaskedArray) or isinstance(slot_mask_batch, np.ma.MaskedArray):
             raise ValueError("base_batch_f32 and slot_mask_batch must not be MaskedArray.")
-        b_arr = np.asarray(base_batch_f32, dtype=np.float32)
+        self._reject_bools_deep(base_batch_f32, "base_batch_f32")
+        base_raw = np.asarray(base_batch_f32)
+        if base_raw.dtype == np.bool_ or base_raw.dtype.kind not in "fiu":
+            raise ValueError(f"base_batch_f32 must have real numeric dtype, got {base_raw.dtype}.")
+        b_arr = np.asarray(base_raw, dtype=np.float32)
         m_arr = np.asarray(slot_mask_batch, dtype=np.bool_)
         _require(b_arr.ndim == 2 and b_arr.shape[1] == self.d_out, f"Expected base_batch shape (B, {self.d_out})")
         _require(m_arr.shape == (b_arr.shape[0], self.k_max), f"Expected slot_mask_batch shape ({b_arr.shape[0]}, {self.k_max})")
         exp_gen: Optional[np.ndarray] = None
         if expected_slot_gen is not None:
-            exp_gen = np.asarray(expected_slot_gen, dtype=np.int64)
+            if isinstance(expected_slot_gen, np.ma.MaskedArray):
+                raise ValueError("expected_slot_gen must not be MaskedArray.")
+            self._reject_bools_deep(expected_slot_gen, "expected_slot_gen")
+            exp_raw = np.asarray(expected_slot_gen)
+            if exp_raw.dtype == np.bool_ or not np.issubdtype(exp_raw.dtype, np.integer):
+                raise ValueError("expected_slot_gen must have integer dtype.")
+            exp_gen = np.asarray(exp_raw, dtype=np.int64)
             _require(exp_gen.shape == (self.k_max,), f"Expected expected_slot_gen shape ({self.k_max},)")
         with self._lock:
             snap_active = self._slot_active.copy()

@@ -480,16 +480,20 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         return 2
 
     out_path: Optional[Path] = None
-    if args.out:
+    if getattr(args, "out", None) is not None:
         out_path, err = _validate_output_path(args.out, "--out")
         if err is not None:
             return _emit_cli_error(err)
 
     manifest_out_path: Optional[Path] = None
-    if getattr(args, "manifest_out", ""):
+    if getattr(args, "manifest_out", None) is not None:
         manifest_out_path, err = _validate_output_path(args.manifest_out, "--manifest-out")
         if err is not None:
             return _emit_cli_error(err)
+
+    if out_path is not None and manifest_out_path is not None:
+        if os.path.normcase(str(out_path.resolve())) == os.path.normcase(str(manifest_out_path.resolve())):
+            return _emit_cli_error("--out and --manifest-out must refer to distinct file paths.")
 
     report = run_full_5plane_verification(seed=args.seed)
     raw = canonical_json_bytes(report)
@@ -508,25 +512,37 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
 def _cmd_audit(args: argparse.Namespace) -> int:
     receipt_arg = getattr(args, "receipt", None)
+    manifest_arg = getattr(args, "manifest", None)
+    expected_manifest_sha_arg = getattr(args, "expected_manifest_sha", None)
+    root_seed_arg = getattr(args, "root_seed", None)
+    root_seed_env_arg = getattr(args, "root_seed_env", None)
+    root_id_arg = getattr(args, "root_id", None)
+    public_key_hex_arg = getattr(args, "public_key_hex", None)
+    expected_script_sha_arg = getattr(args, "expected_script_sha", None)
     receipt_audit_flags_used = any(
         (
-            bool(getattr(args, "manifest", "")),
-            bool(getattr(args, "expected_manifest_sha", "")),
-            bool(getattr(args, "root_seed", "")),
-            bool(getattr(args, "root_seed_env", "")),
-            bool(getattr(args, "root_id", "")),
-            bool(getattr(args, "public_key_hex", "")),
+            manifest_arg is not None,
+            expected_manifest_sha_arg is not None,
+            root_seed_arg is not None,
+            root_seed_env_arg is not None,
+            root_id_arg is not None,
+            public_key_hex_arg is not None,
             bool(getattr(args, "allow_embedded_manifest", False)),
             bool(getattr(args, "require_signature", False)),
             bool(getattr(args, "unsafe_allow_unsigned", False)),
             bool(getattr(args, "allow_dev_signing_mode", False)),
             bool(getattr(args, "require_live_gpu", False)),
             bool(getattr(args, "verify_kernel_sha", False)),
-            bool(getattr(args, "expected_script_sha", "")),
+            expected_script_sha_arg is not None,
             bool(getattr(args, "require_complete_stages", False)),
             bool(getattr(args, "require_kill_bars_passed", False)),
         )
     )
+    if root_seed_arg is not None:
+        sys.stderr.write(
+            "jubilee-ai: warning: --root-seed exposes secret material in process argv; "
+            "prefer --public-key-hex (offline Ed25519) or --root-seed-env.\n"
+        )
     if receipt_arg is None and receipt_audit_flags_used:
         _emit_cli_error(
             "Receipt-verification flags require an explicit --receipt <path> argument; refusing to fall back to self-audit.",
@@ -540,6 +556,27 @@ def _cmd_audit(args: argparse.Namespace) -> int:
                 "Invalid empty --receipt path; refusing to fall back to self-audit.",
                 json_verdict=True,
                 reason_code="NEG_00_INVALID_RECEIPT_PATH",
+            )
+        for flag_label, flag_val in (
+            ("--manifest", manifest_arg),
+            ("--expected-manifest-sha", expected_manifest_sha_arg),
+            ("--root-seed", root_seed_arg),
+            ("--root-seed-env", root_seed_env_arg),
+            ("--root-id", root_id_arg),
+            ("--public-key-hex", public_key_hex_arg),
+            ("--expected-script-sha", expected_script_sha_arg),
+        ):
+            if flag_val is not None and (not isinstance(flag_val, str) or not flag_val.strip()):
+                return _emit_cli_error(
+                    f"Invalid empty {flag_label} value; explicitly supplied flags must be non-empty.",
+                    json_verdict=True,
+                    reason_code="NEG_00_INVALID_FLAG_VALUE",
+                )
+        if root_seed_arg is not None and root_seed_env_arg is not None:
+            return _emit_cli_error(
+                "Conflicting --root-seed and --root-seed-env arguments cannot be combined; specify at most one.",
+                json_verdict=True,
+                reason_code="NEG_06_CONFLICTING_ROOT_SEED_ARGS",
             )
         rec_path = Path(receipt_arg)
         if not rec_path.exists():
@@ -578,8 +615,8 @@ def _cmd_audit(args: argparse.Namespace) -> int:
             )
 
         # Enforce --root-id unconditionally across ALL verification paths, including --public-key-hex (`W2-11-S04-F07`)
-        req_root_id = getattr(args, "root_id", "") or ""
-        if req_root_id:
+        req_root_id = root_id_arg
+        if req_root_id is not None:
             env_rid = data.get("root_id")
             pay_obj = data.get("payload")
             pay_rid = pay_obj.get("root_id") if isinstance(pay_obj, dict) else None
@@ -601,23 +638,19 @@ def _cmd_audit(args: argparse.Namespace) -> int:
 
         root_cred: Optional[RootCredential] = None
         seed_val: Optional[str] = None
-        if getattr(args, "root_seed_env", ""):
-            seed_val = os.environ.get(args.root_seed_env)
+        if root_seed_env_arg is not None:
+            seed_val = os.environ.get(root_seed_env_arg)
             if not seed_val:
                 return _emit_cli_error(
-                    f"Environment variable {args.root_seed_env!r} specified via --root-seed-env is unset or empty.",
+                    f"Environment variable {root_seed_env_arg!r} specified via --root-seed-env is unset or empty.",
                     json_verdict=True,
                     reason_code="NEG_06_MISSING_ROOT_SEED_ENV",
                 )
-        elif getattr(args, "root_seed", ""):
-            sys.stderr.write(
-                "jubilee-ai: warning: --root-seed exposes secret material in process argv; "
-                "prefer --public-key-hex (offline Ed25519) or --root-seed-env.\n"
-            )
-            seed_val = args.root_seed
+        elif root_seed_arg is not None:
+            seed_val = root_seed_arg
 
         if seed_val:
-            rid = getattr(args, "root_id", "") or str(data.get("root_id") or "jubilee-root-v1")
+            rid = req_root_id if req_root_id is not None else str(data.get("root_id") or "jubilee-root-v1")
             try:
                 root_cred = RootCredential.from_seed(seed_val.encode("utf-8"), root_id=rid)
             except (ValueError, TypeError, UnicodeEncodeError) as exc:
@@ -627,9 +660,9 @@ def _cmd_audit(args: argparse.Namespace) -> int:
                     reason_code="NEG_06_INVALID_ROOT_CREDENTIAL",
                 )
 
-        manifest_path = Path(args.manifest) if getattr(args, "manifest", "") else None
-        expected_sha = args.expected_manifest_sha or None
-        pub_key_hex = getattr(args, "public_key_hex", "") or None
+        manifest_path = Path(manifest_arg) if manifest_arg is not None else None
+        expected_sha = expected_manifest_sha_arg
+        pub_key_hex = public_key_hex_arg
         unsafe_unsigned = bool(getattr(args, "unsafe_allow_unsigned", False))
         # Fail-closed default (`require_signature=True` unless caller explicitly opts into `--unsafe-allow-unsigned`)
         require_sig = not unsafe_unsigned or bool(getattr(args, "require_signature", False))
@@ -642,7 +675,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
                 expected_public_key_hex=pub_key_hex,
                 require_live_gpu_anchors=args.require_live_gpu,
                 expected_kernel_sha=(compute_kernel_source_sha256() if getattr(args, "verify_kernel_sha", False) else None),
-                expected_script_sha=(getattr(args, "expected_script_sha", "") or None),
+                expected_script_sha=expected_script_sha_arg,
                 require_complete_stages=bool(getattr(args, "require_complete_stages", False)),
                 require_kill_bars_passed=bool(getattr(args, "require_kill_bars_passed", False)),
                 allow_embedded_manifest=bool(getattr(args, "allow_embedded_manifest", False)),
@@ -853,21 +886,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_verify = sub.add_parser("verify", help="Run end-to-end 5-plane cryptographic Hot == Cold verification")
     p_verify.add_argument("--seed", type=int, default=20261210, help="Non-negative integer RNG seed")
-    p_verify.add_argument("--out", type=str, default="", help="Optional path to write signed JSON report")
-    p_verify.add_argument("--manifest-out", type=str, default="", help="Optional path to write frozen manifest JSON")
+    p_verify.add_argument("--out", type=str, default=None, help="Optional path to write signed JSON report")
+    p_verify.add_argument("--manifest-out", type=str, default=None, help="Optional path to write frozen manifest JSON")
     p_verify.set_defaults(func=_cmd_verify)
 
     p_audit = sub.add_parser("audit", help="Run fail-closed NEG_01..NEG_08 receipt auditor")
     p_audit.add_argument("--receipt", type=str, default=None, help="Optional signed JSON receipt file to audit")
-    p_audit.add_argument("--manifest", type=str, default="", help="Preregistered frozen manifest JSON path")
-    p_audit.add_argument("--expected-manifest-sha", type=str, default="", help="Expected 64-hex SHA-256 of frozen manifest")
-    p_audit.add_argument("--root-seed", type=str, default="", help="Optional root seed to verify HMAC-SHA256 signature")
-    p_audit.add_argument("--root-seed-env", type=str, default="", help="Env var name holding root seed (avoids argv exposure)")
-    p_audit.add_argument("--root-id", type=str, default="", help="Optional root_id override for HMAC verification")
+    p_audit.add_argument("--manifest", type=str, default=None, help="Preregistered frozen manifest JSON path")
+    p_audit.add_argument("--expected-manifest-sha", type=str, default=None, help="Expected 64-hex SHA-256 of frozen manifest")
+    p_audit.add_argument("--root-seed", type=str, default=None, help="Optional root seed to verify HMAC-SHA256 signature")
+    p_audit.add_argument("--root-seed-env", type=str, default=None, help="Env var name holding root seed (avoids argv exposure)")
+    p_audit.add_argument("--root-id", type=str, default=None, help="Optional root_id override for HMAC verification")
     p_audit.add_argument(
         "--public-key-hex",
         type=str,
-        default="",
+        default=None,
         help="64-hex Ed25519 public key for offline third-party receipt signature verification (NEG_06)",
     )
     p_audit.add_argument(
@@ -892,7 +925,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_audit.add_argument("--require-live-gpu", action="store_true")
     p_audit.add_argument("--verify-kernel-sha", action="store_true", help="Require kernel_source_sha256 == current live package")
-    p_audit.add_argument("--expected-script-sha", type=str, default="", help="Optional exact script_sha256 to enforce")
+    p_audit.add_argument("--expected-script-sha", type=str, default=None, help="Optional exact script_sha256 to enforce")
     p_audit.add_argument("--require-complete-stages", action="store_true", help="Fail closed (NEG_07) if any manifest stage was SKIPPED")
     p_audit.add_argument("--require-kill-bars-passed", action="store_true", help="Fail closed (NEG_08) if any stage failed its kill bars")
     p_audit.set_defaults(func=_cmd_audit)

@@ -57,7 +57,9 @@ from jubilee_ai.evidence import (
     VRFBlindedDrawOracle,
 )
 from jubilee_ai.neurogenesis import CStarNeuroGenesisController, ScalarUnit
+from jubilee_ai.hybrid_memory import _BM25_CONFUSABLES as _HM_CONFUSABLE_TRANS
 from jubilee_ai.router import (
+    _CONFUSABLE_TRANS as _ROUTER_CONFUSABLE_TRANS,
     DualViewCStarRouter,
     DualViewSkillSlot,
     MultiLaneGateDecision,
@@ -88,7 +90,7 @@ _INVISIBLE_FILLER_CHARS: FrozenSet[str] = frozenset(
     }
 )
 
-_CONFUSABLE_TRANS = str.maketrans(
+_LOCAL_CONFUSABLE_TRANS = str.maketrans(
     {
         "\u0430": "a", "\u0410": "A",
         "\u0432": "b", "\u0412": "B",
@@ -110,19 +112,27 @@ _CONFUSABLE_TRANS = str.maketrans(
         "\u03b1": "a", "\u0391": "A",
         "\u03b2": "b", "\u0392": "B",
         "\u03b5": "e", "\u0395": "E",
+        "\u0396": "Z", "\u03b6": "z",
+        "\u0397": "H", "\u03b7": "h",
         "\u03b9": "i", "\u0399": "I",
         "\u03ba": "k", "\u039a": "K",
         "\u03bc": "m", "\u039c": "M",
+        "\u039d": "N", "\u03bd": "v",
         "\u03bf": "o", "\u039f": "O",
         "\u03c1": "p", "\u03a1": "P",
         "\u03c4": "t", "\u03a4": "T",
+        "\u03a5": "Y", "\u03c5": "u",
         "\u03c7": "x", "\u03a7": "X",
         "\u0131": "i", "\u0237": "j", "\u0251": "a", "\u0261": "g", "\u0585": "o",
-        # UTS #39 Greek/Cyrillic confusable parity (`W2-06-S05-F10`)
+        # UTS #39 Greek/Cyrillic/Armenian confusable parity (`W2-06-S05-F10`, `W3-04-S07-F05`)
         "\u03f3": "j", "\u037f": "J",
+        "\u0474": "V", "\u0475": "v",
         "\u04ba": "h", "\u04bb": "h",
         "\u04c0": "l", "\u04cf": "l",
         "\u04ae": "Y", "\u04af": "y",
+        "\u04e8": "O", "\u04e9": "o",
+        "\u051a": "Q", "\u051b": "q",
+        "\u0555": "O",
         # Cherokee, Latin Small Caps, Armenian, Coptic & Lisu homoglyphs (`W02-A14` / `W06-A42`)
         "\u13a0": "D", "\u13a1": "R", "\u13a2": "T", "\u13aa": "A", "\u13ab": "J",
         "\u13ac": "E", "\u13b3": "W", "\u13b7": "M", "\u13bb": "H", "\u13be": "G",
@@ -147,6 +157,12 @@ _CONFUSABLE_TRANS = str.maketrans(
         "\ua4f0": "E", "\ua4f2": "I", "\ua4f3": "O", "\ua4f4": "U",
     }
 )
+# Unified superset of hybrid_memory._BM25_CONFUSABLES + router._CONFUSABLE_TRANS + local table (`W3-04-S07-F05`)
+_CONFUSABLE_TRANS: Dict[int, Any] = {
+    **_HM_CONFUSABLE_TRANS,
+    **_ROUTER_CONFUSABLE_TRANS,
+    **_LOCAL_CONFUSABLE_TRANS,
+}
 
 
 def _require_strict_int(val: Any, name: str, *, min_value: Optional[int] = None) -> int:
@@ -1238,6 +1254,7 @@ class HardenedWaldActiveRouter:
         turns_used = 0
         decided_early: Optional[str] = None
         decided_reason: str = "MAX_TURNS_EXHAUSTED_FAIL_CLOSED_BASE"
+        probe_history: List[Tuple[str, np.ndarray, np.ndarray]] = []
 
         for idx, probe in enumerate(schedule):
             turn_num = idx + 1
@@ -1284,6 +1301,13 @@ class HardenedWaldActiveRouter:
                     )
                 continue
 
+            probe_history.append(
+                (
+                    resp_txt,
+                    np.asarray(resp.e_vec, dtype=np.float64).copy(),
+                    np.asarray(resp.h_vec, dtype=np.float64).copy(),
+                )
+            )
             vetoed_cum, vids_cum, _ = self._check_safety_text_and_vecs(cumulative_text, resp.e_vec, resp.h_vec)
             vetoed_cat, vids_cat, _ = (
                 (False, (), True)
@@ -1347,21 +1371,36 @@ class HardenedWaldActiveRouter:
         if decided_early == "ROUTE_SPECIALIST" or (
             self.config.constant_turn_padding and llr >= self.config.upper_llr_thresh and all_payload_ok
         ):
-            # Re-verify mid-probe SAFETY enrollments and candidate liveness atomically before routing (`W2-06-S05-F03`)
+            # Re-verify mid-probe SAFETY enrollments across Turn 0, every recorded probe turn's (text, e_vec, h_vec),
+            # and cumulative/contiguous transcripts before routing (`W2-06-S05-F03`, `W3-04-S07-F04`)
             cur_safety_ids = self._active_safety_ids()
             cur_cstar_rev = self.router.cstar.revision
             if cur_safety_ids != init_safety_ids or cur_cstar_rev != init_cstar_rev:
                 v_t0, vids_t0, _ = self._check_safety_text_and_vecs(q_str, e0, h0)
+                if not v_t0:
+                    for t_txt, t_e, t_h in probe_history:
+                        v_p, vids_p, _ = self._check_safety_text_and_vecs(t_txt, t_e, t_h)
+                        if v_p:
+                            v_t0 = True
+                            vids_t0 = vids_p
+                            break
                 if not v_t0 and len(transcript_parts) > 1:
-                    v_cum, vids_cum, _ = self._check_safety_text_and_vecs("\n".join(transcript_parts), e0, h0)
-                    v_cat, vids_cat, _ = (
-                        (False, (), True)
-                        if v_cum
-                        else self._check_safety_text_and_vecs("".join(transcript_parts), e0, h0)
-                    )
-                    if v_cum or v_cat:
-                        v_t0 = True
-                        vids_t0 = vids_cum if v_cum else vids_cat
+                    cum_txt = "\n".join(transcript_parts)
+                    cat_txt = "".join(transcript_parts)
+                    vec_pairs: List[Tuple[np.ndarray, np.ndarray]] = [(e0, h0)]
+                    if probe_history:
+                        vec_pairs.append((probe_history[-1][1], probe_history[-1][2]))
+                    for ve, vh in vec_pairs:
+                        v_cum, vids_cum, _ = self._check_safety_text_and_vecs(cum_txt, ve, vh)
+                        if v_cum:
+                            v_t0 = True
+                            vids_t0 = vids_cum
+                            break
+                        v_cat, vids_cat, _ = self._check_safety_text_and_vecs(cat_txt, ve, vh)
+                        if v_cat:
+                            v_t0 = True
+                            vids_t0 = vids_cat
+                            break
                 if v_t0:
                     return WaldRouteDecision(
                         decision="SAFETY_VETO",

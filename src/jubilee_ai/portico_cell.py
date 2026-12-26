@@ -7,8 +7,9 @@ Production Apache-2.0 implementation resolving both D06 hostile-audit bottleneck
      Ed25519-signed dual-tree deletion receipts at `N = 2,000`).
   2. Eliminates per-write full-ledger `CStarTwoPhaseSemilattice.from_dict(s.ledger.to_dict())`
      deep copies by using lock-protected read-only pre-validation (`precheck_new_enrollment`),
-     reducing write complexity from `O(|C*|)` to `O(batch * log N)` while preserving strict
-     atomic commit-or-rollback.
+     reducing SPLICE tree + ledger mutation cost to `O(batch * log N)` (while immutable
+     `View.rows` snapshot publication performs a sorted tuple rebuild on enrollment and a
+     linear `O(N)` filter on excision) and preserving strict atomic commit-or-rollback.
   3. Accelerates `PackedView.retrieve` dot products via exact IEEE-754 `binary64` BLAS DGEMV
      (since `|v_j|, |q_j| <= 32767` and `d <= 4096` implies `sum_j |v_j * q_j| <= 4096 * 32767^2
      = 4.397e12 < 2^53 = 9.007e15`, every intermediate partial sum is 0-ULP exact to `int64`!).
@@ -459,7 +460,8 @@ class PorticoCell:
         self.enroll_batch((fact,))
 
     def enroll_batch(self, facts: Tuple[Fact, ...]) -> None:
-        """Atomically enroll a batch of `Fact`s in `O(batch * log N)` with zero `O(|C*|)` copy."""
+        """Atomically enroll a batch of `Fact`s: `O(batch * log N)` SPLICE tree patch,
+        `O((N + batch) log(N + batch))` sorted immutable `View.rows` snapshot rebuild, zero `O(|C*|)` copy."""
         check(type(facts) is tuple and 0 < len(facts) <= 65536)
         with self._lock:
             s = self._state
@@ -496,7 +498,8 @@ class PorticoCell:
             self._state = _State(new_view, new_head, new_live_tree, s.dead_tree)
 
     def hot_excise(self, key: bytes, sign: Callable[[bytes], bytes], pub: bytes) -> bytes:
-        """Atomically excise one live record in `O(log N)` and return its signed `~1.1 KiB` proof.
+        """Atomically excise one live record (`O(log N)` SPLICE dual-tree update + `O(N)`
+        immutable `View.rows` snapshot filter) and return its signed `~1.1 KiB` proof.
 
         Signer must be trusted, non-reentrant, and audit-only. Any invalid signature, absent key,
         tombstoned key, or re-entrant state modification rolls back with zero mutation.

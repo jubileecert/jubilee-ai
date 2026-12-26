@@ -14,6 +14,7 @@ Zero `assert` statements (`python -O` safe) and 100% pure-NumPy + stdlib at impo
 """
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -397,17 +398,25 @@ def exact_block_bill_bytes(
     for bi in range(n_blocks):
         sz = min(BLOCK, width - bi * BLOCK)
         total += 1 + 8 * lanes * sz + 2 * ((sz + 7) // 8)
+    seen_blocks: set[int] = set()
     for idx_r, entry in enumerate(replay_blocks_shifts):
         if isinstance(entry, tuple) and len(entry) == 2:
-            bi_r, sh_i = int(entry[0]), int(entry[1])
+            raw_bi, raw_sh = entry
+            if type(raw_bi) is not int or type(raw_sh) is not int:
+                raise ValueError(f"Invalid replay block entry {entry!r}: block index and shift must be strict int")
+            bi_r, sh_i = raw_bi, raw_sh
             if not (0 <= bi_r < n_blocks) or sh_i < 0:
                 raise ValueError(f"Invalid replay block entry {entry!r} for n_blocks={n_blocks}")
-            blk_sz = min(BLOCK, width - bi_r * BLOCK)
         else:
-            sh_i = int(entry)
-            if sh_i < 0 or idx_r >= n_blocks:
+            if type(entry) is not int:
+                raise ValueError(f"Invalid positional replay shift {entry!r} at index {idx_r}: must be strict int")
+            bi_r, sh_i = idx_r, entry
+            if sh_i < 0 or bi_r >= n_blocks:
                 raise ValueError(f"Invalid positional replay shift {entry!r} at index {idx_r} for n_blocks={n_blocks}")
-            blk_sz = min(BLOCK, width - idx_r * BLOCK)
+        if bi_r in seen_blocks:
+            raise ValueError(f"Duplicate replay block index {bi_r} in replay_blocks_shifts")
+        seen_blocks.add(bi_r)
+        blk_sz = min(BLOCK, width - bi_r * BLOCK)
         total += 8 * ((sh_i + 49) // 48) * max(0, blk_sz)
     return total
 
@@ -957,11 +966,15 @@ def mw_e5_hierarchical_merge_np(
     one single final IEEE-754 binary32 RNE rounding), avoiding double-rounding errors that
     occur when feeding rounded local `MW-E5` outputs as hierarchical partials!
     """
+    if isinstance(local_groups, np.ma.MaskedArray):
+        raise ValueError("mw_e5_hierarchical_merge_np forbids MaskedArray inputs.")
     if not local_groups:
         raise ValueError("mw_e5_hierarchical_merge_np requires at least one group.")
     all_leaves: List[np.ndarray] = []
     ref_shape: Optional[Tuple[int, ...]] = None
     for g_idx, grp in enumerate(local_groups):
+        if isinstance(grp, np.ma.MaskedArray):
+            raise ValueError(f"Group {g_idx} must not be a MaskedArray.")
         if isinstance(grp, np.ndarray):
             if grp.dtype != np.float32 or grp.ndim < 2:
                 raise ValueError(f"Group {g_idx} must be float32 array of shape [K_g, ...].")
@@ -1042,7 +1055,7 @@ def mw_e5_single_int64_frontier_reduce(
             f"Format {fmt!r} (minimax wire width={bits} bits) exceeds single signed int64 (>63b); "
             "use multi-limb MW-E5."
         )
-    def _reject_bools_deep(obj: Any) -> None:
+    def _reject_bools_deep(obj: Any, _seen: Optional[set[int]] = None) -> None:
         if isinstance(obj, (str, bytes, bytearray, memoryview)):
             raise ValueError(f"Shards must be numeric, not {type(obj).__name__}.")
         if isinstance(obj, np.ma.MaskedArray):
@@ -1053,12 +1066,28 @@ def mw_e5_single_int64_frontier_reduce(
             if obj.dtype == np.bool_ or obj.dtype.kind not in ("f", "i", "u", "O"):
                 raise ValueError(f"Shards must have real numeric dtype, got {obj.dtype}.")
             if obj.dtype == object:
-                for it in obj.flat:
-                    _reject_bools_deep(it)
+                seen = _seen if _seen is not None else set()
+                oid = id(obj)
+                if oid in seen:
+                    raise ValueError("Shards contains a cyclic object array.")
+                seen.add(oid)
+                try:
+                    for it in obj.flat:
+                        _reject_bools_deep(it, seen)
+                finally:
+                    seen.discard(oid)
             return
-        if isinstance(obj, (list, tuple)):
-            for it in obj:
-                _reject_bools_deep(it)
+        if isinstance(obj, (list, tuple, deque, Sequence)):
+            seen = _seen if _seen is not None else set()
+            oid = id(obj)
+            if oid in seen:
+                raise ValueError("Shards contains a cyclic container.")
+            seen.add(oid)
+            try:
+                for it in obj:
+                    _reject_bools_deep(it, seen)
+            finally:
+                seen.discard(oid)
 
     _reject_bools_deep(shards)
     raw_arr = np.asarray(shards)

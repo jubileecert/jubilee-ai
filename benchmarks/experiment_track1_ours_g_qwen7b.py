@@ -610,6 +610,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     }
     print(json.dumps(summary, indent=2, sort_keys=True))
 
+    if args.dry_run_abstain:
+        # Offline dry-run receipts intentionally carry an ABSTAIN epistemic_tag, so the
+        # production auditors MUST fail closed on NEG_02 (`REJECT_ABSTAIN`), while all
+        # offline manifest, positive-control, Hot==Cold, NVML-abstain, and Ed25519/HMAC
+        # integrity checks (`NEG_01`, `NEG_03`, `NEG_04`, `NEG_05`, `NEG_06`) MUST pass.
+        checks = env_audit["checks"]
+        ok_dry = (
+            raw_audit["verdict"] == "REJECT_ABSTAIN"
+            and env_audit["verdict"] == "REJECT_ABSTAIN"
+            and checks.get("NEG_01_manifest_sha_integrity") is True
+            and checks.get("NEG_02_environment_and_kernel_anchors") is False
+            and checks.get("NEG_03_positive_controls_failed") is True
+            and checks.get("NEG_04_hot_cold_byte_hash_exact") is True
+            and checks.get("NEG_05_nvml_energy_anchor_integrity") is True
+            and checks.get("NEG_06_envelope_digest_and_signature") is True
+            and env_audit.get("ed25519_verified") is True
+            and env_audit.get("hmac_verified") is True
+        )
+        return 0 if ok_dry else 1
+
     if raw_audit["verdict"] != "ACCEPT" or env_audit["verdict"] != "ACCEPT":
         return 1
     return 0

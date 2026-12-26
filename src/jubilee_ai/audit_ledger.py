@@ -1607,7 +1607,7 @@ class AtomicWALStore:
         fail_closed_on_missing_anchor: Optional[bool] = None,
     ) -> None:
         raw_path = Path(work_dir)
-        self.work_dir = Path(_canonical_dir_key(raw_path)) if os.name == "nt" else raw_path.resolve()
+        self.work_dir = Path(_canonical_dir_key(raw_path))
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.state_path = self.work_dir / "state.bin"
         self.state_tmp = self.work_dir / "state.tmp"
@@ -1848,13 +1848,16 @@ class AtomicWALStore:
                     and st_delta.st_ino == c_ino
                     and st_delta.st_size >= c_size
                     and int(st_delta.st_mtime_ns) == c_mtime_ns
-                    and int(st_delta.st_ctime_ns) == c_ctime_ns
                     and c_off + c_len == c_size
                 ):
-                    head_bytes = self._read_slice_safe(self.delta_path, 0, max_bytes=max(64, c_size))[:64]
-                    tail_bytes = self._read_slice_safe(self.delta_path, c_off)
+                    fst_chk, head_bytes, tail_bytes = self._read_head_tail_and_fstat_safe(self.delta_path, c_off)
                     if (
-                        sha256_bytes(head_bytes) == c_head64_sha
+                        fst_chk.st_dev == c_dev
+                        and fst_chk.st_ino == c_ino
+                        and fst_chk.st_size >= c_size
+                        and int(fst_chk.st_mtime_ns) == c_mtime_ns
+                        and int(fst_chk.st_ctime_ns) == c_ctime_ns
+                        and sha256_bytes(head_bytes) == c_head64_sha
                         and len(tail_bytes) >= c_len
                         and sha256_bytes(tail_bytes[:c_len]) == c_sha
                     ):
@@ -2522,6 +2525,64 @@ class AtomicWALStore:
         return _verify_safe_local_file_path(path, must_exist=must_exist)
 
     @classmethod
+    def _read_head_tail_and_fstat_safe(
+        cls,
+        path: Path,
+        tail_offset: int,
+        *,
+        max_bytes: int = 256 * 1024 * 1024,
+    ) -> Tuple[os.stat_result, bytes, bytes]:
+        """Read `os.fstat(fd)`, first 64 head bytes, and tail slice starting at `tail_offset` in one descriptor.
+
+        Comparing `os.fstat().st_ctime_ns` consistently against the `os.fstat(fd).st_ctime_ns` captured
+        on write preserves Windows NTFS ChangeTime detection (under in-place write + `os.utime`) without
+        suffering permanent CreationTime-vs-ChangeTime cache misses (`W3-04-S03-F04`).
+        """
+        off = _require_strict_int(tail_offset, "tail_offset", min_value=0)
+        delay = 0.0005
+        for attempt in range(25):
+            try:
+                st = cls._verify_safe_local_file(path, must_exist=True)
+                if st is not None and st.st_size > max_bytes:
+                    raise ValueError(f"WAL_FILE_TOO_LARGE: {path.name!r} exceeds max_bytes ({st.st_size} > {max_bytes}).")
+                with open(path, "rb") as f:
+                    fst = os.fstat(f.fileno())
+                    if not stat.S_ISREG(fst.st_mode) or fst.st_nlink > 1:
+                        raise ValueError(
+                            f"UNSAFE_WAL_FILE: {path.name!r} is non-regular or hardlinked (nlink={fst.st_nlink})."
+                        )
+                    if fst.st_size > max_bytes:
+                        raise ValueError(
+                            f"WAL_FILE_TOO_LARGE: {path.name!r} exceeds max_bytes ({fst.st_size} > {max_bytes})."
+                        )
+                    head_bytes = f.read(64)
+                    if off >= fst.st_size:
+                        tail_bytes = b""
+                    else:
+                        f.seek(off)
+                        rem_cap = max_bytes - off + 1
+                        chunks: List[bytes] = []
+                        total_read = 0
+                        read_step = min(max(int(fst.st_size - off) + 1, 4096), 1024 * 1024)
+                        while True:
+                            rem = rem_cap - total_read
+                            chunk = f.read(min(read_step, rem))
+                            if not chunk:
+                                break
+                            total_read += len(chunk)
+                            if off + total_read > max_bytes:
+                                raise ValueError(f"WAL_FILE_TOO_LARGE: {path.name!r} exceeded max_bytes during read.")
+                            chunks.append(chunk)
+                            read_step = 1024 * 1024
+                        tail_bytes = chunks[0] if len(chunks) == 1 else (b"".join(chunks) if chunks else b"")
+                return fst, head_bytes, tail_bytes
+            except PermissionError:
+                if os.name != "nt" or attempt == 24:
+                    raise
+                time.sleep(delay)
+        raise RuntimeError(f"Failed to read WAL head/tail from {path.name!r}.")
+
+    @classmethod
     def _read_slice_safe(cls, path: Path, offset: int, *, max_bytes: int = 256 * 1024 * 1024) -> bytes:
         """Read bytes starting at `offset` with symlink/hardlink & size guards (`O(1)` tail verify)."""
         off = _require_strict_int(offset, "offset", min_value=0)
@@ -2675,7 +2736,7 @@ class AtomicWALStore:
                 hwm_snap_ep, hwm_commit_ep, hwm_tip = hwm_anchor
                 if dec[0] < hwm_snap_ep:
                     return True
-                if self.root_credential is not None and dec[0] > hwm_commit_ep:
+                if (self.root_credential is not None or self.external_anchor is not None) and dec[0] > hwm_commit_ep:
                     return True
                 if (
                     hwm_commit_ep == hwm_snap_ep
@@ -2714,7 +2775,7 @@ class AtomicWALStore:
                 hwm_snap_ep, hwm_commit_ep, hwm_tip = hwm_anchor
                 if dec[0] < hwm_snap_ep:
                     return None
-                if self.root_credential is not None and dec[0] > hwm_commit_ep:
+                if (self.root_credential is not None or self.external_anchor is not None) and dec[0] > hwm_commit_ep:
                     return None
                 if (
                     hwm_commit_ep == hwm_snap_ep
@@ -2835,7 +2896,11 @@ class AtomicWALStore:
                     raise ValueError(
                         f"ANTI_ROLLBACK_VIOLATION: on-disk state.bin epoch {cur_epoch} < HWM snapshot epoch {hwm_anchor[0]}."
                     )
-                if self.root_credential is not None and hwm_anchor is not None and cur_epoch > hwm_anchor[1]:
+                if (
+                    (self.root_credential is not None or self.external_anchor is not None)
+                    and hwm_anchor is not None
+                    and cur_epoch > hwm_anchor[1]
+                ):
                     raise ValueError(
                         f"CORRUPTED_STATE_ON_DISK: on-disk state.bin epoch {cur_epoch} > HWM commit epoch {hwm_anchor[1]}."
                     )

@@ -200,19 +200,30 @@ class DeepMicroColumnPacket:
         return out[0] if single else out
 
     def canonical_bytes(self) -> bytes:
-        """Canonical little-endian byte digest independent of enrollment order."""
+        """Canonical length- and shape-framed little-endian byte digest independent of enrollment order."""
         h = hashlib.sha256()
+        h.update(b"deep_micro_col_v2:")
         cid_b = self.column_id.encode("utf-8")
-        ep_b = str(self.epoch_pin).encode("ascii")
-        h.update(struct.pack(">QQ", len(cid_b), len(ep_b)))
+        ep_len = max(1, (self.epoch_pin.bit_length() + 7) // 8)
+        ep_b = self.epoch_pin.to_bytes(ep_len, "big")
+        gc = np.where(self.gate_center == 0.0, 0.0, self.gate_center).astype("<f8", copy=False)
+        h.update(struct.pack(">QQQQ", len(cid_b), len(ep_b), int(gc.shape[0]), len(self.layer_weights)))
         h.update(cid_b)
         h.update(ep_b)
-        gc = np.where(self.gate_center == 0.0, 0.0, self.gate_center).astype("<f8", copy=False)
         h.update(gc.tobytes())
         h.update(struct.pack("<d", canonical_signed_zero(float(self.gate_radius))))
         for w_mat, b_vec in self.layer_weights:
+            h.update(struct.pack(">QQQ", int(w_mat.shape[0]), int(w_mat.shape[1]), int(b_vec.shape[0])))
             h.update(np.where(w_mat == 0.0, 0.0, w_mat).astype("<f8", copy=False).tobytes())
             h.update(np.where(b_vec == 0.0, 0.0, b_vec).astype("<f8", copy=False).tobytes())
+        h.update(
+            struct.pack(
+                ">QQQ",
+                int(self.output_weight.shape[0]),
+                int(self.output_weight.shape[1]),
+                int(self.output_bias.shape[0]),
+            )
+        )
         h.update(np.where(self.output_weight == 0.0, 0.0, self.output_weight).astype("<f8", copy=False).tobytes())
         h.update(np.where(self.output_bias == 0.0, 0.0, self.output_bias).astype("<f8", copy=False).tobytes())
         return h.digest()
@@ -272,7 +283,12 @@ class RevocableDeepMicroColumnBank:
         with self._lock:
             snap = [(cid, self._live[cid]) for cid in sorted(self._live.keys())]
         h = hashlib.sha256()
-        h.update(f"v7_deep_col_bank_v1|ep={self.epoch_pin}|od={self.out_dim}".encode("utf-8"))
+        h.update(b"v7_deep_col_bank_v2:")
+        ep_b = self.epoch_pin.to_bytes(max(1, (self.epoch_pin.bit_length() + 7) // 8), "big")
+        qs_b = self.quantum_scale.to_bytes(max(1, (self.quantum_scale.bit_length() + 7) // 8), "big")
+        h.update(struct.pack(">QQQQ", len(ep_b), self.out_dim, len(qs_b), len(snap)))
+        h.update(ep_b)
+        h.update(qs_b)
         for _cid, pkt in snap:
             h.update(pkt.canonical_bytes())
         return h.hexdigest()

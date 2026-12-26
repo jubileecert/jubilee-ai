@@ -283,7 +283,7 @@ def calibrate_analytic_gaussian_mu(epsilon: float, delta: float, *, iters: int =
     if eps == 0.0:
         hi = max(1e-300, min(1e4, d * math.sqrt(2.0 * math.pi) * 2.0))
     else:
-        hi = max(1.0, math.sqrt(2.0 * eps))
+        hi = max(1.0, math.sqrt(2.0) * math.sqrt(eps))
     while _dec_analytic_gaussian_delta_upper(hi, eps) <= d_q:
         lo = hi
         if hi >= 0.5 * max_f64:
@@ -702,7 +702,7 @@ class ReversibleDPSufficientStatBank:
         if tid in self._tombstones or tid in self._tenants:
             return False
         g_int, m_int = self._project_and_clip_tenant(X, y)
-        dep = ClippedTenantDeposit(tenant_id=tid, gram_int=g_int, moment_int=m_int, count=int(X.shape[0]))
+        dep = ClippedTenantDeposit(tenant_id=tid, gram_int=g_int, moment_int=m_int, count=int(np.asarray(X).shape[0]))
         self._tenants[tid] = dep
         self._tenant_mu_sq_spent.setdefault(tid, 0.0)
         self._tenant_mu_sq_spent_q.setdefault(tid, Fraction(0, 1))
@@ -852,11 +852,19 @@ class ReversibleDPSufficientStatBank:
             staged_gram = self._gram_sum
             staged_moment = self._moment_sum
 
-        inv_s2 = 1.0 / float(self.feature_scale * self.feature_scale)
-        inv_s = 1.0 / float(self.feature_scale)
-        with np.errstate(over="ignore", invalid="ignore"):
-            g_clean = staged_gram.astype(np.float64) * inv_s2
-            m_clean = staged_moment.astype(np.float64) * inv_s
+        s_int = int(self.feature_scale)
+        s2_int = s_int * s_int
+        try:
+            g_clean = np.array(
+                [[float(Fraction(int(v), s2_int)) for v in row] for row in staged_gram.tolist()],
+                dtype=np.float64,
+            )
+            m_clean = np.array(
+                [[float(Fraction(int(v), s_int)) for v in row] for row in staged_moment.tolist()],
+                dtype=np.float64,
+            )
+        except OverflowError as exc:
+            raise ValueError("Ledger sufficient statistics are not representable in float64.") from exc
         if not (np.all(np.isfinite(g_clean)) and np.all(np.isfinite(m_clean))):
             raise ValueError("Ledger sufficient statistics are not representable in float64.")
 

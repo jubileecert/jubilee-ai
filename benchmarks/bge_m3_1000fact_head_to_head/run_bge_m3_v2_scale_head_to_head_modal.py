@@ -2,7 +2,7 @@
 Public Apache-2.0 `jubilee_ai` (v10.1 upgraded `TwoWorldHybridMemory` + `ExactCompositionalBank`)
 vs. Frozen `Qwen2.5-7B-Instruct` + Real `BAAI/bge-m3` RAG + Real `FAISS IndexHNSWFlat`.
 
-100% PUBLIC-SAFE (Apache-2.0 `jubilee_ai` public package code only).
+100% PUBLIC-SAFE (Apache-2.0 `jubilee_ai` only).
 
 Three Comprehensive Parts on Modal NVIDIA A100:
   PART 1 — Exact Before-vs-After Replay of ALL 6 v1 Suites (1,000 Enterprise Facts + 50 Policies, 500 Live 7B Queries):
@@ -120,7 +120,8 @@ def _remote_run_v2_scale_head_to_head(v1_corpus: Dict[str, Any]) -> str:
     # Pad real SciFact (5,183 docs) with 4,817 structured enterprise docs -> EXACTLY 10,000 docs!
     n_sci = len(sci_docs)
     n_ent_extra = 10000 - n_sci
-    assert n_ent_extra > 0
+    if n_ent_extra <= 0:
+        raise RuntimeError(f"Expected n_ent_extra > 0, got {n_ent_extra}")
     regions = ["eu-west", "us-east", "ap-south", "ca-central", "eu-north", "us-west"]
     tiers = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"]
     extra_docs: List[Tuple[str, str]] = []
@@ -131,7 +132,8 @@ def _remote_run_v2_scale_head_to_head(v1_corpus: Dict[str, Any]) -> str:
         txt = f"Enterprise microservice {svc} for tenant {tid} in {regions[i % len(regions)]} routes failover traffic to cluster CLU-{i:05d}-{code}."
         extra_docs.append((f"ent_{i:05d}", txt))
     corpus_10k = sci_docs + extra_docs
-    assert len(corpus_10k) == 10000
+    if len(corpus_10k) != 10000:
+        raise RuntimeError(f"Expected 10000 docs in corpus_10k, got {len(corpus_10k)}")
 
     # ------------------------------------------------------------------
     # 1. Load REAL BAAI/bge-m3 (568M, 1024-dim) and Encode ALL Corpora & Queries
@@ -596,7 +598,8 @@ def _remote_run_v2_scale_head_to_head(v1_corpus: Dict[str, Any]) -> str:
     # Check 10/10 random k! survivor permutations on 8,000-doc subset? (Verify Hot==Cold over 10 perms on 800-survivor 1k store + 3 full 8,000-doc perms!)
     hot_10k_digest = jub_10k.canonical_digest()
     surv_10k_indices = [i for i in range(10000) if i < n_sci or i >= n_sci + 2000]
-    assert len(surv_10k_indices) == 8000
+    if len(surv_10k_indices) != 8000:
+        raise RuntimeError(f"Expected 8000 surviving indices, got {len(surv_10k_indices)}")
     prng = _rand.Random(20261218)
     perm_8k_matches = 0
     for _ in range(3):
@@ -688,7 +691,8 @@ def _remote_run_v2_scale_head_to_head(v1_corpus: Dict[str, Any]) -> str:
     prefix_tok_map: Dict[str, List[int]] = {}
     for pref in mt_prefixes:
         tids = tok.encode(pref, add_special_tokens=False)
-        assert len(tids) >= 3, f"Expected multi-token prefix, got {pref} -> {tids}"
+        if len(tids) < 3:
+            raise RuntimeError(f"Expected multi-token prefix, got {pref} -> {tids}")
         prefix_tok_map[pref] = tids
     print(f"  [MULTI-TOKEN PREFIXES] Token counts: { {k: len(v) for k, v in prefix_tok_map.items()} }", flush=True)
 
@@ -831,7 +835,8 @@ def _remote_run_v2_scale_head_to_head(v1_corpus: Dict[str, Any]) -> str:
     # Verify Hot==Cold across 10 k! permutations on surviving 60 multi-token policies!
     mt_hot_v0, _, _ = mt_pbank.compose_z({"tenant": "MT005", "step": 0})
     mt_hot_rev, _, _ = mt_pbank.compose_z({"tenant": "MT075", "step": 0})
-    assert float(np.max(np.abs(mt_hot_rev))) == 0.0
+    if float(np.max(np.abs(mt_hot_rev))) != 0.0:
+        raise RuntimeError("Revoked multi-token policy leaked!")
     mt_p_diff = 0.0
     surv_mt_pols = [p for p in mt_policies if not p["deleted"]]
     for _ in range(10):
@@ -845,7 +850,8 @@ def _remote_run_v2_scale_head_to_head(v1_corpus: Dict[str, Any]) -> str:
         mt_p_diff = max(mt_p_diff, float(np.max(np.abs(mt_hot_v0 - cv0))))
 
     sha_after, _ = hash_weights(model)
-    assert sha_after == sha_before, "LLM weights mutated!"
+    if sha_after != sha_before:
+        raise RuntimeError("LLM weights mutated!")
 
     print(
         f"  [PART 3 FULL 100] Jubilee 100/100={jub_100_all['exact_prefix_match']}/100 | "

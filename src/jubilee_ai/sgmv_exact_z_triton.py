@@ -25,7 +25,8 @@ Pure-NumPy + stdlib at import time (lazy `torch` and `triton` imports; zero `ass
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
+from collections.abc import Sequence as AbcSequence
 from dataclasses import dataclass
 from enum import Enum
 from fractions import Fraction
@@ -35,7 +36,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 
 import numpy as np
 
-from ._guards import require_strict_int
+from ._guards import require_finite_float, require_strict_int
 
 _MAX_SAFE_I64: int = (1 << 62) - 1
 _INT64_MIN: int = -(1 << 63)
@@ -89,7 +90,7 @@ def _validate_quantum_bits(quantum_bits: int) -> int:
     return require_strict_int(quantum_bits, "quantum_bits", min_value=0, max_value=60)
 
 
-def _reject_nested_bool_input(obj: object, name: str = "z_i64") -> None:
+def _reject_nested_bool_input(obj: object, name: str = "z_i64", _seen: Optional[set[int]] = None) -> None:
     if isinstance(obj, (str, bytes, bytearray, memoryview)):
         raise ValueError(f"{name} must be integer, not {type(obj).__name__}.")
     if isinstance(obj, np.ma.MaskedArray):
@@ -98,14 +99,30 @@ def _reject_nested_bool_input(obj: object, name: str = "z_i64") -> None:
         if obj.dtype == np.bool_:
             raise ValueError(f"{name} must be integer, not boolean.")
         if obj.dtype == object:
-            for item in obj.flat:
-                _reject_nested_bool_input(item, name)
+            seen = _seen if _seen is not None else set()
+            oid = id(obj)
+            if oid in seen:
+                raise ValueError(f"{name} contains a cyclic object array.")
+            seen.add(oid)
+            try:
+                for item in obj.flat:
+                    _reject_nested_bool_input(item, name, seen)
+            finally:
+                seen.discard(oid)
         return
     if isinstance(obj, (bool, np.bool_, Enum)):
         raise ValueError(f"{name} must be integer, not {type(obj).__name__}.")
-    if isinstance(obj, (list, tuple)):
-        for item in obj:
-            _reject_nested_bool_input(item, name)
+    if isinstance(obj, (list, tuple, deque, AbcSequence)):
+        seen = _seen if _seen is not None else set()
+        oid = id(obj)
+        if oid in seen:
+            raise ValueError(f"{name} contains a cyclic container.")
+        seen.add(oid)
+        try:
+            for item in obj:
+                _reject_nested_bool_input(item, name, seen)
+        finally:
+            seen.discard(oid)
 
 
 def _coerce_exact_z_i64_np(z_i64: np.ndarray) -> Tuple[np.ndarray, Tuple[int, ...]]:
@@ -615,7 +632,7 @@ def _decode_exact_z_torch_bitwise_fallback(
         min_code16 = 0x7BFF if min_exp16_val >= 31 else ((min_exp16_val & 0x1F) << 10)
         min_bits16 = torch.full_like(bits_i16, -32768 + min_code16)
         bits_i16 = torch.where(is_min, min_bits16, bits_i16)
-        zero_mask16 = (is_zero | (mag_bits == 0)) if canonical_pos_zero else is_zero
+        zero_mask16 = (is_zero | ((~is_min) & (mag_bits == 0))) if canonical_pos_zero else is_zero
         bits_i16 = torch.where(zero_mask16, torch.zeros_like(bits_i16), bits_i16)
         return bits_i16.view(torch.float16).reshape(orig_shape)
 
@@ -827,9 +844,13 @@ def _apply_proximal_l2_cap_i64_torch(
     """
     import torch  # type: ignore[import-not-found]
 
-    cap_f = float(proximal_l2_cap)
-    if isinstance(proximal_l2_cap, (bool, np.bool_)) or not math.isfinite(cap_f) or cap_f <= 0.0:
-        raise ValueError(f"proximal_l2_cap must be finite > 0, got {proximal_l2_cap!r}.")
+    cap_f = require_finite_float(
+        proximal_l2_cap,
+        "proximal_l2_cap",
+        min_value=0.0,
+        strict_min=True,
+        normalize_signed_zero=False,
+    )
     qb = _validate_quantum_bits(quantum_bits)
     r_q_exact = Fraction(cap_f) * (1 << qb)
     r_q = float(r_q_exact)
@@ -838,15 +859,23 @@ def _apply_proximal_l2_cap_i64_torch(
     if int(acc_z_i64.numel()) == 0:
         return acc_z_i64
 
-    max_abs_elem = int(acc_z_i64.to(torch.int64).abs().max().item()) if acc_z_i64.numel() > 0 else 0
-    if r_q >= float(1 << 52) or max_abs_elem >= (1 << 52):
-        # Exact arbitrary-precision integer Euclidean L2 cap (eliminates 53-bit float64 ULP overshoot
-        # at 2^53+1 and 2^60 boundaries in O(D) per row with zero iterative shrink loop!).
-        r_sq_frac = r_q_exact * r_q_exact
-        r_q_sq_int = r_sq_frac.numerator // r_sq_frac.denominator
-        orig_shape = acc_z_i64.shape
-        d_last = int(orig_shape[-1])
-        rows = acc_z_i64.detach().to(device="cpu", dtype=torch.int64).reshape(-1, d_last).tolist()
+    acc_i64 = acc_z_i64.to(torch.int64)
+    has_min = bool((acc_i64 == _INT64_MIN).any().item())
+    d_last = int(acc_i64.shape[-1])
+    max_abs_elem = (1 << 63) if has_min else int(acc_i64.abs().max().item())
+    r_sq_frac = r_q_exact * r_q_exact
+    r_q_sq_int = r_sq_frac.numerator // r_sq_frac.denominator
+    if (
+        has_min
+        or r_q >= float(1 << 25)
+        or max_abs_elem >= (1 << 25)
+        or (d_last * max_abs_elem * max_abs_elem) >= (1 << 52)
+        or r_q_exact.denominator != 1
+    ):
+        # Exact arbitrary-precision integer Euclidean L2 cap (eliminates 53-bit float64 squared-norm
+        # precision loss for r_q >= 2^26, irrational/non-integer caps, and INT64_MIN abs wraparound!).
+        orig_shape = acc_i64.shape
+        rows = acc_i64.detach().to(device="cpu", dtype=torch.int64).reshape(-1, d_last).tolist()
         out_rows: List[List[int]] = []
         for row in rows:
             norm_sq = 0
@@ -866,19 +895,22 @@ def _apply_proximal_l2_cap_i64_torch(
                     mag = math.isqrt((v * v * r_q_sq_int) // norm_sq)
                     capped.append(-mag if v < 0 else mag)
             out_rows.append(capped)
-        return torch.tensor(out_rows, dtype=torch.int64, device=acc_z_i64.device).reshape(orig_shape)
+        return torch.tensor(out_rows, dtype=torch.int64, device=acc_i64.device).reshape(orig_shape)
 
-    # Fast exact vectorized float64 path for strictly exact-int53 domain (< 2^52)
-    z_f64 = acc_z_i64.to(torch.float64)
-    norms = torch.linalg.vector_norm(z_f64, dim=-1, keepdim=True)
-    need_shrink = norms > r_q
+    # Fast exact vectorized float64 path for strictly exact squared-norm domain (< 2^52)
+    z_f64 = acc_i64.to(torch.float64)
+    norm_sq_f64 = torch.sum(z_f64 * z_f64, dim=-1, keepdim=True)
+    r_q_sq_f64 = float(r_q_sq_int)
+    need_shrink = norm_sq_f64 > r_q_sq_f64
+    norms = torch.sqrt(norm_sq_f64)
     r_q_safe = math.nextafter(r_q, 0.0) if r_q > 0.0 else r_q
     scale = torch.where(need_shrink, r_q_safe / torch.clamp(norms, min=1e-12), torch.ones_like(norms))
     cand = torch.trunc(z_f64 * scale).to(torch.int64)
-    cand_norms = torch.linalg.vector_norm(cand.to(torch.float64), dim=-1, keepdim=True)
-    still_over = need_shrink & (cand_norms > r_q)
+    cand_f64 = cand.to(torch.float64)
+    cand_norm_sq = torch.sum(cand_f64 * cand_f64, dim=-1, keepdim=True)
+    still_over = need_shrink & (cand_norm_sq > r_q_sq_f64)
     cand = torch.where(still_over, cand - torch.sign(cand), cand)
-    return torch.where(need_shrink, cand, acc_z_i64)
+    return torch.where(need_shrink, cand, acc_i64)
 
 
 _SGMV_PACKED_CACHE_LOCK = threading.RLock()
@@ -1028,6 +1060,9 @@ def _get_or_pack_sgmv_bank(
         with _SGMV_PACKED_CACHE_LOCK:
             # Skip caching if a concurrent removal/invalidation occurred mid-pack (W1-04-S03-F12)
             if _SGMV_PACKED_CACHE_GENERATION == gen_before:
+                prev = _SGMV_PACKED_CACHE.pop(key, None)
+                if prev is not None:
+                    _SGMV_PACKED_CACHE_BYTES = max(0, _SGMV_PACKED_CACHE_BYTES - prev[0])
                 while _SGMV_PACKED_CACHE and (_SGMV_PACKED_CACHE_BYTES + entry_bytes > _SGMV_PACKED_CACHE_MAX_BYTES or len(_SGMV_PACKED_CACHE) >= 48):
                     _, (ev_b, _) = _SGMV_PACKED_CACHE.popitem(last=False)
                     _SGMV_PACKED_CACHE_BYTES = max(0, _SGMV_PACKED_CACHE_BYTES - ev_b)
@@ -1064,19 +1099,17 @@ def heterogeneous_sgmv_exact_z(
     import torch.nn.functional as F  # type: ignore[import-not-found]
 
     qb = _validate_quantum_bits(quantum_bits)
-    # Fail closed if deferred overflow checking omits a durable fault output (W1-03-S02-F08 / W1-04-S03-F09)
-    if not check_overflow_sync:
-        if per_row_fault_containment:
-            if per_row_overflow_out is None and overflow_flag_out is None:
-                raise ValueError(
-                    "Deferred overflow checking with per_row_fault_containment=True requires "
-                    "per_row_overflow_out or overflow_flag_out so faults are never silently discarded."
-                )
-        elif overflow_flag_out is None:
-            raise ValueError(
-                "Deferred overflow checking (check_overflow_sync=False) requires a durable "
-                "overflow_flag_out sink so faults are never silently discarded."
-            )
+    # Fail closed whenever overflow faults could be silently discarded (regardless of check_overflow_sync)
+    if per_row_fault_containment and per_row_overflow_out is None and overflow_flag_out is None:
+        raise ValueError(
+            "per_row_fault_containment=True requires per_row_overflow_out or overflow_flag_out "
+            "so symL1 overflow faults are never silently discarded."
+        )
+    if not check_overflow_sync and not per_row_fault_containment and overflow_flag_out is None:
+        raise ValueError(
+            "Deferred overflow checking (check_overflow_sync=False) requires a durable "
+            "overflow_flag_out sink so faults are never silently discarded."
+        )
     if not isinstance(x_in, torch.Tensor):
         raise ValueError(f"heterogeneous_sgmv_exact_z requires torch.Tensor x_in, got {type(x_in).__name__}.")
     if x_in.is_complex() or x_in.dtype == torch.bool or not x_in.is_floating_point():
@@ -1084,8 +1117,8 @@ def heterogeneous_sgmv_exact_z(
             f"heterogeneous_sgmv_exact_z requires real floating-point x_in (complex/bool/non-float forbidden), got {x_in.dtype}."
         )
     td = x_in.dtype if target_dtype is None else target_dtype
-    if td not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
-        raise ValueError(f"heterogeneous_sgmv_exact_z unsupported target_dtype={td}.")
+    if td not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError(f"heterogeneous_sgmv_exact_z unsupported target_dtype={td}; expected float16, bfloat16, or float32.")
     is_2d = x_in.ndim == 2
     if is_2d:
         x3 = x_in.unsqueeze(1)  # [B, 1, D_in]

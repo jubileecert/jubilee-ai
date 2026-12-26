@@ -1,7 +1,7 @@
 # College Dropout Asks Jesus to Solve Continual Learning
 ## *The Jubilee AI v2.2 Illustrated Textbook & NotebookLM Study Companion*
 
-> **Historical Snapshot Note:** This conceptual textbook was written at milestone `v2.2` (`19` canonical Lean modules / `542` theorems) and is preserved as an accessible introduction to Jubilee's Two-World architecture (`D_audit ->> D_serve`). For current `v10.3.3` counts (`277` canonical Lean 4.36.0 modules = `11,299` public / `11,934` total theorems) and archived A100 benchmarks, see [`README.md`](README.md), [`PROOFS_INDEX.md`](PROOFS_INDEX.md), and [`BENCHMARKS.md`](BENCHMARKS.md).
+> **Historical Snapshot Note:** This conceptual textbook was written at milestone `v2.2` (`19` canonical Lean modules / `542` public / `611` total theorems) and is preserved as an accessible introduction to Jubilee's Two-World architecture (`D_audit ->> D_serve`). For current `v10.3.3` counts (`277` canonical Lean 4.36.0 modules = `11,298` public / `11,933` total theorems; `281` selected release files = `11,414 / 12,049`) and archived A100 benchmarks, see [`README.md`](README.md), [`PROOFS_INDEX.md`](PROOFS_INDEX.md), and [`WHITEPAPER.md`](WHITEPAPER.md).
 
 > **How to use this document:** Upload this file directly into **NotebookLM** (alongside `WHITEPAPER.md` and `ORIGINS_AND_ACKNOWLEDGEMENTS.md`) to generate audio deep dives, flashcards, and rigorous Q&A sessions. Every formal proposition is grounded in Lean 4.36.0 abstract contract proofs (`19` canonical modules = `542` public / `611` total theorems; `21` total modules = `595` public / `664` total; not verified Python/CUDA extraction), empirical rows cite on-disk NVIDIA A100 receipts (`Waves 1–4`, `v1.0`/`v2.1`), and unmeasured items are marked `[UNMEASURED - ABSTAIN]`.
 

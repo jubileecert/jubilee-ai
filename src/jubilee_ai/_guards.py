@@ -442,7 +442,7 @@ def require_finite_array(
     if isinstance(arr, np.ma.MaskedArray):
         raise ValueError(f"{name} must not be a np.ma.MaskedArray (masked entries cannot be silently unmasked).")
 
-    target_itemsize = int(np.dtype(dtype).itemsize) if dtype is not None else 1
+    target_itemsize = int(np.dtype(dtype).itemsize) if dtype is not None else 8
 
     if not isinstance(arr, np.ndarray):
         _scan_python_seq_for_forbidden(
@@ -673,6 +673,7 @@ def _encode_ndarray_tlv(
     if arr_in.dtype.fields is not None:
         names = arr_in.dtype.names or ()
         meta_bytes = _u64_be(int(arr_in.dtype.itemsize)) + (b"\x01" if bool(arr_in.dtype.isalignedstruct) else b"\x00")
+        _charge_tlv_bytes(budget, 1 + 8 + len(meta_bytes) + 8 + len(shape_bytes) + 8, max_output_bytes)
         field_chunks: list[bytes] = []
         for fname in names:
             budget[0] += 1
@@ -685,6 +686,7 @@ def _encode_ndarray_tlv(
             ftitle_raw = None if len(finfo) < 3 else finfo[2]
             sub_arr = arr_in[fname]
             fname_b = require_utf8_str(fname, "structured_field_name").encode("utf-8")
+            _charge_tlv_bytes(budget, 8 + len(fname_b) + 8 + 8, max_output_bytes)
             ftitle_tlv = _encode_typed_tlv_inner(
                 ftitle_raw,
                 set(),
@@ -715,7 +717,6 @@ def _encode_ndarray_tlv(
             + _u64_be(len(field_chunks))
             + b"".join(field_chunks)
         )
-        _charge_tlv_bytes(budget, 1 + 8 + len(meta_bytes) + 8 + len(shape_bytes) + 8, max_output_bytes)
         return out_struct
 
     if arr_in.dtype.kind in ("M", "m"):

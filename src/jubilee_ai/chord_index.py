@@ -117,9 +117,9 @@ def _quantize_q15_exact_bigint(a: np.ndarray) -> np.ndarray:
 def quantize_q15(v: Any, dim: Optional[int] = None) -> np.ndarray:
     """Correctly round ``S * x_i / sqrt(sum x_j^2)`` to Q15 ``int16`` (ties to even).
 
-    Uses a binary64-certified fast path (exact power-of-two ``ldexp`` scaling plus a
-    ``>= 0.001`` half-integer clearance guard, >500x wider than the worst-case binary64
-    norm error for ``dim <= 65536``) and falls back automatically to exact arbitrary-precision
+    Uses a binary64 fast path (exact power-of-two ``ldexp`` scaling plus a half-integer
+    clearance guard of ``>= 1e-6`` for ``dim <= 4096`` and ``>= 1e-5`` for
+    ``4096 < dim <= 65536``) and falls back automatically to exact arbitrary-precision
     integer midpoint tests for any boundary, subnormal, extreme-exponent, or 64-bit integer input.
     """
     a = np.asarray(v)
@@ -769,6 +769,7 @@ def make_epoch0_public_basis(
         piv = int(np.argmax(np.abs(basis[row_idx])))
         if basis[row_idx, piv] < 0.0:
             basis[row_idx] = -basis[row_idx]
+    basis[basis == 0.0] = 0.0
     basis.setflags(write=False)
 
     # Place balanced antipodal poles orthogonal to the mean cone (axis 0) when possible
@@ -1564,6 +1565,7 @@ class FixedAnchorChordIndex:
             if b_arr.ndim != 2 or b_arr.shape != (dim, dim) or not np.isfinite(b_arr).all():
                 raise ValueError(f"basis must be a finite 2D array of shape ({dim}, {dim})")
             b_clean = np.array(b_arr, dtype=np.float64, order="C", copy=True)
+            b_clean[b_clean == 0.0] = 0.0
             b_clean.setflags(write=False)
             self._basis_f64: Optional[np.ndarray] = b_clean
             b_t = np.ascontiguousarray(b_clean.T, dtype=np.float64)

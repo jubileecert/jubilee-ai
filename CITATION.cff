@@ -16,14 +16,16 @@ identifiers:
     value: "10.5281/zenodo.25123245"
     description: "Zenodo Version DOI for v1.0.0.post1"
 abstract: >-
-  Jubilee AI (jubilee-ai v10.3.3) is an Apache-2.0 licensed frozen-backbone
-  continual learning and bit-exact machine unlearning engine built on the
-  Two-World Interface Calculus (D_audit ->> D_serve), featuring 277 canonical
-  Lean 4.36.0 modules (11,299 public / 11,934 total theorems, zero sorry, zero
-  custom axioms), ARGUS 0-ULP integer retrieval, CHORD 10M exact integer
-  cascade & live 2M-doc GPU excision (+ 100M Stage-1 hi4 HBM screen), GhostRank
-  counterfactual OOD calibration, SPLICE x PORTICO dual-tree Merkle proofs in
-  freestanding C99 & zero-import WebAssembly, deadlock-free sparse RBA CUDA,
+  Jubilee AI (jubilee-ai v10.3.3 + Jubilee Loom v1.0) is an Apache-2.0 licensed
+  frozen-backbone continual learning, bit-exact machine unlearning, and
+  pre-write epistemic firewall engine built on the Two-World Interface Calculus
+  (D_audit ->> D_serve), featuring 277 canonical Lean 4.36.0 modules (11,299
+  public / 11,934 total theorems, zero sorry, zero custom axioms), ARGUS 0-ULP
+  integer retrieval, CHORD 10M exact integer cascade & live 2M-doc GPU excision
+  (+ 100M Stage-1 hi4 HBM screen), GhostRank counterfactual OOD calibration,
+  SPLICE x PORTICO dual-tree Merkle proofs in freestanding C99 & zero-import
+  WebAssembly, deadlock-free sparse RBA CUDA, 6 cross-ISA zero-float C99
+  Jubilee Loom v1.0 firewall kernels with crash-safe CATHDEL1 WAL recovery,
   companion jubilee-git (jbit v0.3.2; legacy alias jit) developer tooling, and
   Ed25519-signed live NVIDIA A100 receipts.
 keywords:
@@ -38,4 +40,4 @@ keywords:
   - differential-privacy
 license: Apache-2.0
 version: "10.3.3"
-date-released: "2026-12-20"
+date-released: "2026-12-25"

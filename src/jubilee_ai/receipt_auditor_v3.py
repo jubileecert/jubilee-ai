@@ -87,6 +87,7 @@ _PROD_SIGNING_MODE_ALLOWLIST: frozenset[str] = frozenset(
         "PRODUCTION",
         "PROD",
         "ENV_PROVIDED",
+        "ENV_PROVIDED_ED25519",
         "ENV_ED25519",
         "ENV_KEY",
         "KMS",
@@ -946,16 +947,25 @@ def audit_neg10_external_anchor_and_tree_binding(
         env_anchors.get("signing_mode") if isinstance(env_anchors, dict) else None,
         env_anchors.get("key_origin") if isinstance(env_anchors, dict) else None,
     )
-    # Reject conflicting outer vs signed-payload signing mode / key_origin declarations
+    # Reject conflicting outer, signed-payload, payload.environment_anchors, and ed25519_signature signing mode / key_origin declarations (`W3-04-S05-F02`)
+    env_anchors_d = env_anchors if isinstance(env_anchors, dict) else {}
     for field_name in ("signing_mode", "signing_key_mode", "key_origin"):
-        ev_v = envelope.get(field_name)
-        pv_v = payload.get(field_name)
-        if ev_v is not None and pv_v is not None and ev_v != pv_v:
+        vals: List[Any] = []
+        for candidate in (
+            envelope.get(field_name),
+            payload.get(field_name),
+            env_anchors_d.get(field_name),
+        ):
+            if candidate is not None:
+                vals.append(candidate)
+        if field_name == "key_origin":
+            if ed_sig_env_ko is not None:
+                vals.append(ed_sig_env_ko)
+            if ed_sig_pay_ko is not None:
+                vals.append(ed_sig_pay_ko)
+        if len(vals) > 1 and any(v != vals[0] for v in vals[1:]):
             if "NEG_10_SIGNING_MODE_CONFLICT" not in reasons:
                 reasons.append("NEG_10_SIGNING_MODE_CONFLICT")
-    if ed_sig_env_ko is not None and ed_sig_pay_ko is not None and ed_sig_env_ko != ed_sig_pay_ko:
-        if "NEG_10_SIGNING_MODE_CONFLICT" not in reasons:
-            reasons.append("NEG_10_SIGNING_MODE_CONFLICT")
 
     dev_signing_mode_found = any(
         _is_non_prod_signing_mode(m) for m in signing_mode_fields if m is not None

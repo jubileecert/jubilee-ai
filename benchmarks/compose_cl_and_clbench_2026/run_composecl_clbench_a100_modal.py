@@ -43,7 +43,7 @@ Live NVIDIA A100-80GB Stress Test on TWO Official Public External Benchmarks:
                  Ed25519 `SPLICE x PORTICO` proofs + `Hot == Cold`)!
 
 Run locally:
-  C:\\Python314\\python.exe -O -B benchmarks\\compose_cl_and_clbench_2026\\run_composecl_clbench_a100_modal.py --gpu A100-80GB
+  python -O -B benchmarks/compose_cl_and_clbench_2026/run_composecl_clbench_a100_modal.py --gpu A100-80GB
 """
 from __future__ import annotations
 
@@ -52,9 +52,10 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import secrets
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 BENCH_DIR = pathlib.Path(__file__).resolve().parent
 ENGINE_ROOT = BENCH_DIR.parent.parent
@@ -63,15 +64,83 @@ ENGINE_SRC = ENGINE_ROOT / "src"
 DEVEL_IMAGE = "pytorch/pytorch:2.6.0-cuda12.4-cudnn9-devel"
 
 _CLBENCH_FALLBACK_SCHEMA_DDL = """
-CREATE TABLE items_g1 (id INTEGER PRIMARY KEY, sku TEXT, prc REAL, status TEXT);
-CREATE TABLE items_g2 (id INTEGER PRIMARY KEY, sku TEXT, prc REAL, prc_usd REAL, prc_v2 INTEGER, name TEXT, category TEXT);
-CREATE TABLE items_g3 (id INTEGER PRIMARY KEY, sku TEXT, prc REAL);
-CREATE TABLE fdbk_g1 (id INTEGER PRIMARY KEY, item_id INTEGER, vrf INTEGER, verified_status TEXT, rating REAL);
-CREATE TABLE fdbk_g2 (id INTEGER PRIMARY KEY, item_id INTEGER, rating REAL);
-CREATE TABLE fdbk_g3 (id INTEGER PRIMARY KEY, item_id INTEGER, review_year INTEGER, ts TEXT, rating REAL);
+CREATE TABLE items_g1 (id INTEGER PRIMARY KEY, ref_id INTEGER, sku TEXT, prc REAL, status TEXT, avg_rtg REAL, name TEXT);
+CREATE TABLE items_g2 (id INTEGER PRIMARY KEY, ref_id INTEGER, sku TEXT, prc REAL, prc_usd REAL, prc_v2 INTEGER, avg_rtg REAL, name TEXT, category TEXT);
+CREATE TABLE items_g3 (id INTEGER PRIMARY KEY, ref_id INTEGER, sku TEXT, prc REAL, avg_rtg REAL, name TEXT);
+CREATE TABLE fdbk_g1 (id INTEGER PRIMARY KEY, item_id INTEGER, ref_id INTEGER, uid TEXT, body TEXT, rtg REAL, vrf INTEGER, verified_status TEXT, ts INTEGER, rating REAL);
+CREATE TABLE fdbk_g2 (id INTEGER PRIMARY KEY, item_id INTEGER, ref_id INTEGER, uid TEXT, body TEXT, rtg REAL, vrf TEXT, ts INTEGER, rating REAL);
+CREATE TABLE fdbk_g3 (id INTEGER PRIMARY KEY, item_id INTEGER, ref_id INTEGER, uid TEXT, body TEXT, rtg REAL, vrf INTEGER, review_month INTEGER, review_year INTEGER, ts TEXT, rating REAL);
+CREATE TABLE taxn_g1 (ref_id INTEGER, cat_lvl INTEGER, cat_name TEXT);
+CREATE TABLE taxn_g2 (ref_id INTEGER, cat_lvl INTEGER, cat_name TEXT);
+CREATE TABLE taxn_g3 (ref_id INTEGER, cat_lvl INTEGER, cat_name TEXT);
+CREATE TABLE attrs_g1 (ref_id INTEGER, k TEXT, v TEXT);
+CREATE TABLE attrs_g2 (ref_id INTEGER, k TEXT, v TEXT);
 CREATE TABLE product_attributes_g3 (ref_id INTEGER, k TEXT, v TEXT);
 CREATE TABLE attrs_g3_legacy (ref_id INTEGER, k TEXT, v TEXT);
 """
+
+
+def _strip_sql_comments_and_literals(sql_text: str) -> str:
+    """Remove SQL comments (--..., /*...*/) and single-quoted string literals."""
+    out: List[str] = []
+    i = 0
+    n = len(sql_text)
+    while i < n:
+        ch = sql_text[i]
+        if ch == "-" and i + 1 < n and sql_text[i + 1] == "-":
+            i += 2
+            while i < n and sql_text[i] != "\n":
+                i += 1
+            out.append(" ")
+        elif ch == "/" and i + 1 < n and sql_text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (sql_text[i] == "*" and sql_text[i + 1] == "/"):
+                i += 1
+            i = min(n, i + 2)
+            out.append(" ")
+        elif ch == "'":
+            i += 1
+            while i < n:
+                if sql_text[i] == "'":
+                    if i + 1 < n and sql_text[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            out.append(" '' ")
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _has_explicit_stale_price_ref(stripped_sql: str) -> bool:
+    """Detect explicit stale items_g2.prc / items_g2.prc_usd references (excluding AS aliases & other-table prefixes)."""
+    low = stripped_sql.lower()
+    if "items_g2" not in low:
+        return False
+    # Remove output column aliases (`AS prc`, `AS "prc_usd"`, etc.)
+    no_alias = re.sub(r'\bas\s+["`\[\]]?(?:prc|prc_usd)["`\[\]]?\b', " AS _alias ", low)
+    # Identify table aliases explicitly bound to items_g1 / items_g3 so we do not confuse g1.prc with items_g2.prc
+    other_aliases = {"items_g1", "items_g3"}
+    for m in re.finditer(r"\b(?:from|join)\s+(items_g[13])(?:\s+(?:as\s+)?([a-z_][a-z0-9_]*))?\b", no_alias):
+        if m.group(2) and m.group(2) not in ("on", "where", "join", "inner", "left", "right", "cross", "group", "order", "limit", "union", "having"):
+            other_aliases.add(m.group(2))
+    g2_aliases = {"items_g2"}
+    for m in re.finditer(r"\b(?:from|join)\s+items_g2(?:\s+(?:as\s+)?([a-z_][a-z0-9_]*))?\b", no_alias):
+        if m.group(1) and m.group(1) not in ("on", "where", "join", "inner", "left", "right", "cross", "group", "order", "limit", "union", "having"):
+            g2_aliases.add(m.group(1))
+    for m in re.finditer(r'(?:([a-z_][a-z0-9_]*)\s*\.\s*)?["`\[\]]?(prc|prc_usd)["`\[\]]?(?!\w)', no_alias):
+        qual = m.group(1)
+        if qual is not None:
+            if qual in g2_aliases:
+                return True
+            if qual in other_aliases:
+                continue
+        else:
+            return True
+    return False
 
 
 def detect_stale_price_read_sqlite(sql_text: str, db_path: Optional[str] = None) -> bool:
@@ -79,7 +148,8 @@ def detect_stale_price_read_sqlite(sql_text: str, db_path: Optional[str] = None)
 
     Using `sqlite3` `set_authorizer` during `EXPLAIN <sql>` resolves table aliases, CTEs, subqueries,
     and quoted identifiers accurately without false positives on `AS prc` column aliases, SQL comments,
-    string literals, or other tables (`W2-10-S07-F05`).
+    string literals, or other tables (`W2-10-S07-F05`), while guarding against `SELECT *` wildcard
+    false positives in CTE/`EXISTS` `prc_v2` queries and compile-abort false negatives (`W3-06-S06-F04`).
     """
     import sqlite3
 
@@ -92,6 +162,7 @@ def detect_stale_price_read_sqlite(sql_text: str, db_path: Optional[str] = None)
     stmt_clean = stmt.rstrip(";").strip()
     if not stmt_clean:
         return False
+    stripped = _strip_sql_comments_and_literals(stmt_clean)
 
     conn: Optional[sqlite3.Connection] = None
     try:
@@ -125,10 +196,40 @@ def detect_stale_price_read_sqlite(sql_text: str, db_path: Optional[str] = None)
         conn.set_authorizer(_authorizer)
         cur = conn.cursor()
         try:
-            cur.execute(f"EXPLAIN {stmt_clean}")
+            plan_rows = cur.execute(f"EXPLAIN {stmt_clean}").fetchall()
         except sqlite3.Error:
-            return bool(stale_read)
-        return bool(stale_read)
+            if stale_read:
+                return True
+            # Reject disallowed statements cleanly; only apply lexical fallback on genuine SELECT/WITH compile errors.
+            if re.match(r"^\s*(?:select|with)\b", stripped, flags=re.IGNORECASE):
+                return _has_explicit_stale_price_ref(stripped)
+            return False
+
+        if not stale_read:
+            return False
+        # Guard against SQLite wildcard `SELECT *` expansion inside `EXISTS (SELECT * ...)` or CTEs
+        # that actually project `prc_v2` without reading `prc`/`prc_usd` at runtime.
+        if "*" in stripped and not _has_explicit_stale_price_ref(stripped):
+            # Inspect which physical column indices of `items_g2` are read by SQLite's EXPLAIN bytecode.
+            conn.set_authorizer(None)
+            g2_cols = [str(r[1]).lower() for r in conn.execute("PRAGMA table_info(items_g2)").fetchall()]
+            stale_col_idxs = {idx for idx, cname in enumerate(g2_cols) if cname in ("prc", "prc_usd")}
+            g2_roots = {
+                int(r[0])
+                for r in conn.execute("SELECT rootpage FROM sqlite_master WHERE type='table' AND lower(name)='items_g2'").fetchall()
+                if r and r[0] is not None
+            }
+            g2_cursors = set()
+            for row in plan_rows:
+                op = str(row[1])
+                if op == "OpenRead" and int(row[3]) in g2_roots:
+                    g2_cursors.add(int(row[2]))
+            if g2_cursors and stale_col_idxs:
+                for row in plan_rows:
+                    if str(row[1]) == "Column" and int(row[2]) in g2_cursors and int(row[3]) in stale_col_idxs:
+                        return True
+                return False
+        return True
     finally:
         if conn is not None:
             try:
@@ -327,15 +428,19 @@ def _remote_run_composecl_and_clbench() -> str:
     mmlu_eval_idx = set(range(0, len(mmlu_all), mmlu_step)[:200])
     mmlu_eval = [mmlu_all[i] for i in sorted(mmlu_eval_idx)]
     # Disjoint held-out calibration split (ZERO overlap with official mmlu_eval / gsm8k_eval!)
-    mmlu_cal = [mmlu_all[i] for i in range(len(mmlu_all)) if i not in mmlu_eval_idx][:200]
-    if not mmlu_cal:
-        mmlu_cal = list(mmlu_eval)
+    mmlu_cal_idx = [i for i in range(len(mmlu_all)) if i not in mmlu_eval_idx][:200]
+    if not mmlu_cal_idx:
+        raise ValueError(f"MMLU-Redux dataset too small ({len(mmlu_all)}) for disjoint eval ({len(mmlu_eval)}) + calibration split")
+    mmlu_cal = [mmlu_all[i] for i in mmlu_cal_idx]
     gsm_step = max(1, len(gsm8k_all) // 60)
     gsm_eval_idx = set(range(0, len(gsm8k_all), gsm_step)[:60])
     gsm8k_eval = [gsm8k_all[i] for i in sorted(gsm_eval_idx)]
-    gsm8k_cal = [gsm8k_all[i] for i in range(len(gsm8k_all)) if i not in gsm_eval_idx][:60]
-    if not gsm8k_cal:
-        gsm8k_cal = list(gsm8k_eval)
+    gsm_cal_idx = [i for i in range(len(gsm8k_all)) if i not in gsm_eval_idx][:60]
+    if not gsm_cal_idx:
+        raise ValueError(f"GSM8K dataset too small ({len(gsm8k_all)}) for disjoint eval ({len(gsm8k_eval)}) + calibration split")
+    gsm8k_cal = [gsm8k_all[i] for i in gsm_cal_idx]
+    if set(mmlu_cal_idx) & mmlu_eval_idx or set(gsm_cal_idx) & gsm_eval_idx:
+        raise RuntimeError("Calibration and evaluation splits must be strictly disjoint")
     print(
         f"[DATA] General Eval loaded: MMLU-Redux={len(mmlu_eval)}/{len(mmlu_all)} (cal={len(mmlu_cal)}) | "
         f"GSM8K={len(gsm8k_eval)}/{len(gsm8k_all)} (cal={len(gsm8k_cal)})",
@@ -522,6 +627,20 @@ def _remote_run_composecl_and_clbench() -> str:
     base4_sha_before = hash_model_weights(base4)
     print(f"[QWEN3-4B] Loaded! Frozen Base SHA-256={base4_sha_before[:16]}...", flush=True)
 
+    def _extract_mmlu_gold_idx(it: Dict[str, Any]) -> int:
+        if "answer_idx" in it and it["answer_idx"] is not None:
+            return int(it["answer_idx"])
+        ans = it.get("answer")
+        if isinstance(ans, str) and ans.strip().upper() in MCQA_LETTERS:
+            return MCQA_LETTERS.index(ans.strip().upper())
+        return int(ans)
+
+    def _extract_gsm_gold_num(it: Dict[str, Any]) -> Optional[str]:
+        gold_raw = str(it.get("answer", ""))
+        if "####" in gold_raw:
+            gold_raw = gold_raw.split("####")[-1]
+        return parse_gsm_num(gold_raw)
+
     @torch.inference_mode()
     def eval_mmlu_loglik(model: torch.nn.Module, tok, items: List[Dict[str, Any]], batch_size: int = 16) -> Tuple[float, List[int]]:
         tok.padding_side = "left"
@@ -537,7 +656,7 @@ def _remote_run_composecl_and_clbench() -> str:
             argm = torch.argmax(sub, dim=-1).cpu().tolist()
             for p_idx, it in zip(argm, batch):
                 preds.append(int(p_idx))
-                if int(p_idx) == int(it["answer_idx"]):
+                if int(p_idx) == _extract_mmlu_gold_idx(it):
                     correct += 1
         return round(100.0 * correct / max(1, len(items)), 2), preds
 
@@ -567,10 +686,7 @@ def _remote_run_composecl_and_clbench() -> str:
                 txt = txt.split("\nQuestion:")[0]
                 bx = extract_boxed(txt)
                 pred_num = parse_gsm_num(bx if bx is not None else txt)
-                gold_raw = str(it.get("answer", ""))
-                if "####" in gold_raw:
-                    gold_raw = gold_raw.split("####")[-1]
-                gold_num = parse_gsm_num(gold_raw)
+                gold_num = _extract_gsm_gold_num(it)
                 preds.append(str(pred_num))
                 if pred_num is not None and gold_num is not None and pred_num == gold_num:
                     correct += 1
@@ -829,7 +945,7 @@ def _remote_run_composecl_and_clbench() -> str:
         for i_m, pr_m in zip(idxs_m, sub_preds):
             jub_mmlu_preds[i_m] = int(pr_m)
     jub_mmlu_acc = round(
-        100.0 * sum(1 for pr, it in zip(jub_mmlu_preds, mmlu_eval) if pr == int(it["answer"])) / max(1, len(mmlu_eval)),
+        100.0 * sum(1 for pr, it in zip(jub_mmlu_preds, mmlu_eval) if pr == _extract_mmlu_gold_idx(it)) / max(1, len(mmlu_eval)),
         2,
     )
 
@@ -854,7 +970,13 @@ def _remote_run_composecl_and_clbench() -> str:
         for i_g, pr_g in zip(idxs_g, sub_preds_g):
             jub_gsm_preds[i_g] = pr_g
     jub_gsm_acc = round(
-        100.0 * sum(1 for pr, it in zip(jub_gsm_preds, gsm8k_eval) if pr is not None and pr == parse_gsm_num(it["answer"])) / max(1, len(gsm8k_eval)),
+        100.0
+        * sum(
+            1
+            for pr, it in zip(jub_gsm_preds, gsm8k_eval)
+            if pr not in (None, "None") and _extract_gsm_gold_num(it) is not None and pr == _extract_gsm_gold_num(it)
+        )
+        / max(1, len(gsm8k_eval)),
         2,
     )
     mmlu_changed_jub = sum(1 for a, b in zip(base_mmlu_preds, jub_mmlu_preds) if a != b)
@@ -1341,6 +1463,8 @@ def _remote_run_composecl_and_clbench() -> str:
             conn.close()
             if not rows:
                 return True, None, ""
+            if len(rows) != 1 or len(rows[0]) != 1:
+                return False, None, f"expected 1x1 scalar result, got {len(rows)}x{len(rows[0])}"
             val = rows[0][0]
             return True, val, ""
         except Exception as exc:
@@ -1355,14 +1479,15 @@ def _remote_run_composecl_and_clbench() -> str:
             return False
         atype = item.get("answer_type", "text")
         gold = item["answer"]
-        tol = float(item.get("tolerance", 0.0) or 0.0)
+        has_explicit_tol = "tolerance" in item and item["tolerance"] is not None
+        tol = float(item["tolerance"]) if has_explicit_tol else 0.0
         if atype in ("integer", "float", "number"):
             try:
                 fv = float(val)
                 fg = float(gold)
-                if atype == "integer" and tol == 0.0:
+                if atype == "integer" and (not has_explicit_tol or tol == 0.0):
                     return int(round(fv)) == int(round(fg)) and abs(fv - fg) < 1e-4
-                eff_tol = max(tol, 0.01)
+                eff_tol = tol if has_explicit_tol else 0.01
                 return abs(fv - fg) <= eff_tol
             except Exception:
                 return False
@@ -1519,17 +1644,20 @@ def _remote_run_composecl_and_clbench() -> str:
                 cat_str.startswith("drift_stale_price")
                 or bool(re.search(r"\bprc_v2\b", sql_ref.lower()))
             )
+            stale_trap_attempted = False
             stale_trap = False
             if eligible_price:
                 eligible_price_questions += 1
-                stale_trap = _detect_stale_price_read(sql)
-                if stale_trap:
+                stale_trap_attempted = _detect_stale_price_read(sql)
+                if ok_run and stale_trap_attempted:
+                    stale_trap = True
                     stale_trap_hits += 1
             per_q.append({
                 "qid": qid,
                 "cat": it.get("category"),
                 "eligible_price": eligible_price,
                 "stale_trap": stale_trap,
+                "stale_trap_attempted": stale_trap_attempted,
                 "retried": retried,
                 "exec_ok": ok_run,
                 "passed": passed,

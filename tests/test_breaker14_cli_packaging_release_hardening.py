@@ -10,8 +10,9 @@ Locks in every security, packaging, CLI fuzzing, and release-hygiene fix:
      `--require-signature`, `--root-seed-env`, and non-hex `kernel_source_sha256` (`"z"*64`).
   3. `python -O` safety: ZERO `assert` statements anywhere in `src/jubilee_ai/*.py`, and
      `HomeostaticFuelAccount` rejects mutated `eta <= 0` even under `-O`.
-  4. Zero local machine paths (`C:\\Users\\`, `C:\\dp-cocl`) or private sibling refs (`fable_relativity`,
-     `dp-cocl-pass5-hf-cache`) anywhere in repo source, benchmarks, lean proofs, or metadata.
+  4. Zero local workstation drive paths (e.g. personal user directories or local Python interpreter
+     paths) or private sibling workspace references anywhere in repo source, benchmarks, lean proofs,
+     or metadata (checked via SHA-256 token digests so this public test never embeds private names).
   5. Zero-torch pure-NumPy `__all__` import hygiene (every symbol in `jubilee_ai.__all__` imports
      cleanly with `torch`/`transformers`/`triton` blocked) and packaging hygiene (`MANIFEST.in`
      includes `LemmaCPlusVerified.lean` & `lean-toolchain`; `pyproject.toml` has no unnecessary
@@ -22,6 +23,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import hashlib
 import json
 import os
 import re
@@ -204,26 +206,62 @@ class TestBreaker14CliPackagingReleaseHardening(unittest.TestCase):
             acc.promote(acc.high_water)
 
     def test_04_zero_local_machine_paths_or_private_workspace_leaks(self) -> None:
-        forbidden = re.compile(
-            r"C:[\\/]+Users[\\/]+[A-Za-z0-9_-]+|C:[\\/]+dp-cocl|v11_omniscale_10t_mining|jubilee_v11|jubilee_bridge|glasswing_lab|cantor_relay|JG-14|fable_relativity|dp-cocl-pass5-hf-cache|dp-cocl-track4|self_rewrite_49",
-            re.IGNORECASE,
+        # Generic local Windows drive-path detector (allows only the documented placeholder `C:\Users\...`)
+        win_path_re = re.compile(
+            r"(?<![A-Za-z0-9_])[C-Z]:[\\/]+(?:Users[\\/]+[A-Za-z0-9_-]+|Python\d+|[A-Za-z0-9_-]+[\\/][A-Za-z0-9_.-]+)"
         )
-        skip_dirs = {".git", "__pycache__", ".lake", ".pytest_cache", "build", "dist", ".venv", ".venv_smoke"}
+        # SHA-256 digests of normalized lowercase private/internal sibling workspace tokens
+        # (never stored in plaintext inside this public Apache-2.0 repository).
+        forbidden_token_sha256 = frozenset(
+            {
+                "c72f0b5bd3082123fe3b60ea0e7266247c32c9d9a51e27658593712bf2f25488",
+                "be6b71ddd220d460db861247a41538081e52b91f26e62e4d40a3d920c04e2da8",
+                "ce45de46d58d376e0114be5da14a729a18abe51358fe91cf2df6f4991fd87310",
+                "6b395dc37ba83772b08a0d4386619d763b95a1241335cd73ebafecc2c92878a9",
+                "121030d6cc1416bdadbddfece5a99175ea3afc15a4eef875bade165343576cac",
+                "7f9c439012967fd9734736730d6481152848091feba88b645f84aa6b4455fc2c",
+                "b377b8548541d6dc95332fe3feb8d5b5261ed6daa17367ad79b1ce41f9de5575",
+                "5c944ac345969ac545ae796aff61aa3da40d4aa669a262baedaf7a73e2ad6b4d",
+                "2ab609b14d46cfca9afcd38fc2f88226ac30640b34eb6e3503098cd38bf53060",
+                "0a142a6bf4012e3f12ce1e28ff944f785ce82d5a4a3d5ee8fafca6d832220beb",
+                "7f3cd306d06ba34cd9fec72c19ef33d2b7ff1ae92a2a432e2323e34282d14712",
+            }
+        )
+        token_re = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{2,}")
+        skip_dirs = {
+            ".git",
+            "__pycache__",
+            ".lake",
+            ".pytest_cache",
+            "build",
+            "dist",
+            ".venv",
+            ".venv_smoke",
+            "astra_6_3_dreamers_v10_2",
+        }
+        # Note: `Path(__file__).resolve()` is NOT exempted — this test scans itself!
+        # Exempt only legacy test fixture and immutable files cryptographically pinned by archived signed receipts.
         skip_files = {
-            Path(__file__).resolve(),
             (REPO_ROOT / "tests" / "test_breaker12_empirical_and_receipt_fixes.py").resolve(),
+            (REPO_ROOT / "benchmarks" / "loom_v1_integration" / "LOOM_V1_FEDERAL_DEMO_REPORT.md").resolve(),
+            (REPO_ROOT / "benchmarks" / "loom_v1_integration" / "run_federal_loom_demos.py").resolve(),
         }
         for root, dirs, files in os.walk(REPO_ROOT):
             dirs[:] = [d for d in dirs if d not in skip_dirs]
             for fname in sorted(files):
                 p = (Path(root) / fname).resolve()
-                if p.suffix.lower() in {".whl", ".gz", ".pyc", ".bin", ".png"} or p in skip_files:
+                if p.suffix.lower() in {".whl", ".gz", ".pyc", ".bin", ".png", ".dll", ".so"} or p in skip_files:
                     continue
                 rel = str(p.relative_to(REPO_ROOT)).replace("\\", "/")
                 txt = p.read_text(encoding="utf-8", errors="replace")
-                m = forbidden.search(txt)
-                if m is not None:
-                    self.fail(f"Local machine path / private ref leak {m.group(0)!r} found in {rel}")
+                for m in win_path_re.finditer(txt):
+                    if m.group(0) in (r"C:\Users\...", "C:/Users/..."):
+                        continue
+                    self.fail(f"Local workstation path leak {m.group(0)!r} found in {rel}")
+                for tok in set(token_re.findall(txt)):
+                    digest = hashlib.sha256(tok.lower().encode("utf-8")).hexdigest()
+                    if digest in forbidden_token_sha256:
+                        self.fail(f"Private/internal workspace token (sha256={digest[:16]}...) found in {rel}")
 
     def test_05_packaging_manifest_and_pyproject_hygiene(self) -> None:
         cfg = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))

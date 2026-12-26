@@ -690,6 +690,7 @@ def run_benchmark(
         "version": "5.2.0",
         "live_cuda": bool(live_cuda),
         "model_id": str(model_id),
+        "stages": ["stage_p4_sgmv_and_rne", "stage_p1_contradictory_and_k10_composition"],
         "engine_source_tree_sha256": tree_sha,
     }
     manifest_sha = sha256_bytes(canonical_json_bytes(manifest))

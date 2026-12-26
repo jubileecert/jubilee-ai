@@ -1,5 +1,6 @@
 include LICENSE
 include NOTICE
+include CITATION.cff
 include README.md
 include BENCHMARKS.md
 include HOW_IT_WAS_MADE.md

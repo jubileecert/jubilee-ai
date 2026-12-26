@@ -1,7 +1,7 @@
 # Jubilee AI v10.2.1 — Live Modal NVIDIA A100-80GB Verification Report (`GhostRank` View-0 Fix + `CHORD` Block-Pole / `hi8` Pruning)
 
 - **Modal Run:** `ap-wpRjCVyXoQLbchODYbig44` (NVIDIA A100 80GB PCIe, `torch 2.6.0+cu124`, `allow_tf32=False`)
-- **Signed Receipt:** `V10_2_1_CHORD_GHOSTRANK_A100_RECEIPT.json` (`Ed25519` offline verified, payload SHA-256 `52c37cbc9aa84cee...`)
+- **Signed Receipt:** `V10_2_1_CHORD_GHOSTRANK_A100_RECEIPT.json` (`Ed25519` offline verified, payload SHA-256 `52c37cbc9aa84cee...`; note `jubilee_ai_version: "10.2.0"` inside the archived receipt reflects the pre-tag version string before the `v10.2.1` release bump)
 - **Lean 4.36.0 Formal Proofs Added (`lean/JubileeChordD01.lean`):** `block_chord_sum`, `prefix_tail_bound`, `box_coord_bound`, `box_head_bound`, `hi8_shift_bound` (all compiled with `-DwarningAsError=true`, `0` `sorry`, `0` custom axioms).
 - **Local Verification:** `23/23` tests PASS in `tests/test_v10_2_chord_and_ghost_rank.py` under `python -O -B -W error`, `0` `assert` statements.
 

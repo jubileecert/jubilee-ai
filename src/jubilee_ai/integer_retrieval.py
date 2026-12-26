@@ -792,9 +792,13 @@ class IntegerHybridMemory:
 
     def _sync(self) -> None:
         if self._revision != self.cstar.revision:
-            rev, live, roles = self.cstar.snapshot_live_roles()
-            dead_all = self.cstar.tombstoned_skills | self.cstar.graduated_skills
-            tomb_roles = self.cstar.tombstoned_roles
+            with self.cstar._lock:
+                rev, live, roles = self.cstar.snapshot_live_roles()
+                dead_all = self.cstar.tombstoned_skills | self.cstar.graduated_skills
+                tomb_roles = set(self.cstar.tombstoned_roles)
+                for rk, claims in self.cstar.role_claims.items():
+                    if claims and min(claims) in dead_all:
+                        tomb_roles.add(rk)
             for tsid in dead_all - self._synced_cstar_dead:
                 self._tombstoned_norm_ids.add(self._norm_key(tsid))
                 self._synced_cstar_dead.add(tsid)
@@ -1283,9 +1287,13 @@ class TwoStageKeyHashArgusRouter:
 
     def _sync(self) -> None:
         if self._revision != self.cstar.revision:
-            rev, live, roles = self.cstar.snapshot_live_roles()
-            dead_all = self.cstar.tombstoned_skills | self.cstar.graduated_skills
-            tomb_roles = self.cstar.tombstoned_roles
+            with self.cstar._lock:
+                rev, live, roles = self.cstar.snapshot_live_roles()
+                dead_all = self.cstar.tombstoned_skills | self.cstar.graduated_skills
+                tomb_roles = set(self.cstar.tombstoned_roles)
+                for rk, claims in self.cstar.role_claims.items():
+                    if claims and min(claims) in dead_all:
+                        tomb_roles.add(rk)
             for tsid in dead_all - self._synced_cstar_dead:
                 self._tombstoned_norm_sids.add(self._sid_norm_hash(tsid))
                 self._synced_cstar_dead.add(tsid)

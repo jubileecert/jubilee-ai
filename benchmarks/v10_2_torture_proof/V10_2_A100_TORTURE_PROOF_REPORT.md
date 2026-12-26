@@ -1,7 +1,7 @@
 # Jubilee `v10.2.0` + `jubilee-git v0.2.0` — Public-Data Modal A100 Torture Proof Report
 
 **Run Date:** 2026-12-18  
-**Modal Run:** `ap-OdeHOPvYfvII1wCMvJsaqW` (`NVIDIA A100-SXM4-80GB`, CUDA 12.4.1, PyTorch `2.6.0+cu124`, NumPy `2.2.2`, FAISS `1.16.1`, `316 s` wall time)  
+**Modal Run:** `ap-OdeHOPvYfvII1wCMvJsaqW` (`NVIDIA A100-SXM4-80GB`, CUDA 12.4.1, PyTorch `2.6.0+cu124`, NumPy `2.2.2`, FAISS `1.16.1`, receipt `elapsed_s: 296.35 s`; `316 s` outer Modal wall time)  
 **Signed Receipt:** [V10_2_A100_TORTURE_PROOF_RECEIPT.json](V10_2_A100_TORTURE_PROOF_RECEIPT.json)  
 - File SHA-256: `0a5a4a6dca052173...` (full digest in `V10_2_A100_TORTURE_PROOF_MANIFEST.sha256`)  
 - Ed25519 Payload SHA-256: `41b86e4bce885999...` (`offline_verified: true`)  

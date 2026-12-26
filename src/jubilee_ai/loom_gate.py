@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import heapq
 import hmac
 import json
 import secrets
@@ -22,10 +23,19 @@ from .audit_ledger import (
     _canonical_dir_key,
     loads_strict_json,
 )
-from .bitemporal_ood_v5 import BitemporalFactRecord, BitemporalSupersessionStore
+from .bitemporal_ood_v5 import BitemporalFactRecord, BitemporalSupersessionStore, _canonical_bitemporal_key
 from .hybrid_memory import TwoWorldHybridMemory, _canonical_identity_key
 from .loom_adapters import SynchronizedFrame, audit_signed_network
-from .loom_v1 import IntervalBound, JubileeLoom, LoomVerdict, _check, _ratio, platform_pins
+from .loom_v1 import (
+    IntervalBound,
+    JubileeLoom,
+    LoomVerdict,
+    PLATFORM_PINS,
+    _check,
+    _ratio,
+    current_platform_key,
+    platform_pins,
+)
 from .splice_radix import NativeSpliceTree
 
 POINT = "VERIFIED_POINT"
@@ -105,16 +115,16 @@ def _require(ok: bool, msg: str) -> None:
         raise RuntimeError(msg)
 
 
-def _active_pins() -> dict[str, tuple[int, str]]:
-    return dict(platform_pins())
+def _active_pins(platform_key: str | None = None) -> dict[str, tuple[int, str]]:
+    return dict(platform_pins(platform_key))
 
 
-def _active_pins_digest_bytes() -> bytes:
-    return sha256(canonical(_active_pins())).digest()
+def _active_pins_digest_bytes(platform_key: str | None = None) -> bytes:
+    return sha256(canonical(_active_pins(platform_key))).digest()
 
 
-def _policy(pub: bytes) -> pc.Policy:
-    return pc.Policy(sha256(b"Loom cell" + pub).digest()[:16], _active_pins_digest_bytes(), 1)
+def _policy(pub: bytes, *, platform_key: str | None = None) -> pc.Policy:
+    return pc.Policy(sha256(b"Loom cell" + pub).digest()[:16], _active_pins_digest_bytes(platform_key), 1)
 
 
 def _decode_int(v: Any) -> int:
@@ -224,10 +234,13 @@ def verify_deletion_bundle(bundle: Mapping, public_key: bytes, *,
                            expected_wal_dir_sha256: str | None = None,
                            expected_region_id: str | None = None,
                            expected_cone_mask: int | None = None,
+                           expected_platform_key: str | None = None,
                            allow_authorized_abort: bool = False) -> bool:
     """Verify detached signatures, obstruction (or authorized abort scope), key binding,
     regional/WAL identity bindings, and every chained PORTICO transition.
-    Pin public_key externally. Optional expected roots/WAL/region pins anchor the bundle to a local history.
+    Pin public_key externally. Optional expected roots/WAL/region/platform pins anchor the bundle to a local history.
+    Cross-ISA verification resolves the signer's pinned platform_key (or verifies legacy v1 bundles consistently
+    against a single pinned ISA in PLATFORM_PINS) without depending on the verifier host ISA (`W3-06-S07-F02`).
     """
     try:
         body = dict(bundle)
@@ -242,6 +255,20 @@ def verify_deletion_bundle(bundle: Mapping, public_key: bytes, *,
             return False
         if expected_cone_mask is not None and body.get("cone_mask") != expected_cone_mask:
             return False
+        if expected_platform_key is not None:
+            if type(expected_platform_key) is not str or expected_platform_key not in PLATFORM_PINS:
+                return False
+        if "platform_key" in body:
+            body_plat = body.get("platform_key")
+            if type(body_plat) is not str or body_plat not in PLATFORM_PINS:
+                return False
+            if expected_platform_key is not None and body_plat != expected_platform_key:
+                return False
+            candidate_plats: tuple[str, ...] = (body_plat,)
+        elif expected_platform_key is not None:
+            candidate_plats = (expected_platform_key,)
+        else:
+            candidate_plats = tuple(PLATFORM_PINS.keys())
         is_authorized_abort = body.get("excision_mode") == "AUTHORIZED_ABORT"
         if is_authorized_abort:
             if not allow_authorized_abort or not body.get("abort_reason"):
@@ -256,23 +283,37 @@ def verify_deletion_bundle(bundle: Mapping, public_key: bytes, *,
                 or (expected_before is not None and expected_before != body["before"])
                 or (expected_after is not None and expected_after != body["hot"])):
             return False
-        prev = _read_head(body["old_head"])
-        policy = _policy(public_key)
-        seen = set()
-        for step in body["steps"]:
-            sid = step["claim_id"]
-            if sid in seen:
-                return False
-            seen.add(sid)
-            new = _read_head(step["new_head"])
-            if not pc.verify(policy, prev, new, _key(sid), bytes.fromhex(step["value_hash"]),
-                             public_key, bytes.fromhex(step["wire"])):
-                return False
-            prev = new
-        return (prev == _read_head(body["new_head"]) and len(seen) == body["removed"]
-                and body["hot"] == _hash([*body["serving_digests"], prev.live.hex()])
+        init_head = _read_head(body["old_head"])
+        steps = body["steps"]
+        matched_final: pc.Head | None = None
+        matched_count = 0
+        for plat in candidate_plats:
+            prev = init_head
+            policy = _policy(public_key, platform_key=plat)
+            seen = set()
+            all_steps_ok = True
+            for step in steps:
+                sid = step["claim_id"]
+                if sid in seen:
+                    all_steps_ok = False
+                    break
+                seen.add(sid)
+                new = _read_head(step["new_head"])
+                if not pc.verify(policy, prev, new, _key(sid), bytes.fromhex(step["value_hash"]),
+                                 public_key, bytes.fromhex(step["wire"])):
+                    all_steps_ok = False
+                    break
+                prev = new
+            if all_steps_ok:
+                matched_final = prev
+                matched_count = len(seen)
+                break
+        if matched_final is None:
+            return False
+        return (matched_final == _read_head(body["new_head"]) and matched_count == body["removed"]
+                and body["hot"] == _hash([*body["serving_digests"], matched_final.live.hex()])
                 and body["before"] == _hash([*body["before_digests"], body["old_head"][1]]))
-    except (ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError):
+    except (ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError, RuntimeError):
         return False
 
 
@@ -433,8 +474,9 @@ class LoomGuardedMemory:
             _check(type(cone_mask) is int and cone_mask >= 0, "cone_mask must be a non-negative integer")
         self._region_id: str | None = region_id
         self._cone_mask: int | None = cone_mask
+        self._platform_key: str = current_platform_key()
         self.public_key = ed25519_public_key(self._seed)
-        self._policy = _policy(self.public_key)
+        self._policy = _policy(self.public_key, platform_key=self._platform_key)
         self.cell = pc.PorticoCell(self._policy)
         self._native = NativeSpliceTree()
         self._dead = NativeSpliceTree()
@@ -778,13 +820,17 @@ class LoomGuardedMemory:
                     _require(op == "INIT" and rec.get("schema") == "JubileeLoomWAL/v2", "invalid WAL INIT frame")
                     _require(rec.get("public_key") == self.public_key.hex(), "WAL signing key mismatch")
                     _require(rec.get("wal_dir_sha256") == self._wal_dir_sha, "WAL directory binding mismatch")
-                    if self._region_id is not None and "region_id" in rec:
+                    if self._region_id is not None:
                         _require(rec.get("region_id") == self._region_id, "WAL region_id mismatch")
-                    if self._cone_mask is not None and "cone_mask" in rec:
-                        _require(rec.get("cone_mask") == self._cone_mask, "WAL cone_mask mismatch")
+                    if self._cone_mask is not None:
+                        _require(
+                            type(rec.get("cone_mask")) is int and rec.get("cone_mask") == self._cone_mask,
+                            "WAL cone_mask mismatch",
+                        )
                     if "region_id" in rec and self._region_id is None:
                         self._region_id = str(rec["region_id"])
                     if "cone_mask" in rec and self._cone_mask is None:
+                        _require(type(rec["cone_mask"]) is int, "WAL cone_mask type mismatch")
                         self._cone_mask = int(rec["cone_mask"])
                     init_wid = rec.get("wal_id")
                     _require(type(init_wid) is str and len(init_wid) == 32, "invalid WAL id")
@@ -1007,23 +1053,67 @@ class LoomGuardedMemory:
                 entry = pc.prepare(self._policy, fact)
                 event = self._seq + 1
                 prev_seq = self._seq
-                BitemporalFactRecord(key_text, event, event, event, answer)
-                _check(self.memory.enroll_fact(claim_id, key_text, answer=fact.answer), "hybrid rejection")
-                self.cell.enroll_fact(fact)
-                _require(self._native.insert_one(pc.portico_splice_key(fact.key), entry.commitment),
-                         "native insertion")
-                _require(self.store.supersede(key_text, event, event, event, answer), "version rejection")
-                self._seq = event
-                self._rows[claim_id] = _Row(
-                    source_id, canon_src, event, fact, entry.commitment, p_hash, c_hash, w_hash
-                )
-                cur_root = self.memory_root
-                fields_to_sign = dict(claim_id=claim_id, source_id=source_id, content_hash=c_hash,
-                                      loom_witness_sha256=witness, memory_root=cur_root,
-                                      verdict=verdict, public_key=self.public_key.hex())
-                sig = self._sign(b"Jubilee Loom admission v1\0" + canonical(fields_to_sign))
-                receipt = LoomReceipt(**fields_to_sign, signature=sig.hex())
+                # Pre-validate bitemporal store & PORTICO cell BEFORE mutating ANY projection (`W3-05-S02-F01`)
+                ck = _canonical_bitemporal_key(key_text)
+                cand_rec = BitemporalFactRecord(ck, event, event, event, answer)
+                with self.store._lock:
+                    if self.store._is_excised(cand_rec):
+                        raise RuntimeError("version rejection")
+                    if self.store._max_valid_time is not None and event > self.store._max_valid_time:
+                        raise ValueError(
+                            f"CLOCK_SKEW_VIOLATION: valid_time ({event}) exceeds max_valid_time ({self.store._max_valid_time})."
+                        )
+                    if self.store._max_tx_time is not None and event > self.store._max_tx_time:
+                        raise ValueError(
+                            f"CLOCK_SKEW_VIOLATION: tx_time ({event}) exceeds max_tx_time ({self.store._max_tx_time})."
+                        )
+                    if self.store._max_future_skew is not None and self.store._clock_fn is not None:
+                        now_t = self.store._clock_fn()
+                        _check(type(now_t) is int, "clock_fn() must return int")
+                        if event > now_t + self.store._max_future_skew:
+                            raise ValueError(
+                                f"CLOCK_SKEW_VIOLATION: valid_time ({event}) exceeds clock ({now_t}) + max_future_skew ({self.store._max_future_skew})."
+                            )
+                    existing_rec = self.store._records_by_id.get(event)
+                    if existing_rec is not None:
+                        if existing_rec == cand_rec:
+                            raise RuntimeError("version rejection")
+                        raise ValueError(
+                            f"CONFLICTING_DUPLICATE_EVENT_ID: event_id={event} already bound to a different record."
+                        )
+                    prev_store_gen = self.store._fence._gen
+                    prev_store_pins = dict(self.store._fence._active_pins)
+                sid_hex = fact.key.hex()
+                rk_hex = "d06/" + sid_hex
+                with self.cell._lock:
+                    ok_cell, _ = self.cell._ledger.precheck_new_enrollment(sid_hex, rk_hex)
+                    _check(ok_cell and fact.key not in self.cell._live_map, "cell rejection")
+                    prev_cell_state = self.cell._state
+                    prev_cell_rev = self.cell._ledger._revision
+                skey = pc.portico_splice_key(fact.key)
+                did_store = False
+                did_native = False
+                did_cell = False
+                did_mem = False
                 try:
+                    _require(self.store.supersede(key_text, event, event, event, answer), "version rejection")
+                    did_store = True
+                    _require(self._native.insert_one(skey, entry.commitment), "native insertion")
+                    did_native = True
+                    self.cell.enroll_fact(fact)
+                    did_cell = True
+                    _check(self.memory.enroll_fact(claim_id, key_text, answer=fact.answer), "hybrid rejection")
+                    did_mem = True
+                    self._seq = event
+                    self._rows[claim_id] = _Row(
+                        source_id, canon_src, event, fact, entry.commitment, p_hash, c_hash, w_hash
+                    )
+                    cur_root = self.memory_root
+                    fields_to_sign = dict(claim_id=claim_id, source_id=source_id, content_hash=c_hash,
+                                          loom_witness_sha256=witness, memory_root=cur_root,
+                                          verdict=verdict, public_key=self.public_key.hex())
+                    sig = self._sign(b"Jubilee Loom admission v1\0" + canonical(fields_to_sign))
+                    receipt = LoomReceipt(**fields_to_sign, signature=sig.hex())
                     self._wal_append(
                         dict(
                             op="ADMIT",
@@ -1038,11 +1128,44 @@ class LoomGuardedMemory:
                         cur_root,
                     )
                 except Exception:
-                    # Roll back or reconcile RAM completely from durable WAL on I/O or HWM failure (CAP-10).
+                    # Roll back ALL projections atomically (WAL recovery or exact O(1) non-WAL undo; `W3-05-S02-F01`, CAP-10).
                     self._rows.pop(claim_id, None)
                     self._seq = prev_seq
                     if self._wal is not None:
-                        self._reset_and_recover_from_wal_locked(best_effort_hwm=True)
+                        if did_store or did_native or did_cell or did_mem:
+                            self._reset_and_recover_from_wal_locked(best_effort_hwm=True)
+                    else:
+                        if did_native:
+                            self._native.delete_one(skey)
+                        if did_cell:
+                            with self.cell._lock:
+                                self.cell._state = prev_cell_state
+                                self.cell._live_map.pop(fact.key, None)
+                                with self.cell._ledger._lock:
+                                    self.cell._ledger.active_skills.discard(sid_hex)
+                                    self.cell._ledger.enrolled_ever.discard(sid_hex)
+                                    self.cell._ledger.skill_roles.pop(sid_hex, None)
+                                    self.cell._ledger.role_owners.pop(rk_hex, None)
+                                    self.cell._ledger.role_claims.pop(rk_hex, None)
+                                    self.cell._ledger._revision = prev_cell_rev
+                        if did_store:
+                            with self.store._lock:
+                                self.store._records_by_id.pop(event, None)
+                                live_map = self.store._live_by_key.get(ck)
+                                if live_map is not None:
+                                    live_map.pop(event, None)
+                                    if not live_map:
+                                        self.store._live_by_key.pop(ck, None)
+                                        self.store._heaps.pop(ck, None)
+                                    else:
+                                        rebuilt_h = [
+                                            (-r.valid_time, -r.tx_time, -r.event_id, r.event_id)
+                                            for r in live_map.values()
+                                        ]
+                                        heapq.heapify(rebuilt_h)
+                                        self.store._heaps[ck] = rebuilt_h
+                                self.store._fence._gen = prev_store_gen
+                                self.store._fence._active_pins = prev_store_pins
                     raise
                 self._sync_expected_digests_locked()
                 return receipt
@@ -1270,6 +1393,7 @@ class LoomGuardedMemory:
                 wal_dir_sha256=self._wal_dir_sha or None,
                 region_id=self._region_id,
                 cone_mask=self._cone_mask,
+                platform_key=self._platform_key,
             )
             if obstruction_json is not None:
                 body["obstruction"] = obstruction_json
@@ -1285,6 +1409,7 @@ class LoomGuardedMemory:
                     expected_wal_dir_sha256=self._wal_dir_sha or None,
                     expected_region_id=self._region_id,
                     expected_cone_mask=self._cone_mask,
+                    expected_platform_key=self._platform_key,
                     allow_authorized_abort=(obstruction_json is None),
                 ),
                 "deletion proof failed",

@@ -1827,12 +1827,10 @@ def _fit_single_view_own_route_stats(
 
 
 def _as_readonly_fp16(arr: Optional[np.ndarray]) -> Optional[np.ndarray]:
-    """Store fp16-quantized view arrays in genuine read-only `np.float16` (eliminating 4x float64 RAM inflation)."""
+    """Store fp16-quantized view arrays in genuinely immutable bytes-backed `np.float16` (`W3-04-S04-F06`)."""
     if arr is None:
         return None
-    a16 = np.asarray(arr, dtype=np.float16).copy()
-    a16.setflags(write=False)
-    return a16
+    return _freeze_ndarray_immutable(np.asarray(arr, dtype=np.float16))
 
 
 def fit_dual_view_skill_slot(
@@ -3719,11 +3717,10 @@ class DualViewCStarRouter:
                 | self.cstar.sticky_refused_skills
                 | self.cstar.refused_history
             )
-            tomb_roles = self.cstar.tombstoned_roles
             stale = [
                 sid
                 for sid, sl in self.active_slots.items()
-                if sid in dead_ids or (sl.role_key is not None and sl.role_key in tomb_roles)
+                if sid in dead_ids or (sl.role_key is not None and self.cstar._is_role_tombstoned_locked(sl.role_key))
             ]
         if stale:
             for sid in stale:
@@ -4496,12 +4493,12 @@ class DualViewCStarRouter:
                     | self.cstar.sticky_refused_skills
                     | self.cstar.refused_history
                 )
-                tomb_roles_ov = self.cstar.tombstoned_roles
-            slots_map = {
-                sid: sl
-                for sid, sl in slots_override.items()
-                if sid not in dead_ov and (sl.role_key is None or sl.role_key not in tomb_roles_ov)
-            }
+                slots_map = {
+                    sid: sl
+                    for sid, sl in slots_override.items()
+                    if sid not in dead_ov
+                    and (sl.role_key is None or not self.cstar._is_role_tombstoned_locked(sl.role_key))
+                }
             safety_ids_eff: Set[str] = {sid for sid, sl in slots_map.items() if sl.lane == SkillLane.SAFETY}
         else:
             # Single atomic critical section capturing slots_map, safety_ids_eff, AND bucket_index candidates

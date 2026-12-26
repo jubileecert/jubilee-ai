@@ -512,6 +512,7 @@ class ContinualTTTSession:
         self._erased_positions: set[int] = set()
         self._tombstoned_skill_digests: set[str] = set()
         self._tombstoned_role_digests: set[str] = set()
+        self._pending_excise_spans: set[str] = set()
         self._lock = threading.RLock()
         self._fenced_reason: Optional[str] = None
 
@@ -557,6 +558,7 @@ class ContinualTTTSession:
             st["_erased_positions"] = set()
             st["_tombstoned_skill_digests"] = skill_digests
             st["_tombstoned_role_digests"] = role_digests
+            st["_pending_excise_spans"] = set()
             return st
 
     def __setstate__(self, state: Dict[str, Any]) -> None:
@@ -571,6 +573,8 @@ class ContinualTTTSession:
             self._tombstoned_skill_digests = set()
         if not hasattr(self, "_tombstoned_role_digests"):
             self._tombstoned_role_digests = set()
+        if not hasattr(self, "_pending_excise_spans"):
+            self._pending_excise_spans = set()
         self._lock = threading.RLock()
 
     def _assert_not_fenced(self) -> None:
@@ -605,6 +609,7 @@ class ContinualTTTSession:
                             self._erased_positions.add(pos)
             self._span_ranges.pop(sid, None)
             self._span_roles.pop(sid, None)
+            self._pending_excise_spans.discard(sid)
 
     def _project_and_quantize(self, vec: np.ndarray, proj: np.ndarray) -> np.ndarray:
         require(not isinstance(vec, np.ma.MaskedArray), "MaskedArray forbidden in d_model vector")
@@ -831,17 +836,22 @@ class ContinualTTTSession:
             if not spans:
                 self._span_ranges.pop(span_id, None)
                 self._span_roles.pop(span_id, None)
-                # Re-evaluate serving fence even when spans is already empty so prior fence clears cleanly (`W2-09-S06-F07`)
+                self._pending_excise_spans.discard(span_id)
+                # Re-evaluate serving fence even when spans is already empty so prior fence clears cleanly (`W2-09-S06-F07`),
+                # while keeping the fence locked if ANY local passive-sync excision remains pending (`W3-04-S04-F03`)!
                 dead_skills, dead_roles = self._cstar_dead_snapshot_locked()
                 remaining_dead = [
                     sid
                     for sid in self._span_ranges
                     if sid in dead_skills or self._span_roles.get(sid, f"ttt_span:{sid}") in dead_roles
                 ]
-                if not remaining_dead:
+                pending_local = sorted(sid for sid in self._pending_excise_spans if sid in self._span_ranges)
+                self._pending_excise_spans.intersection_update(self._span_ranges.keys())
+                if not remaining_dead and not pending_local:
                     self._fenced_reason = None
                 return 0
-            # Keep pending receipt in `_span_ranges` and fence serving until `forest.erase` succeeds (`VF-0176`)!
+            # Keep pending receipt in `_span_ranges` and `_pending_excise_spans` and fence serving until `forest.erase` succeeds (`VF-0176`, `W3-04-S04-F03`)!
+            self._pending_excise_spans.add(span_id)
             self._fenced_reason = prev_fence or f"EXCISE_IN_PROGRESS:{span_id}"
             try:
                 visits = self.forest.erase(spans)
@@ -853,15 +863,18 @@ class ContinualTTTSession:
                             self._erased_positions.add(pos)
                 self._span_ranges.pop(span_id, None)
                 self._span_roles.pop(span_id, None)
-                # Never lift the serving fence while ANY previously failed tombstoned span stays un-erased (`B02-F18`)!
+                self._pending_excise_spans.discard(span_id)
+                # Never lift the serving fence while ANY previously failed tombstoned or passive-sync span stays un-erased (`B02-F18`, `W3-04-S04-F03`)!
                 dead_skills, dead_roles = self._cstar_dead_snapshot_locked()
                 remaining_dead = [
                     sid
                     for sid in self._span_ranges
                     if sid in dead_skills or self._span_roles.get(sid, f"ttt_span:{sid}") in dead_roles
                 ]
-                if remaining_dead:
-                    self._fenced_reason = prev_fence or f"EXCISE_PENDING_DEAD_SPANS:{','.join(sorted(remaining_dead))}"
+                self._pending_excise_spans.intersection_update(self._span_ranges.keys())
+                pending_all = sorted(set(remaining_dead) | self._pending_excise_spans)
+                if pending_all:
+                    self._fenced_reason = prev_fence or f"EXCISE_PENDING_DEAD_SPANS:{','.join(pending_all)}"
                 else:
                     self._fenced_reason = None
                 return visits

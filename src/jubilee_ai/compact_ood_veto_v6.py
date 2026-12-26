@@ -15,13 +15,20 @@ from dataclasses import dataclass
 import hashlib
 import math
 import re
+import struct
 import threading
 import unicodedata
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
-from ._guards import require_finite_array, require_finite_float, require_strict_int
+from ._guards import (
+    canonical_signed_zero,
+    require_finite_array,
+    require_finite_float,
+    require_strict_int,
+    require_utf8_str,
+)
 
 
 def _require(cond: bool, msg: str) -> None:
@@ -41,14 +48,11 @@ class CompactEllipsoidProfile:
     admit_threshold_tau: float    # tau > 0
 
     def __post_init__(self) -> None:
-        c = np.asarray(self.center, dtype=np.float64)
-        u = np.asarray(self.basis_u, dtype=np.float64)
-        w = np.asarray(self.precision_diag, dtype=np.float64)
-        _require(c.ndim == 1 and c.size > 0 and bool(np.all(np.isfinite(c))), "Invalid center.")
-        _require(
-            u.ndim == 2 and u.shape[0] == c.shape[0] and u.shape[1] <= u.shape[0] and bool(np.all(np.isfinite(u))),
-            "Invalid basis_u.",
-        )
+        sid = require_utf8_str(self.skill_id, "skill_id")
+        c = require_finite_array(self.center, "center", ndim=1, dtype=np.float64, non_empty=True)
+        u = require_finite_array(self.basis_u, "basis_u", ndim=2, dtype=np.float64)
+        w = require_finite_array(self.precision_diag, "precision_diag", ndim=1, dtype=np.float64)
+        _require(u.shape[0] == c.shape[0] and u.shape[1] <= u.shape[0], "Invalid basis_u.")
         if u.shape[1] > 0:
             gram = u.T @ u
             gram_fro_err = float(np.linalg.norm(gram - np.eye(u.shape[1], dtype=np.float64), ord="fro"))
@@ -56,14 +60,12 @@ class CompactEllipsoidProfile:
                 math.isfinite(gram_fro_err) and gram_fro_err <= 1e-13,
                 "basis_u columns must be orthonormal (||U^T U - I||_F <= 1e-13) for certified 0-FN outer-radius soundness (R3B-F03/R4B-F01).",
             )
-        _require(w.ndim == 1 and w.shape[0] == u.shape[1] and bool(np.all(w > 0.0)) and bool(np.all(np.isfinite(w))), "Invalid precision_diag.")
-        _require(
-            math.isfinite(float(self.ellipsoid_radius_sq))
-            and math.isfinite(float(self.admit_threshold_tau))
-            and self.ellipsoid_radius_sq >= 0.0
-            and self.admit_threshold_tau > 0.0,
-            "Invalid radii.",
-        )
+        _require(w.shape[0] == u.shape[1] and bool(np.all(w > 0.0)), "Invalid precision_diag.")
+        r_sq = require_finite_float(self.ellipsoid_radius_sq, "ellipsoid_radius_sq", min_value=0.0)
+        tau = require_finite_float(self.admit_threshold_tau, "admit_threshold_tau", min_value=0.0, strict_min=True)
+        object.__setattr__(self, "skill_id", sid)
+        object.__setattr__(self, "ellipsoid_radius_sq", r_sq)
+        object.__setattr__(self, "admit_threshold_tau", tau)
         object.__setattr__(self, "center", c.copy())
         object.__setattr__(self, "basis_u", u.copy())
         object.__setattr__(self, "precision_diag", w.copy())
@@ -126,9 +128,9 @@ class CompactEllipsoidQuotientRouter:
     ) -> None:
         self._profiles: Dict[str, CompactEllipsoidProfile] = {}
         self._tombstones: Set[str] = set()
-        self._max_radius_sq = max_radius_sq
-        self._max_tau = max_tau
-        self._max_tangent_var = max_tangent_var
+        self._max_radius_sq = None if max_radius_sq is None else require_finite_float(max_radius_sq, "max_radius_sq", min_value=0.0)
+        self._max_tau = None if max_tau is None else require_finite_float(max_tau, "max_tau", min_value=0.0)
+        self._max_tangent_var = None if max_tangent_var is None else require_finite_float(max_tangent_var, "max_tangent_var", min_value=0.0)
         self._lock = threading.RLock()
 
     def enroll(self, profile: CompactEllipsoidProfile) -> bool:
@@ -195,15 +197,15 @@ class CertifiedOuterRadiusBucketRouter:
         max_tau: Optional[float] = None,
         max_tangent_var: Optional[float] = None,
     ) -> None:
-        anc = np.asarray(bucket_anchors, dtype=np.float64)
-        _require(anc.ndim == 2 and anc.shape[0] >= 1 and bool(np.all(np.isfinite(anc))), "Invalid bucket_anchors.")
+        anc = require_finite_array(bucket_anchors, "bucket_anchors", ndim=2, dtype=np.float64, non_empty=True)
+        _require(anc.shape[0] >= 1 and anc.shape[1] >= 1, "Invalid bucket_anchors.")
         self._anchors = anc.copy()
         self._buckets: List[Dict[str, CompactEllipsoidProfile]] = [{} for _ in range(anc.shape[0])]
         self._skill_to_bucket: Dict[str, int] = {}
         self._tombstones: Set[str] = set()
-        self._max_radius_sq = max_radius_sq
-        self._max_tau = max_tau
-        self._max_tangent_var = max_tangent_var
+        self._max_radius_sq = None if max_radius_sq is None else require_finite_float(max_radius_sq, "max_radius_sq", min_value=0.0)
+        self._max_tau = None if max_tau is None else require_finite_float(max_tau, "max_tau", min_value=0.0)
+        self._max_tangent_var = None if max_tangent_var is None else require_finite_float(max_tangent_var, "max_tangent_var", min_value=0.0)
         self._bucket_outer_radii = np.full(anc.shape[0], -1.0, dtype=np.float64)
         self._lock = threading.RLock()
 
@@ -306,13 +308,40 @@ class CertifiedOuterRadiusBucketRouter:
     def canonical_digest(self) -> str:
         with self._lock:
             buckets_snap = [sorted(b.items(), key=lambda kv: kv[0]) for b in self._buckets]
+            anc_snap = self._anchors.copy()
         h = hashlib.sha256()
-        h.update(b"certified_bucket_router_v9|")
+        h.update(b"certified_bucket_router_v9_framed|")
+        anc_c = np.where(anc_snap == 0.0, 0.0, anc_snap).astype("<f8", copy=False)
+        h.update(struct.pack(">QQ", int(anc_c.shape[0]), int(anc_c.shape[1])))
+        h.update(anc_c.tobytes())
         for b_idx, bucket_items in enumerate(buckets_snap):
-            h.update(f"b={b_idx}|".encode("utf-8"))
+            h.update(struct.pack(">QQ", b_idx, len(bucket_items)))
             for sid, p in bucket_items:
-                h.update(f"{sid}:{p.ellipsoid_radius_sq:.12g}:{p.admit_threshold_tau:.12g}|".encode("utf-8"))
-                h.update(p.center.tobytes())
+                sb = sid.encode("utf-8")
+                c_c = np.where(p.center == 0.0, 0.0, p.center).astype("<f8", copy=False)
+                u_c = np.where(p.basis_u == 0.0, 0.0, p.basis_u).astype("<f8", copy=False)
+                w_c = np.where(p.precision_diag == 0.0, 0.0, p.precision_diag).astype("<f8", copy=False)
+                h.update(struct.pack(">Q", len(sb)))
+                h.update(sb)
+                h.update(
+                    struct.pack(
+                        "<dd",
+                        canonical_signed_zero(float(p.ellipsoid_radius_sq)),
+                        canonical_signed_zero(float(p.admit_threshold_tau)),
+                    )
+                )
+                h.update(
+                    struct.pack(
+                        ">QQQQ",
+                        int(c_c.shape[0]),
+                        int(u_c.shape[0]),
+                        int(u_c.shape[1]),
+                        int(w_c.shape[0]),
+                    )
+                )
+                h.update(c_c.tobytes())
+                h.update(u_c.tobytes())
+                h.update(w_c.tobytes())
         return h.hexdigest()
 
 
@@ -475,11 +504,11 @@ _WORD_TOKEN_RE = re.compile(r"[0-9a-z]+")
 
 
 def _strip_invisible_and_combining(s: str) -> str:
-    """Strip Unicode Cf (Tags, BiDi, zero-width), Mn/Me/Mc (combining marks, CGJ, VS), variation selectors, and C0/C1 controls."""
+    """Strip Unicode Cf (Tags, BiDi, zero-width), Mn/Me/Mc (combining marks, CGJ, VS), variation selectors, and non-whitespace C0/C1 controls."""
     out: List[str] = []
     for ch in s:
         cp = ord(ch)
-        if cp in (0x09, 0x0A, 0x0D, 0x20):
+        if cp in (0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x85) or ch.isspace():
             out.append(" ")
             continue
         if (0xFE00 <= cp <= 0xFE0F) or (0xE0100 <= cp <= 0xE01EF) or (0xE0000 <= cp <= 0xE007F):

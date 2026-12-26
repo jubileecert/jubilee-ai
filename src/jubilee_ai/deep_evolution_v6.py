@@ -17,7 +17,7 @@ import hashlib
 import math
 import struct
 import threading
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -422,16 +422,26 @@ class DeepNeuroGenesisGateBank:
         upstream_perturbation_rho: float,
         *,
         perturbation_start_layer: int = 0,
+        h_cold_by_layer: Optional[Mapping[int, np.ndarray]] = None,
     ) -> Tuple[bool, float]:
         """Certify whether `unit_id` stays closed on the entire upstream `rho`-ball (`V6-M05`).
 
         By default (`perturbation_start_layer=0`), `upstream_perturbation_rho` bounds an input
         perturbation entering layer 0; because `forward()` applies `layer_fns[l]` BEFORE evaluating
-        gates at layer `l`, AND any enrolled upstream units at layers `start_l <= l < u.layer_idx`
-        add residual linear maps `delta_mat @ h`, the Lipschitz product covers
-        `prod_{l=start_l}^{u.layer_idx} L_l * (1 + sum_{v at l, l < u.layer_idx} ||v.delta_mat||_2)`.
-        Pass `perturbation_start_layer = u.layer_idx + 1` for a perturbation already measured
-        directly at the gate input.
+        gates at layer `l`, AND any enrolled nonzero upstream units at layers `start_l <= l < u.layer_idx`
+        use hard discontinuous step gates (`if v.is_open(h): h += v.delta_mat @ h`), certifying
+        closure across nonzero upstream units with `rho > 0` requires `h_cold_by_layer` mapping each
+        affected upstream layer `l` to its cold pre-gate activation `h_l`.
+
+        At each upstream layer `l` with nonzero units:
+          - Units certified strictly closed on `B(h_l, r_l)` contribute `0` drift.
+          - Units certified strictly open on `B(h_l, r_l)` contribute `||v.delta_mat||_2 * r_l`.
+          - Units open at `h_l` that may flip closed contribute `max(||v.delta_mat @ h_l||_2, ||v.delta_mat||_2 * r_l)`.
+          - Units closed at `h_l` that may flip open contribute `||v.delta_mat @ h_l||_2 + ||v.delta_mat||_2 * r_l`.
+
+        If any nonzero upstream unit exists in `[start_l, u.layer_idx)` with `rho > 0` and
+        `h_cold_by_layer` omits that layer, this method fails closed with `(False, -inf)`.
+        Pass `perturbation_start_layer = u.layer_idx + 1` for a perturbation measured directly at the gate input.
         """
         with self._lock:
             u = self._units[str(unit_id)]
@@ -440,18 +450,57 @@ class DeepNeuroGenesisGateBank:
         _require(h_vec.shape == u.gate_vec.shape, "h_cold_layer dimension mismatch.")
         rho = require_finite_float(upstream_perturbation_rho, "upstream_perturbation_rho", min_value=0.0)
         start_l = require_strict_int(perturbation_start_layer, "perturbation_start_layer", min_value=0, max_value=u.layer_idx + 1)
-        lip_prod = 1.0
+        r_cur = float(rho)
         for l_i in range(start_l, u.layer_idx + 1):
-            lip_prod *= self.layer_lipschitz[l_i]
-            if l_i < u.layer_idx:
-                upstream_unit_gain = sum(
-                    float(np.linalg.norm(v.delta_mat, ord=2))
-                    for v in units_snap
-                    if v.layer_idx == l_i
-                )
-                lip_prod *= 1.0 + upstream_unit_gain
+            r_cur = r_cur * self.layer_lipschitz[l_i]
+            if not math.isfinite(r_cur):
+                return False, -float("inf")
+            if l_i < u.layer_idx and r_cur > 0.0:
+                nonzero_units: List[Tuple[DeepNeuroGenesisUnit, float]] = []
+                for v in units_snap:
+                    if v.layer_idx == l_i:
+                        d_v = float(np.linalg.norm(v.delta_mat, ord=2))
+                        if not math.isfinite(d_v):
+                            return False, -float("inf")
+                        if d_v > 0.0:
+                            nonzero_units.append((v, d_v))
+                if nonzero_units:
+                    if h_cold_by_layer is None or l_i not in h_cold_by_layer:
+                        return False, -float("inf")
+                    h_l = _require_finite_1d(h_cold_by_layer[l_i], f"h_cold_by_layer[{l_i}]")
+                    jump_sum = 0.0
+                    for v, d_v in nonzero_units:
+                        _require(h_l.shape == v.gate_vec.shape, f"h_cold_by_layer[{l_i}] dimension mismatch.")
+                        s_v = v.gate_score(h_l)
+                        g_v = float(np.linalg.norm(v.gate_vec))
+                        tau_v = float(v.gate_threshold)
+                        with np.errstate(over="ignore", invalid="ignore"):
+                            hi_score = s_v + g_v * r_cur
+                            lo_score = s_v - g_v * r_cur
+                        if not (math.isfinite(hi_score) and math.isfinite(lo_score)):
+                            return False, -float("inf")
+                        if hi_score < tau_v:
+                            contrib = 0.0
+                        elif lo_score >= tau_v:
+                            contrib = d_v * r_cur
+                        else:
+                            with np.errstate(over="ignore", invalid="ignore"):
+                                dh_cold = v.delta_mat @ h_l
+                            if not bool(np.all(np.isfinite(dh_cold))):
+                                return False, -float("inf")
+                            jump_norm = float(np.linalg.norm(dh_cold))
+                            if s_v >= tau_v:
+                                contrib = max(jump_norm, d_v * r_cur)
+                            else:
+                                contrib = jump_norm + d_v * r_cur
+                        if not math.isfinite(contrib):
+                            return False, -float("inf")
+                        jump_sum += contrib
+                    r_cur = r_cur + jump_sum
+                    if not math.isfinite(r_cur):
+                        return False, -float("inf")
         g_norm = float(np.linalg.norm(u.gate_vec))
-        worst_score = u.gate_score(h_vec) + g_norm * lip_prod * rho
+        worst_score = u.gate_score(h_vec) + g_norm * r_cur
         if not math.isfinite(worst_score):
             return False, -float("inf")
         margin = float(u.gate_threshold) - worst_score

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -10,7 +11,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
-if str(SRC) not in sys.path:
+if os.environ.get("JUBILEE_TEST_INSTALLED") != "1" and str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from jubilee_ai import continual_rl_safety_v5 as v5  # noqa: E402

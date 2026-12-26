@@ -27,7 +27,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
-from ._guards import require_strict_int
+from ._guards import require_finite_float, require_strict_int
 
 
 def _require(cond: bool, msg: str) -> None:
@@ -57,19 +57,17 @@ class MoERouteMarginCertifier:
 
     @staticmethod
     def topk_gap(logits: np.ndarray, k: int) -> float:
-        g = np.asarray(logits, dtype=np.float64).reshape(-1)
-        _require(1 <= k < g.size, "Require 1 <= k < num_experts")
-        _require(bool(np.all(np.isfinite(g))), "MoE logits must be finite")
+        k_i = require_strict_int(k, "k", min_value=1)
+        g = _as_finite_f64(logits, "logits").reshape(-1)
+        _require(1 <= k_i < g.size, "Require 1 <= k < num_experts")
         s = np.sort(g)[::-1]
-        return float(s[k - 1] - s[k])
+        return float(s[k_i - 1] - s[k_i])
 
     @classmethod
     def route_certified(cls, logits: np.ndarray, k: int, *, e_delta: float, e_round: float = 0.0) -> bool:
-        _require(
-            math.isfinite(e_delta) and e_delta >= 0.0 and math.isfinite(e_round) and e_round >= 0.0,
-            "Perturbation bounds must be finite and >= 0",
-        )
-        return cls.topk_gap(logits, k) > 2.0 * (float(e_delta) + float(e_round))
+        ed = require_finite_float(e_delta, "e_delta", min_value=0.0)
+        er = require_finite_float(e_round, "e_round", min_value=0.0)
+        return cls.topk_gap(logits, k) > 2.0 * (ed + er)
 
 
 def dropless_moe_dispatch(
@@ -326,8 +324,12 @@ class BlockSO2RoPEPhaseRobe:
     @staticmethod
     def apply_rope(x: np.ndarray, pos: int, freqs: np.ndarray) -> np.ndarray:
         p = require_strict_int(pos, "pos")
+        pf = require_finite_float(p, "pos")
         fr = _as_finite_f64(freqs, "freqs")
-        return BlockSO2RoPEPhaseRobe(float(p) * fr).apply(x)
+        with np.errstate(over="ignore", invalid="ignore"):
+            angles = pf * fr
+        _require(bool(np.all(np.isfinite(angles))), "pos * freqs overflowed float64.")
+        return BlockSO2RoPEPhaseRobe(angles).apply(x)
 
 
 # =============================================================================
@@ -380,11 +382,8 @@ class MultimodalQKNormGuard:
     @staticmethod
     def qknorm_then_phase_robe(q: np.ndarray, phase_robe: BlockSO2RoPEPhaseRobe, eps: float = 1e-12) -> np.ndarray:
         """Post-QK-Norm Block-SO(2) phase robe avoids radial annihilation & overflow/underflow (`V9-M12`, R2B-F01/R3B-F08)."""
-        if isinstance(eps, (bool, np.bool_)) or not math.isfinite(float(eps)) or float(eps) < 0.0:
-            raise ValueError(f"eps must be finite and >= 0, got {eps!r}")
-        eps_f = float(eps)
-        qv = np.asarray(q, dtype=np.float64)
-        _require(bool(np.all(np.isfinite(qv))), "Query tensor q must be finite")
+        eps_f = require_finite_float(eps, "eps", min_value=0.0)
+        qv = _as_finite_f64(q, "q")
         # Joint scale = max(||q||_inf, sqrt(eps)) eliminates BOTH large-q overflow AND tiny-q inv_s^2 overflow/NaN (R3B-F08)
         s_eps = math.sqrt(eps_f)
         q_max = np.max(np.abs(qv), axis=-1, keepdims=True)

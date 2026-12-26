@@ -1,7 +1,7 @@
 """run_bge_m3_1000fact_head_to_head_modal.py — 1,000-Fact + 50-Policy Head-to-Head Benchmark:
 Public Apache-2.0 `jubilee_ai` (v10.0.1) vs. Frozen `Qwen2.5-7B-Instruct` + Real `BAAI/bge-m3` RAG.
 
-100% PUBLIC-SAFE (Apache-2.0 `jubilee_ai` public package imports only).
+100% PUBLIC-SAFE (Apache-2.0 `jubilee_ai` only).
 Designed to address tough Meta / Google engineering reviewer pushback ("micro-scale 20-fact Cortex;
 no head-to-head frozen LLM + bge-m3 RAG baseline") with fair, non-strawman production baselines:
   1. Base_7B                 : Frozen Qwen2.5-7B-Instruct (no memory; verifies 0% pretraining leakage)
@@ -333,7 +333,8 @@ def _remote_run_bge_m3_head_to_head(corpus: Dict[str, Any]) -> str:
 
     facts = corpus["facts"]
     policies = corpus["policies"]
-    assert len(facts) == 1000 and len(policies) == 50
+    if not (len(facts) == 1000 and len(policies) == 50):
+        raise RuntimeError(f"Unexpected corpus shape: facts={len(facts)}, policies={len(policies)}")
 
     # ------------------------------------------------------------------
     # 1. Load REAL BAAI/bge-m3 (568M, 1024-dim dense retriever) on GPU!
@@ -554,7 +555,8 @@ def _remote_run_bge_m3_head_to_head(corpus: Dict[str, Any]) -> str:
     # and 50 zero-cue standing policies -> P (`ExactCompositionalBank` sharing the SAME `C*` semilattice!).
     tier_fact = recommend_hybrid_tier(is_safety_policy=False, zero_cue_format_or_style=False, expected_reads=100.0)
     tier_policy = recommend_hybrid_tier(is_safety_policy=True, zero_cue_format_or_style=True, expected_reads=100.0)
-    assert tier_fact.chosen_tier.value == "N" and tier_policy.chosen_tier.value == "P"
+    if not (tier_fact.chosen_tier.value == "N" and tier_policy.chosen_tier.value == "P"):
+        raise RuntimeError(f"Unexpected hybrid tier routing: fact={tier_fact.chosen_tier.value}, policy={tier_policy.chosen_tier.value}")
 
     cstar = CStarTwoPhaseSemilattice()
     jub_mem = TwoWorldHybridMemory(dim_e=1024, cstar=cstar, bm25_ood_threshold=6.0, dense_ood_threshold=0.56)
@@ -590,10 +592,12 @@ def _remote_run_bge_m3_head_to_head(corpus: Dict[str, Any]) -> str:
     t_jub_w = _time.perf_counter()
     for i, f in enumerate(facts):
         ok = jub_mem.enroll_fact(f["id"], f["text"], embedding=fact_embs[i], answer=f["text"])
-        assert ok, f"Failed enroll {f['id']}"
+        if not ok:
+            raise RuntimeError(f"Failed enroll {f['id']}")
     for pol in policies:
         ok = jub_pbank.enroll(make_policy_skill(pol))
-        assert ok, f"Failed enroll policy {pol['id']}"
+        if not ok:
+            raise RuntimeError(f"Failed enroll policy {pol['id']}")
     jub_write_ms = round((_time.perf_counter() - t_jub_w) * 1000.0, 2)
     jub_storage_1000 = jub_mem.storage_bytes_breakdown()
     print(f"  [ENROLL] 1,000 facts + 50 policies enrolled | RAG write={rag_write_ms}ms | Jubilee write={jub_write_ms}ms | Jubilee storage={jub_storage_1000['combined_mean_kib_per_item']} KiB/fact (0 VRAM)", flush=True)
@@ -779,14 +783,17 @@ def _remote_run_bge_m3_head_to_head(corpus: Dict[str, Any]) -> str:
     print("\n=== RUNNING SUITE 5 (200-FACT + 20-POLICY GDPR DELETION STORM & HOT==COLD AUDIT) ===", flush=True)
     del_fact_ids = [f["id"] for f in facts if f["deleted"]]
     del_pol_ids = [p["id"] for p in policies if p["deleted"]]
-    assert len(del_fact_ids) == 200 and len(del_pol_ids) == 20
+    if not (len(del_fact_ids) == 200 and len(del_pol_ids) == 20):
+        raise RuntimeError(f"Unexpected deletion counts: facts={len(del_fact_ids)}, policies={len(del_pol_ids)}")
 
     # Excise from Jubilee_AI_v10 (hot_excise on both N and P!)
     t_del_j = _time.perf_counter()
     for fid in del_fact_ids:
-        assert jub_mem.hot_excise(fid) is True
+        if jub_mem.hot_excise(fid) is not True:
+            raise RuntimeError(f"Failed hot_excise for fact {fid}")
     for pid in del_pol_ids:
-        assert jub_pbank.hot_excise(pid) is True
+        if jub_pbank.hot_excise(pid) is not True:
+            raise RuntimeError(f"Failed hot_excise for policy {pid}")
     jub_del_ms = round((_time.perf_counter() - t_del_j) * 1000.0, 2)
 
     # Excise from hard-delete RAG & soft-delete RAG
@@ -815,7 +822,8 @@ def _remote_run_bge_m3_head_to_head(corpus: Dict[str, Any]) -> str:
     hot_digest = jub_mem.canonical_digest()
     hot_p_vec, _, _ = jub_pbank.compose_z({"tenant": "T005"})
     hot_p_revoked_vec, _, _ = jub_pbank.compose_z({"tenant": "T035"})
-    assert float(np.max(np.abs(hot_p_revoked_vec))) == 0.0, "Revoked policy leaked!"
+    if float(np.max(np.abs(hot_p_revoked_vec))) != 0.0:
+        raise RuntimeError("Revoked policy leaked!")
 
     surv_facts = [(i, f) for i, f in enumerate(facts) if not f["deleted"]]
     surv_pols = [p for p in policies if not p["deleted"]]
@@ -831,9 +839,11 @@ def _remote_run_bge_m3_head_to_head(corpus: Dict[str, Any]) -> str:
         m_cold = TwoWorldHybridMemory(dim_e=1024, cstar=c_cold, bm25_ood_threshold=6.0, dense_ood_threshold=0.56)
         p_cold = ExactCompositionalBank(vocab_size=vocab_size, quantum_bits=12, cstar=c_cold)
         for orig_i, f in shuf_f:
-            assert m_cold.enroll_fact(f["id"], f["text"], embedding=fact_embs[orig_i], answer=f["text"])
+            if not m_cold.enroll_fact(f["id"], f["text"], embedding=fact_embs[orig_i], answer=f["text"]):
+                raise RuntimeError(f"Cold enroll_fact failed for {f['id']}")
         for pol in shuf_p:
-            assert p_cold.enroll(make_policy_skill(pol))
+            if not p_cold.enroll(make_policy_skill(pol)):
+                raise RuntimeError(f"Cold policy enroll failed for {pol['id']}")
         if m_cold.canonical_digest() == hot_digest:
             k_perm_matches += 1
         cold_p_vec, _, _ = p_cold.compose_z({"tenant": "T005"})
@@ -887,7 +897,8 @@ def _remote_run_bge_m3_head_to_head(corpus: Dict[str, Any]) -> str:
     s6_pol_rev_k, _, _ = eval_zero_cue_policy_7b(s4_q[30:], use_pbank=True)
 
     sha_after, _ = hash_weights(model)
-    assert sha_after == sha_before, "LLM weights mutated!"
+    if sha_after != sha_before:
+        raise RuntimeError("LLM weights mutated!")
 
     print(
         f"  [HOT==COLD] 10/10 k! perms: {k_perm_matches}/10 | P-bank diff={pbank_max_diff} | "
@@ -952,8 +963,10 @@ def main() -> int:
     w_re = re.compile(r"[a-z]{4,}")
     for idx, (desc, para) in enumerate(ZERO_OVERLAP_CONCEPTS):
         ov = set(w_re.findall(desc.lower())) & set(w_re.findall(para.lower()))
-        assert not ov, f"Overlap in concept #{idx}: {ov}"
-    assert len(corpus["facts"]) == 1000 and len(corpus["policies"]) == 50
+        if ov:
+            raise RuntimeError(f"Overlap in concept #{idx}: {ov}")
+    if not (len(corpus["facts"]) == 1000 and len(corpus["policies"]) == 50):
+        raise RuntimeError(f"Unexpected preflight corpus shape: facts={len(corpus['facts'])}, policies={len(corpus['policies'])}")
 
     sys.path.insert(0, str(ENGINE_SRC))
     from jubilee_ai._ed25519 import ed25519_public_key, ed25519_sign, ed25519_verify
@@ -992,7 +1005,9 @@ def main() -> int:
     canon = json.dumps(res, sort_keys=True, separators=(",", ":")).encode("utf-8")
     domain = b"JUBILEE-AI-V10-BGE-M3-1000FACT-BENCH\x00"
     sig = ed25519_sign(seed, domain + canon)
-    assert ed25519_verify(bytes.fromhex(pub_hex), domain + canon, sig)
+    verified = ed25519_verify(bytes.fromhex(pub_hex), domain + canon, sig)
+    if not verified:
+        raise RuntimeError("Offline Ed25519 verification failed on newly signed receipt")
 
     sealed = {
         "payload": res,

@@ -39,13 +39,18 @@ TARGETS = [
 ]
 
 FP_X64_RE = re.compile(
-    r"\b(?:xmm\d+|ymm\d+|zmm\d+|mm[0-7]|st\(\d+\))\b|"
-    r"^\s*(?:v?(?:add|sub|mul|div|sqrt|cvt|mov|cmp|comi|ucomi|max|min|and|or|xor|pxor|por|pand|pshuf|punpck|padd|psub|pmul|fmadd|fmsub|fnmadd|fnmsub)(?:ss|sd|ps|pd|dqa|dqu|aps|apd)|"
-    r"f(?:ld|st|stp|add|sub|mul|div|chs|abs|sqrt|com|init|wait|xsave|xrstor))\b",
+    r"(?:^|[\s,(%])(?:xmm\d+|ymm\d+|zmm\d+|mm[0-7]|st(?:\(\d+\))?|k[0-7])\b|"
+    r"^\s*(?:v?(?:add|sub|mul|div|sqrt|cvt|mov|cmp|comi|ucomi|max|min|and|or|xor|pxor|por|pand|pshuf|punpck|padd|psub|pmul|fmadd|fmsub|fnmadd|fnmsub|zero(?:upper|all)|broadcast|gather|scatter|perm|blend|extract|insert|pack|round|rcp|rsqrt)(?:ss|sd|ps|pd|ph|sh|bf16|dqa|dqu|aps|apd|s|d|q|w|b)?\b|"
+    r"f(?:ld|st|add|sub|mul|div|i(?:ld|st|add|sub|mul|div|com)|chs|abs|sqrt|cos|sin|tan|ptan|patan|com|ucom|xch|init|ninit|wait|scale|prem|2xm1|yl2x|xsave|xrstor|emms|stenv|ldenv|stcw|ldcw|stsw|save|rstor|decstp|incstp|free|nop|cmov)[a-z0-9]*\b|"
+    r"(?:emms|femms|wait|ldmxcsr|stmxcsr|vldmxcsr|vstmxcsr|fxsave\w*|fxrstor\w*|xsave\w*|xrstor\w*)\b)",
     re.IGNORECASE,
 )
-FP_ARM64_RE = re.compile(
-    r"^\s*(?:f(?:add|sub|mul|div|madd|msub|nmadd|nmsub|mov|cmp|cmpe|csel|cvt|neg|abs|sqrt|max|min|rint|recpe|rsqrte)|scvtf|ucvtf|fcvtzs|fcvtzu|ld[1-4]|st[1-4])\b|\b[vqdshb]\d+\b",
+ARM64_FP_OP_RE = re.compile(
+    r"^(?:f\w+|scvtf|ucvtf|fcvt\w*|ld[1-4]r?|st[1-4]|dup|ins|umov|smov|tbl|tbx|zip[12]|uzp[12]|trn[12]|rev(?:16|32|64)|ext|cnt|abs|neg|addp|addv|smax|smin|umax|umin|mla|mls|sq\w+|uq\w+|srshl|urshl|sha\w+|aes\w+|pmul\w*)$",
+    re.IGNORECASE,
+)
+ARM64_FP_REG_RE = re.compile(
+    r"(?<![#\w])(?:[vqdsbhz]\d+|p\d+|fpcr|fpsr|zcr_el\d+|smcr_el\d+)\b",
     re.IGNORECASE,
 )
 
@@ -139,7 +144,6 @@ def _disasm_zero_fp_audit(llvm_dll: C.CDLL, triple: str, text_bytes: bytes, base
         pc = 0
         n_insns = 0
         fp_hits = []
-        pat = FP_ARM64_RE if is_arm64 else FP_X64_RE
         while pc < len(text_bytes):
             sz = llvm_dll.LLVMDisasmInstruction(
                 ctx,
@@ -150,18 +154,19 @@ def _disasm_zero_fp_audit(llvm_dll: C.CDLL, triple: str, text_bytes: bytes, base
                 len(out_str),
             )
             if sz == 0:
+                fp_hits.append(f"UNDECODABLE_BYTES@0x{base_addr + pc:x}")
                 pc += 4 if is_arm64 else 1
                 continue
             asm = out_str.value.decode("ascii", "replace").strip()
             n_insns += 1
-            # For ARM64 avoid false positive on hex immediates like #0x1b4 or branch labels
             if is_arm64:
-                op = asm.split()[0].lower() if asm else ""
-                regs = re.findall(r"(?<![#\w])([vqds]\d+|h\d+)\b", asm.lower())
-                if op.startswith(("f", "scvtf", "ucvtf")) or regs:
+                parts = asm.split(None, 1)
+                op = parts[0].lower() if parts else ""
+                operands = parts[1].lower() if len(parts) > 1 else ""
+                if ARM64_FP_OP_RE.match(op) or ARM64_FP_REG_RE.search(operands):
                     fp_hits.append(asm)
             else:
-                if pat.search(asm):
+                if FP_X64_RE.search(asm):
                     fp_hits.append(asm)
             pc += sz
         return n_insns, fp_hits

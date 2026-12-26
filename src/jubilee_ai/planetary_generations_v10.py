@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import struct
 import sys
 from dataclasses import dataclass
 from fractions import Fraction
@@ -40,6 +41,28 @@ from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 import numpy as np
 
 _STD_NORMAL = NormalDist(0.0, 1.0)
+
+
+def _encode_exact_int_framed(v: int) -> bytes:
+    """Binary length-prefixed signed big-int encoding (immune to Python's 4,300-digit str() limit)."""
+    blen = max(1, (v.bit_length() + 8) // 8)
+    raw = v.to_bytes(blen, "big", signed=True)
+    return struct.pack("<I", len(raw)) + raw
+
+
+def _hash_integer_ledger(d_new: int, vals: Sequence[int]) -> str:
+    h = hashlib.sha256(b"LP_INT_LEDGER_V2\x00")
+    h.update(struct.pack("<Q", int(d_new)))
+    for v in vals:
+        h.update(_encode_exact_int_framed(int(v)))
+    return h.hexdigest()
+
+
+def _fraction_to_float_safe(q: Fraction) -> float:
+    try:
+        return float(q)
+    except OverflowError:
+        return math.inf if q.numerator > 0 else -math.inf
 
 
 def _reject_nested_bools(obj: object, name: str) -> None:
@@ -887,7 +910,7 @@ class LinearPortGenerationTransporter:
             self._T_frac = t_frac
             self.d_new = len(t_frac)
             self.d_old = len(t_frac[0])
-            T = np.array([[float(q) for q in row] for row in t_frac], dtype=np.float64)
+            T = np.array([[_fraction_to_float_safe(q) for q in row] for row in t_frac], dtype=np.float64)
             if not np.all(np.isfinite(T)):
                 raise ValueError("transport_matrix_T contains values overflowing float64")
             self.T = np.ascontiguousarray(T, dtype=np.float64)
@@ -971,7 +994,7 @@ class LinearPortGenerationTransporter:
             sum((T_q[r][c] * sx_q[c] for c in range(self.d_old)), Fraction(0, 1))
             for r in range(self.d_new)
         ]
-        out_x_f64 = np.array([float(q) for q in out_x_q], dtype=np.float64)
+        out_x_f64 = np.array([_fraction_to_float_safe(q) for q in out_x_q], dtype=np.float64)
         if sum_xxT is None and sum_xyT is None:
             return out_x_q, out_x_f64
 
@@ -994,7 +1017,7 @@ class LinearPortGenerationTransporter:
                 for r in range(self.d_new)
             ]
             res["sum_xxT_new_frac"] = TGT_q
-            res["sum_xxT_new"] = np.array([[float(q) for q in row] for row in TGT_q], dtype=np.float64)
+            res["sum_xxT_new"] = np.array([[_fraction_to_float_safe(q) for q in row] for row in TGT_q], dtype=np.float64)
         if sum_xyT is not None:
             C_q = _to_exact_fraction_2d(sum_xyT, "sum_xyT")
             if len(C_q) != self.d_old:
@@ -1005,7 +1028,7 @@ class LinearPortGenerationTransporter:
                 for r in range(self.d_new)
             ]
             res["sum_xyT_new_frac"] = TC_q
-            res["sum_xyT_new"] = np.array([[float(q) for q in row] for row in TC_q], dtype=np.float64)
+            res["sum_xyT_new"] = np.array([[_fraction_to_float_safe(q) for q in row] for row in TC_q], dtype=np.float64)
         return res
 
     @staticmethod
@@ -1015,10 +1038,12 @@ class LinearPortGenerationTransporter:
     ) -> Tuple[np.ndarray, str]:
         """Bit-exact overflow-free integer port transport returning (sum_z_new, canonical_sha256).
 
-        Rejects boolean, byte-buffer, and floating-point inputs, uses an overflow-certified ``int64``
+        Rejects MaskedArray, boolean, byte-buffer, and floating-point inputs, uses an overflow-certified ``int64``
         fast path when ``d_old * max(|T|) * max(|z|) < 2^62``, and automatically falls back to exact
-        arbitrary-precision Python integer arithmetic with identical canonical decimal SHA-256.
+        arbitrary-precision Python integer arithmetic with identical canonical binary-framed SHA-256.
         """
+        if isinstance(T_int, np.ma.MaskedArray) or isinstance(sum_z_int, np.ma.MaskedArray):
+            raise ValueError("Integer port transport rejects MaskedArray inputs")
         if (
             isinstance(T_int, np.ndarray)
             and isinstance(sum_z_int, np.ndarray)
@@ -1040,8 +1065,7 @@ class LinearPortGenerationTransporter:
             z_max = max(abs(int(np.min(sum_z_int))), abs(int(np.max(sum_z_int))))
             if d_old * t_max * z_max < (1 << 62):
                 out_i64 = T_int.astype(np.int64, copy=False) @ sum_z_int.astype(np.int64, copy=False)
-                payload = f"d={d_new}:" + ",".join(str(int(v)) for v in out_i64)
-                return out_i64, hashlib.sha256(payload.encode("ascii")).hexdigest()
+                return out_i64, _hash_integer_ledger(d_new, [int(v) for v in out_i64])
 
         # Arbitrary-precision exact integer path: inspect raw Python elements BEFORE NumPy upcasting
         t_rows_raw = T_int.tolist() if isinstance(T_int, np.ndarray) else T_int
@@ -1073,8 +1097,7 @@ class LinearPortGenerationTransporter:
             row_py = [_require_exact_int_scalar(v, "T_int") for v in row_items]
             out_py.append(sum(ti * zj for ti, zj in zip(row_py, z_py)))
 
-        payload = f"d={d_new}:" + ",".join(str(v) for v in out_py)
-        digest = hashlib.sha256(payload.encode("ascii")).hexdigest()
+        digest = _hash_integer_ledger(d_new, out_py)
         i64_min, i64_max = -(1 << 63), (1 << 63) - 1
         if all(i64_min <= v <= i64_max for v in out_py):
             out_arr = np.array(out_py, dtype=np.int64)

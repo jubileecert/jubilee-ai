@@ -2,10 +2,10 @@
 
 **Modal Run:** `ap-VhS89ik0mHOgX5h8pVgKcS` (`NVIDIA A100-SXM4-80GB`, PyTorch `2.6.0+cu124`, NumPy `2.2.2`, elapsed `278.96 s`)  
 **Sealed Receipt:** [`V10_2_2_PERFECTION_A100_RECEIPT.json`](V10_2_2_PERFECTION_A100_RECEIPT.json)  
-**Ed25519 Payload SHA-256:** `7ead22d02caa7a94672cabd425cf07aa12786ceb3269e6d8cf7782a625d35b70` (`offline_verified: true`, **`EPHEMERAL_SESSION_CSPRNG`** signing mode)
+**Ed25519 Payload SHA-256:** `7ead22d02caa7a94672cabd425cf07aa12786ceb3269e6d8cf7782a625d35b70` (`offline_verified: true`, **`EPHEMERAL_SESSION_CSPRNG`** signing mode; note `jubilee_ai_version: "10.2.1"` inside the archived receipt reflects the pre-tag version string before the `v10.2.2` release bump)
 
 > **Methodological Disclosure (v10.3.2):** The `100k` and `1M` CHORD scale corpora are synthetic 2-way blends seeded from `5,183` real SciFact `BAAI/bge-m3` docs (`94.8%`–`99.5%` blended). GPU query timings (`0.986 ms`, `1.863 ms`) time device search and survivor transfer, excluding host query packing and host top-k sorting.
-> **Provenance Disclosure (v10.3.3):** C/CUDA source hashes in [`V10_2_2_PERFECTION_MANIFEST.sha256`](V10_2_2_PERFECTION_MANIFEST.sha256) reflect post-run `v10.3.2`/`v10.3.3` overflow/VRAM-wipe hardening patches applied after this archived A100 receipt was recorded.
+> **Provenance Disclosure (v10.3.3):** Historical run-time C/CUDA/Lean source hashes are recorded as provenance comments in [`V10_2_2_PERFECTION_MANIFEST.sha256`](V10_2_2_PERFECTION_MANIFEST.sha256) so post-run `v10.3.2`/`v10.3.3` hardening patches to live `src/`/`lean/` sources remain clearly separated from the immutable archived A100 receipt.
 
 ---
 
@@ -13,7 +13,7 @@
 
 | Act | System / Benchmark | Key Verified Result (`[EMPIRICAL on Silicon]`) | Exactness / Invariant |
 |---|---|---|---|
-| **Act A (100k CPU)** | Single-Threaded C99 Per-Vector `hi8` (`100k × 1024` synthetic 2-way blends seeded from `5,183` real SciFact `BAAI/bge-m3` docs) | **`17.434 ms` p50** (`3.13×` faster than OpenBLAS `flat_f64` `54.646 ms`; `1.50×` faster than `Q7 f32` `26.190 ms`); **`93.88%` pruned**; enroll `4.69 s` (`16.7×` speedup) | **`0/50`** mismatches vs `int64`, **`5/5` `Hot == Cold`** |
+| **Act A (100k CPU)** | Single-Threaded C99 Per-Vector `hi8` (`100k × 1024` synthetic 2-way blends seeded from `5,183` real SciFact `BAAI/bge-m3` docs) | **`17.434 ms` p50** (`3.13×` faster than OpenBLAS `flat_f64` `54.646 ms`; `1.50×` faster than `Q7 f32` `26.190 ms`); **`93.88%` pruned**; enroll `4.69 s` (`18.0×` vs `v10.2.1` `84.4 s` / `17.6×` vs `v10.2.0` `82.39 s`) | **`0/50`** mismatches vs `int64`, **`5/5` `Hot == Cold`** |
 | **Act A (100k GPU)** | Hardware A100 CUDA DP4A (`jubilee_chord_cuda.cu`, `100k × 1024`) | **`0.986 ms` p50** (`55.4×` faster than CPU `flat_f64`; device search + survivor transfer only); **`98.441%` pruned** (`1,559` refined / `100,000`) | **`0/50`** mismatches vs `int64` |
 | **Act A (GDPR)** | `20,000`-Doc Live Deletion Storm (`100k → 80k`, 128-pole C99) | **`62.97 ms`** total (`3.15 µs/doc`), **`20,000/20,000`** Sticky `C*` re-enroll blocked | **`0`** deleted IDs leaked |
 | **Act B (1M GPU)** | **Hardware A100 CUDA DP4A (`1,000,000 × 1024` synthetic 2-way blends, `1M`-Scale!)** | **`1.863 ms` p50 (`p95 1.886 ms`) — `1.38×` faster kernel+transfer time than approximate PyTorch `float32` `torch.mv` (`2.566 ms`; excludes host query packing & host top-k sort)!** **`99.945%` pruned** (`551.4` refined / `1,000,000`) | **`0/20`** mismatches vs exact `int64` |
@@ -28,7 +28,7 @@
 ### Act A — `100,000 × 1024` Synthetic 2-Way Blends Seeded from `5,183` Real `BEIR SciFact` `BAAI/bge-m3` Docs
 - **Per-vector shift histogram (`100,000` vectors):** `sx=6`: `6,575` (`6.58%`), `sx=7`: `93,425` (`93.42%`), `sx=8`: `0` (eliminated slab-wide `sx=8` outlier poisoning!).
 - **C99 packing throughput:** `100,000 × 1024` packed in **`116.18 ms`** (`~860k vec/s` single-threaded).
-- **Enrollment speedup:** Fixing the unnecessary `0.499` half-integer bigint fallback margin to `0.499999` (`0/2,000` bigint diffs) reduced 100k enrollment from `78.55 s` to **`4.69 s`** (`16.7×` faster).
+- **Enrollment speedup:** Fixing the unnecessary `0.499` half-integer bigint fallback margin to `0.499999` (`0/2,000` bigint diffs) reduced 100k enrollment from the receipted `v10.2.1` `84.4 s` (`18.0×` faster; `82.39 s` in `V10_2_A100_TORTURE_PROOF_RECEIPT.json`, `17.6×` faster) to **`4.69 s`**.
 - **Exact Latency Comparison (50 real SciFact queries, `top_k=10`):**
   - CPU Flat Exact `float64` DGEMV: `54.646 ms` p50
   - CPU Flat `Q7` `float32` SGEMV: `26.190 ms` p50

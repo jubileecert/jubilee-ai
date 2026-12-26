@@ -138,6 +138,7 @@ class CascadeTrace:
     trace_witness_sha256: str
     bank_state_digest: Optional[str] = None
     init_register_sha256: Optional[str] = None
+    full_bank_scope: bool = True
 
 
 class SynchronousStigmergicCascade:
@@ -199,6 +200,33 @@ class SynchronousStigmergicCascade:
 
     def _hash_register(self, reg: np.ndarray) -> str:
         return hashlib.sha256(np.asarray(reg, dtype="<i8").tobytes()).hexdigest()
+
+    @staticmethod
+    def _new_trace_hasher(init_reg: np.ndarray) -> "hashlib._Hash":
+        h = hashlib.sha256(b"stigmergic_trace_v2:")
+        h.update(np.asarray(init_reg, dtype="<i8").tobytes())
+        return h
+
+    @staticmethod
+    def _update_trace_hasher(h: "hashlib._Hash", wtup: Sequence[str], reg: np.ndarray) -> None:
+        h.update(struct.pack(">Q", len(wtup)))
+        for s_id in wtup:
+            sb = s_id.encode("utf-8")
+            h.update(struct.pack(">Q", len(sb)))
+            h.update(sb)
+        h.update(np.asarray(reg, dtype="<i8").tobytes())
+
+    @staticmethod
+    def _subset_state_digest(full_digest: str, allowed: Sequence[str]) -> str:
+        h = hashlib.sha256(b"stigmergic_subset_v3:")
+        fd = full_digest.encode("ascii")
+        h.update(struct.pack(">QQ", len(fd), len(allowed)))
+        h.update(fd)
+        for sid in allowed:
+            sb = sid.encode("utf-8")
+            h.update(struct.pack(">Q", len(sb)))
+            h.update(sb)
+        return h.hexdigest()
 
     def _bank_state_digest_locked(self) -> str:
         h = hashlib.sha256()
@@ -276,17 +304,18 @@ class SynchronousStigmergicCascade:
         else:
             mh = None
         with self._lock:
-            state_digest = self._bank_state_digest_locked()
+            full_state_digest = self._bank_state_digest_locked()
+            is_full_bank = active_subset is None
             allowed = (
                 sorted(set(require_utf8_str(s, "active_subset[]") for s in active_subset) & set(self._skills.keys()))
                 if active_subset is not None
                 else sorted(self._skills.keys())
             )
+            state_digest = full_state_digest if is_full_bank else self._subset_state_digest(full_state_digest, allowed)
             horizon = len(allowed) if mh is None else min(mh, len(allowed))
             fired: Set[str] = set()
             waves: List[Tuple[str, ...]] = []
-            w_hasher = hashlib.sha256()
-            w_hasher.update(reg.tobytes())
+            w_hasher = self._new_trace_hasher(reg)
 
             for _ in range(horizon):
                 wave_fired = [
@@ -298,8 +327,7 @@ class SynchronousStigmergicCascade:
                 fired.update(wave_fired)
                 wtup = tuple(wave_fired)
                 waves.append(wtup)
-                w_hasher.update(("|".join(wtup) + ":").encode("utf-8"))
-                w_hasher.update(reg.tobytes())
+                self._update_trace_hasher(w_hasher, wtup, reg)
 
             return CascadeTrace(
                 final_register=reg,
@@ -309,6 +337,7 @@ class SynchronousStigmergicCascade:
                 trace_witness_sha256=w_hasher.hexdigest(),
                 bank_state_digest=state_digest,
                 init_register_sha256=init_sha,
+                full_bank_scope=is_full_bank,
             )
 
     def run_batch(
@@ -370,11 +399,38 @@ class SynchronousStigmergicCascade:
             canon = self._canon_id(sid)
             target_raw = self._live_canon.get(canon, sid)
             trace_bound = (
-                prior_trace.bank_state_digest is not None
+                prior_trace.full_bank_scope is True
+                and prior_trace.bank_state_digest is not None
                 and prior_trace.bank_state_digest == pre_digest
                 and prior_trace.init_register_sha256 is not None
                 and prior_trace.init_register_sha256 == init_sha
             )
+            if trace_bound:
+                # Verify prior_trace.trace_witness_sha256 & register_sha256 on pre-excision bank before prefix reuse
+                try:
+                    ver_reg = reg_init.copy()
+                    ver_seen: Set[str] = set()
+                    ver_hasher = self._new_trace_hasher(ver_reg)
+                    for wtup_v in prior_trace.waves:
+                        if not wtup_v:
+                            trace_bound = False
+                            break
+                        for s_v in wtup_v:
+                            if s_v not in self._skills or s_v in ver_seen:
+                                trace_bound = False
+                                break
+                            ver_seen.add(s_v)
+                        if not trace_bound:
+                            break
+                        ver_reg = self._apply_checked_wave(ver_reg, wtup_v)
+                        self._update_trace_hasher(ver_hasher, wtup_v, ver_reg)
+                    if trace_bound and (
+                        ver_hasher.hexdigest() != prior_trace.trace_witness_sha256
+                        or self._hash_register(ver_reg) != prior_trace.register_sha256
+                    ):
+                        trace_bound = False
+                except ValueError:
+                    trace_bound = False
 
             # Find earliest wave index where `sid` (or its canonical alias) fired
             cut_wave = len(prior_trace.waves)
@@ -395,15 +451,13 @@ class SynchronousStigmergicCascade:
             reg = reg_init.copy()
             fired: Set[str] = set()
             waves: List[Tuple[str, ...]] = []
-            w_hasher = hashlib.sha256()
-            w_hasher.update(reg.tobytes())
+            w_hasher = self._new_trace_hasher(reg)
             for w_idx in range(cut_wave):
                 wtup = tuple(s for s in prior_trace.waves[w_idx] if s in self._skills)
                 reg = self._apply_checked_wave(reg, wtup)
                 fired.update(wtup)
                 waves.append(wtup)
-                w_hasher.update(("|".join(wtup) + ":").encode("utf-8"))
-                w_hasher.update(reg.tobytes())
+                self._update_trace_hasher(w_hasher, wtup, reg)
 
             allowed = sorted(self._skills.keys())
             for _ in range(len(allowed)):
@@ -416,8 +470,7 @@ class SynchronousStigmergicCascade:
                 fired.update(wave_fired)
                 wtup = tuple(wave_fired)
                 waves.append(wtup)
-                w_hasher.update(("|".join(wtup) + ":").encode("utf-8"))
-                w_hasher.update(reg.tobytes())
+                self._update_trace_hasher(w_hasher, wtup, reg)
 
             repaired = CascadeTrace(
                 final_register=reg,
@@ -427,6 +480,7 @@ class SynchronousStigmergicCascade:
                 trace_witness_sha256=w_hasher.hexdigest(),
                 bank_state_digest=self._bank_state_digest_locked(),
                 init_register_sha256=init_sha,
+                full_bank_scope=True,
             )
             return repaired, cut_wave
 

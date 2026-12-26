@@ -100,7 +100,9 @@ class TestV60FinalHorizon(unittest.TestCase):
         bank.enroll_unit(u0)
         bank.enroll_unit(u1)
         x_in = np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
-        closed, margin = bank.certify_gate_closed_ball("u1", x_in, upstream_perturbation_rho=2.0)
+        closed, margin = bank.certify_gate_closed_ball(
+            "u1", x_in, upstream_perturbation_rho=2.0, h_cold_by_layer={0: x_in}
+        )
         self.assertTrue(closed)
         self.assertGreaterEqual(margin, 1.5)
         id_fns = [lambda v: v, lambda v: v]

@@ -758,25 +758,26 @@ class TestOP77Wave2SiliconDPHardening(unittest.TestCase):
             ingest.learn("r1", scope="s", canonical_fact="zombie payload")
         self.assertNotIn("r1", ingest._records)
 
-        # W2-10-S07-F04: SQLite authorizer stale-price detector (no regex FP/FN!)
+        # W2-10-S07-F04: SQLite authorizer stale-price detector (no regex FP/FN!; repo-only when benchmarks/ present)
         mod_path = (
             pathlib.Path(__file__).resolve().parent.parent
             / "benchmarks"
             / "compose_cl_and_clbench_2026"
             / "run_composecl_clbench_a100_modal.py"
         )
-        spec = importlib.util.spec_from_file_location("clbench_modal_helper", str(mod_path))
-        self.assertIsNotNone(spec)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)  # type: ignore[union-attr]
-        detect = mod.detect_stale_price_read_sqlite
-        self.assertTrue(detect("SELECT AVG(prc) FROM items_g2"))
-        self.assertTrue(detect("SELECT AVG(p.prc_usd) FROM items_g2 AS p"))
-        self.assertTrue(detect('WITH c AS (SELECT "prc" FROM items_g2) SELECT AVG("prc") FROM c'))
-        self.assertFalse(detect("SELECT prc_v2 / 100.0 AS prc FROM items_g2"))
-        self.assertFalse(detect("SELECT AVG(prc_v2) FROM items_g2 -- formerly prc"))
-        self.assertFalse(detect("SELECT 'prc' AS lbl, AVG(prc_v2) FROM items_g2"))
-        self.assertFalse(detect("SELECT AVG(prc) FROM items_g1"))
+        if mod_path.is_file():
+            spec = importlib.util.spec_from_file_location("clbench_modal_helper", str(mod_path))
+            self.assertIsNotNone(spec)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)  # type: ignore[union-attr]
+            detect = mod.detect_stale_price_read_sqlite
+            self.assertTrue(detect("SELECT AVG(prc) FROM items_g2"))
+            self.assertTrue(detect("SELECT AVG(p.prc_usd) FROM items_g2 AS p"))
+            self.assertTrue(detect('WITH c AS (SELECT "prc" FROM items_g2) SELECT AVG("prc") FROM c'))
+            self.assertFalse(detect("SELECT prc_v2 / 100.0 AS prc FROM items_g2"))
+            self.assertFalse(detect("SELECT AVG(prc_v2) FROM items_g2 -- formerly prc"))
+            self.assertFalse(detect("SELECT 'prc' AS lbl, AVG(prc_v2) FROM items_g2"))
+            self.assertFalse(detect("SELECT AVG(prc) FROM items_g1"))
 
     # ------------------------------------------------------------------
     # 8. Deep Evolution, Deep Grassmann Growth & Stigmergic Multi-Hop

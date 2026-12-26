@@ -94,11 +94,51 @@ def _encode_exact_int_framed(v: int) -> bytes:
     return struct.pack("<I", len(raw)) + raw
 
 
+def _fmt_int_safe(v: int) -> str:
+    return f"<int:{v.bit_length()}b>" if v.bit_length() > 128 else str(v)
+
+
+def _int_to_finite_float(v: int, name: str) -> float:
+    try:
+        out = float(v)
+    except OverflowError as exc:
+        raise ValueError(f"{name} overflowed float64 bounds.") from exc
+    if not math.isfinite(out):
+        raise ValueError(f"{name} overflowed float64 bounds.")
+    return out
+
+
+def _scaled_int_ldexp(n: int, neg_shift: int, name: str) -> float:
+    """Compute exact-rounded float64(n * 2^(-neg_shift)) for arbitrary non-negative ints without OverflowError."""
+    if n == 0:
+        return 0.0
+    eff_bits = n.bit_length() - neg_shift
+    if eff_bits < -1080:
+        return 0.0
+    if eff_bits > 1025:
+        raise ValueError(f"{name} overflowed float64 bounds.")
+    # Shift n down so its remaining value fits cleanly inside normal float64 range before ldexp
+    drop = max(0, n.bit_length() - 60)
+    if drop == 0:
+        out = math.ldexp(float(n), -neg_shift)
+    else:
+        rem_shift = neg_shift - drop
+        if rem_shift >= 0:
+            q = Fraction(n, 1 << neg_shift) if neg_shift <= 2048 else Fraction(n >> drop, 1 << rem_shift)
+            out = _fraction_to_float_safe(q)
+        else:
+            q = Fraction(n, 1) * (1 << (-rem_shift)) if (-rem_shift) <= 1024 else Fraction(n >> drop, 1) * (1 << (-rem_shift))
+            out = _fraction_to_float_safe(q)
+    if not math.isfinite(out):
+        raise ValueError(f"{name} overflowed float64 bounds.")
+    return out
+
+
 def _fraction_to_float_safe(q: Fraction) -> float:
     try:
         return float(q)
     except OverflowError:
-        return math.copysign(math.inf, q.numerator)
+        return math.inf if q.numerator > 0 else -math.inf
 
 
 class OmittedSiblingBlockAnchorStore:
@@ -135,9 +175,9 @@ class OmittedSiblingBlockAnchorStore:
         self.block_height = _require_pos_int(block_height, "block_height")
         max_sc = _require_pos_int(max_total_scalars, "max_total_scalars")
         # Bound branching ** block_height BEFORE exponentiation / eager allocation (`W2-10-S05-F08`)
-        if self.block_height * math.log2(float(self.branching)) > 30.0:
+        if self.block_height * math.log2(self.branching) > 30.0:
             raise ValueError(
-                f"block_size={self.branching}^{self.block_height} exceeds allocation safety limit (2^30)."
+                f"block_size={_fmt_int_safe(self.branching)}^{_fmt_int_safe(self.block_height)} exceeds allocation safety limit (2^30)."
             )
         self.block_size = self.branching ** self.block_height
         self.num_slots = self.num_blocks * self.block_size
@@ -320,8 +360,10 @@ class OmittedSiblingBlockAnchorStore:
         if b < 2:
             raise ValueError(f"branching must be >= 2, got {b}")
         k = _require_pos_int(block_height, "block_height")
-        if k * math.log2(float(b)) > 30.0:
-            raise ValueError(f"block_size={b}^{k} exceeds allocation safety limit (2^30).")
+        if k * math.log2(b) > 30.0:
+            raise ValueError(
+                f"block_size={_fmt_int_safe(b)}^{_fmt_int_safe(k)} exceeds allocation safety limit (2^30)."
+            )
         if isinstance(slots, np.ndarray):
             if slots.ndim != 2 or slots.shape[0] == 0 or slots.shape[1] == 0:
                 raise ValueError(f"Expected non-empty 2D integer matrix, got shape {slots.shape}")
@@ -370,18 +412,23 @@ class OmittedSiblingBlockAnchorStore:
             raise ValueError(f"block_height ({k}) cannot exceed full_tree_height ({J})")
         if off >= q:
             raise ValueError(f"offset_alphabet_bits ({off}) must be strictly less than q_bits ({q})")
-        # Overflow-free ldexp evaluation handles arbitrary J, k without float(2**J) OverflowError (`W2-10-S05-F08`)
-        root_contrib = 0.0 if J > 1080 else math.ldexp(float(q + J), -J)
-        old_per_slot = root_contrib + sum(math.ldexp(float(off + 1 + t), -t) for t in range(min(J, 1080)))
-        anchor_contrib = 0.0 if k > 1080 else math.ldexp(float(q + k), -k)
-        retained_contrib = sum(math.ldexp(float(off + 1 + t), -(t + 1)) for t in range(min(k, 1080)))
+        # Overflow-free ldexp evaluation handles arbitrary q, J, k without OverflowError (`W3-04-S06-F06`)
+        root_contrib = _scaled_int_ldexp(q + J, J, "root_contrib")
+        old_per_slot = root_contrib + sum(_scaled_int_ldexp(off + 1 + t, t, "vi1_level") for t in range(min(J, 1080)))
+        anchor_contrib = _scaled_int_ldexp(q + k, k, "anchor_contrib")
+        retained_contrib = sum(_scaled_int_ldexp(off + 1 + t, t + 1, "retained_level") for t in range(min(k, 1080)))
         new_per_slot = anchor_contrib + retained_contrib
+        worst_writes = _int_to_finite_float(1 + (b - 1) * k, "worst_case_record_writes")
+        full_writes = _int_to_finite_float(2 * J, "full_tree_immediate_writes")
+        bits_saved = old_per_slot - new_per_slot
+        if not (math.isfinite(old_per_slot) and math.isfinite(new_per_slot) and math.isfinite(bits_saved)):
+            raise ValueError("VI.1 bit bill metrics overflowed float64 bounds.")
         return {
             "vi1_full_tree_bits_per_scalar": old_per_slot,
             "omitted_sibling_block_bits_per_scalar": new_per_slot,
-            "bits_saved_per_scalar": old_per_slot - new_per_slot,
-            "worst_case_record_writes": float(1 + (b - 1) * k),
-            "full_tree_immediate_writes": float(2 * J),
+            "bits_saved_per_scalar": bits_saved,
+            "worst_case_record_writes": worst_writes,
+            "full_tree_immediate_writes": full_writes,
         }
 
 
@@ -440,19 +487,22 @@ class TernaryDifferenceCohortTree:
         if b < 2:
             raise ValueError("branching must be >= 2")
         J, imm = TernaryDifferenceCohortTree.immediate_rewrites(U, b)
+        b_f = _int_to_finite_float(b, "branching")
+        J_f = _int_to_finite_float(J, "height_J")
+        imm_f = _int_to_finite_float(imm, "immediate_rewrites")
         z = lam * tau
         if z == 0.0:
             return {
-                "branching": float(b),
-                "height_J": float(J),
+                "branching": b_f,
+                "height_J": J_f,
                 "z_lambda_tau": 0.0,
-                "lower_bound_L": float(imm),
-                "synchronized_epoch_cost_S": float(imm),
+                "lower_bound_L": imm_f,
+                "synchronized_epoch_cost_S": imm_f,
                 "sparse_quadratic_excess": 0.0,
             }
         if not math.isfinite(z):
             raise ValueError("deletion_rate_lambda * latency_window_tau overflowed float64")
-        log_b = math.log(float(b))
+        log_b = math.log(b)
         log_z = math.log(z)
         L = 0.0
         sync_S = 0.0
@@ -461,32 +511,35 @@ class TernaryDifferenceCohortTree:
             log_u = log_z - float(i) * log_b
             if log_u < -700.0:
                 u = 0.0
-                L += float(b)
-                sync_S += float(b)
+                L += b_f
+                sync_S += b_f
             elif log_u > 700.0:
                 L += 0.0
                 sync_S += 0.0
             else:
                 u = math.exp(log_u)
-                L += float(b) / (1.0 + u)
+                L += b_f / (1.0 + u)
                 if u < 1e-6:
                     # Exact Taylor expansion b * (1 - exp(-u)) / u = b * (1 - u/2 + u^2/6 - u^3/24)
                     # prevents underflow S < L when z * b^{-i} is tiny/subnormal (C02-F17)
-                    sync_S += float(b) * (1.0 - 0.5 * u + (u * u) / 6.0 - (u * u * u) / 24.0)
+                    sync_S += b_f * (1.0 - 0.5 * u + (u * u) / 6.0 - (u * u * u) / 24.0)
                 else:
-                    sync_S += float(b) * (-math.expm1(-u)) / u
+                    sync_S += b_f * (-math.expm1(-u)) / u
             if i >= 1:
                 log_p = -float(i) * log_b
                 if log_p > -700.0:
                     p_i = math.exp(log_p)
-                    sparse_coeff += 0.5 * float(b) * p_i * (1.0 - p_i)
+                    sparse_coeff += 0.5 * b_f * p_i * (1.0 - p_i)
+        excess = sparse_coeff * z * z
+        if not (math.isfinite(L) and math.isfinite(sync_S) and math.isfinite(excess)):
+            raise ValueError("Synchronized epoch rewrite metrics overflowed float64 bounds.")
         return {
-            "branching": float(b),
-            "height_J": float(J),
+            "branching": b_f,
+            "height_J": J_f,
             "z_lambda_tau": z,
             "lower_bound_L": L,
             "synchronized_epoch_cost_S": sync_S,
-            "sparse_quadratic_excess": sparse_coeff * z * z,
+            "sparse_quadratic_excess": excess,
         }
 
 
@@ -535,7 +588,8 @@ class CanonicalCoveringZeroFNRouter:
         self._max_total_postings = _require_pos_int(max_total_postings, "max_total_postings")
         self._max_tombstones = _require_pos_int(max_tombstones, "max_tombstones")
         # Grid cell side length h so cell half-diagonal <= (eps / 2) * rho => locality <= 1 + eps
-        self.cell_step = (self.eps * self.rho) / math.sqrt(float(self.dim))
+        dim_f = _int_to_finite_float(self.dim, "intrinsic_dim")
+        self.cell_step = (self.eps * self.rho) / math.sqrt(dim_f)
         if not math.isfinite(self.cell_step) or self.cell_step <= 0.0:
             raise ValueError("cell_step underflowed or overflowed float64")
         self.half_diag = 0.5 * self.eps * self.rho

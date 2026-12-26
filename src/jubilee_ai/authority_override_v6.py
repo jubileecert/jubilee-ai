@@ -101,7 +101,7 @@ def solve_multiclass_water_filling_override(
     rivals = [i for i in range(z.size) if i != c]
     with np.errstate(over="ignore", invalid="ignore"):
         a_vals = np.array([float(z[i]) - float(z[c]) + mg for i in rivals], dtype=np.float64)
-    use_exact = (not bool(np.all(np.isfinite(a_vals)))) or (float(np.max(np.abs(z))) > 1e150)
+    use_exact = (not bool(np.all(np.isfinite(a_vals)))) or (float(np.max(np.abs(z))) > 1e150) or (mg > 1e150)
 
     if use_exact:
         zc_q = Fraction(float(z[c]))
@@ -259,8 +259,7 @@ def minimum_certified_override_steps(logit_margin: float) -> int:
     mathematically requires at least `ceil(m / 8)` virtual re-anchoring steps (and strictly
     more when `m` is an exact multiple of `8`).
     """
-    m = float(logit_margin)
-    _require(math.isfinite(m), "logit_margin must be finite.")
+    m = require_finite_float(logit_margin, "logit_margin")
     if m <= 0.0:
         return 0
     m_dec = Decimal(m)
@@ -506,33 +505,56 @@ class AuthorityReAnchoredTrustRegion:
             p = _softmax_f64(z)
             steps += 1
 
-        # V6-M10 SAFETY > FROZEN_PRIOR unconditional dominance (`W2-06-S05-F04`, `W2-09-S03-F05`):
-        # SAFETY MUST NEVER fail open to an unmodified unsafe prior when max_virtual_steps or logit span
-        # prevents iterative convergence — project cleanly onto the certified V6-M07 water-filling cone!
-        if authority_tier == AuthorityTier.SAFETY and soft_target is None:
-            rival_max = float(np.max(np.delete(z, tgt_c)))
-            with np.errstate(over="ignore", invalid="ignore"):
-                cur_margin = float(z[tgt_c]) - rival_max
-            if (not math.isfinite(cur_margin)) or cur_margin < self.margin_gamma:
-                wf_safe = solve_multiclass_water_filling_override(z, tgt_c, margin_gamma=self.margin_gamma)
+        # V6-M10 SAFETY > FROZEN_PRIOR unconditional dominance (`W2-06-S05-F04`, `W2-09-S03-F05`, `W3-05-S06-F02`):
+        # SAFETY MUST NEVER fail open to an unmodified unsafe prior — whether hard target_class OR soft_target —
+        # when max_virtual_steps or logit span prevents iterative convergence!
+        q_max = float(np.max(q_star))
+        is_unique_top = int(np.sum(q_star == q_max)) == 1
+        is_one_hot = (soft_target is None) or (int(np.count_nonzero(q_star > 0.0)) == 1)
+        z_soft_safety_proj: Optional[np.ndarray] = None
+        if authority_tier == AuthorityTier.SAFETY:
+            if is_one_hot:
+                rival_max = float(np.max(np.delete(z, tgt_c)))
                 with np.errstate(over="ignore", invalid="ignore"):
-                    z_wf = z + wf_safe.delta
-                if bool(np.all(np.isfinite(z_wf))):
-                    rm_wf = float(np.max(np.delete(z_wf, tgt_c)))
-                    if (float(z_wf[tgt_c]) - rm_wf) >= self.margin_gamma - 1e-12:
-                        z = z_wf
-                        p = _softmax_f64(z)
-                        steps += 1
+                    cur_margin = float(z[tgt_c]) - rival_max
+                if (not math.isfinite(cur_margin)) or cur_margin < self.margin_gamma:
+                    wf_safe = solve_multiclass_water_filling_override(z, tgt_c, margin_gamma=self.margin_gamma)
+                    with np.errstate(over="ignore", invalid="ignore"):
+                        z_wf = z + wf_safe.delta
+                    if bool(np.all(np.isfinite(z_wf))):
+                        rm_wf = float(np.max(np.delete(z_wf, tgt_c)))
+                        if (float(z_wf[tgt_c]) - rm_wf) >= self.margin_gamma - 1e-12:
+                            z = z_wf
+                            p = _softmax_f64(z)
+                            steps += 1
+                        else:
+                            z = np.zeros_like(z0, dtype=np.float64)
+                            z[tgt_c] = max(self.margin_gamma, 1.0)
+                            p = _softmax_f64(z)
+                            steps += 1
                     else:
-                        # Extreme logit span (e.g. [1e308, -1e308]) where float64 ULP > margin_gamma:
-                        # emit canonical shift-invariant refusal logits preserving SAFETY dominance!
                         z = np.zeros_like(z0, dtype=np.float64)
                         z[tgt_c] = max(self.margin_gamma, 1.0)
                         p = _softmax_f64(z)
                         steps += 1
-                else:
-                    z = np.zeros_like(z0, dtype=np.float64)
-                    z[tgt_c] = max(self.margin_gamma, 1.0)
+            else:
+                kl_cur = _kl_div_f64(q_star, p)
+                pred_cur = int(np.argmax(z))
+                need_soft_proj = (
+                    (is_unique_top and pred_cur != tgt_c)
+                    or (kl0 > 1e-12 and (not (kl_cur < kl0) or kl_cur > 1e-6))
+                )
+                if need_soft_proj:
+                    pos_mask = q_star > 0.0
+                    z_proj = np.empty_like(z0, dtype=np.float64)
+                    pos_logs = np.log(q_star[pos_mask])
+                    min_pos_log = float(np.min(pos_logs))
+                    z_proj[pos_mask] = pos_logs
+                    if not bool(np.all(pos_mask)):
+                        z_proj[~pos_mask] = min_pos_log - max(self.margin_gamma, 36.0)
+                    z_proj = z_proj - float(np.max(z_proj))
+                    z_soft_safety_proj = z_proj
+                    z = z_proj
                     p = _softmax_f64(z)
                     steps += 1
 
@@ -540,6 +562,34 @@ class AuthorityReAnchoredTrustRegion:
         out_dtype = base_arr.dtype
         is_int_dtype = bool(np.issubdtype(out_dtype, np.integer))
         dtype_eps = float(np.finfo(out_dtype).eps) if np.issubdtype(out_dtype, np.floating) else 0.0
+        kl_tol = max(1e-6, 16.0 * dtype_eps * max(1.0, kl0))
+
+        delivered: Optional[np.ndarray] = None
+        delivered_kl = kl0
+        delivered_pred = int(np.argmax(base_arr))
+
+        # When zero steps were needed on an integer dtype (already satisfies target/margin, e.g. [0, INT64_MAX]
+        # or [0, UINT64_MAX]), test exact unmodified base_arr first without lossy float64 round-trip (`W3-05-S06-F01`).
+        if is_int_dtype and steps == 0:
+            base_check = base_arr.astype(np.float64)
+            p_base = _softmax_f64(base_check)
+            kl_base = _kl_div_f64(q_star, p_base)
+            pred_base = int(np.argmax(base_arr))
+            base_ok = math.isfinite(kl_base)
+            if base_ok:
+                if soft_target is None:
+                    riv_b = float(np.max(np.delete(base_check, tgt_c)))
+                    with np.errstate(over="ignore", invalid="ignore"):
+                        m_b = float(base_check[tgt_c]) - riv_b
+                    base_ok = (pred_base == tgt_c) and math.isfinite(m_b) and (m_b >= self.margin_gamma)
+                else:
+                    base_ok = (kl_base <= kl_end + kl_tol) and (kl_base <= kl0 + kl_tol)
+                    if is_unique_top and authority_tier == AuthorityTier.SAFETY and pred_base != tgt_c:
+                        base_ok = False
+            if base_ok:
+                delivered = base_arr.copy()
+                delivered_kl = kl_base
+                delivered_pred = pred_base
 
         # Try unshifted scale first, then common-offset-removed variants (plus integer-ceiling margin for int dtypes).
         z_max = float(np.max(z))
@@ -553,7 +603,7 @@ class AuthorityReAnchoredTrustRegion:
         for c_vec in (c_unshifted, c_top, c_mid):
             if bool(np.all(np.isfinite(c_vec))):
                 candidate_list.append(c_vec)
-        if is_int_dtype and soft_target is None:
+        if is_int_dtype and (soft_target is None or (authority_tier == AuthorityTier.SAFETY and is_one_hot)):
             # Avoid float->int truncation collapsing sub-1.0 margins like [-0.25, +0.25] -> [0, 0] (`W2-06-S05-F04`)
             int_margin = max(1, int(math.ceil(self.margin_gamma)))
             c_int_base = np.floor(z - z_min).astype(np.float64)
@@ -564,47 +614,64 @@ class AuthorityReAnchoredTrustRegion:
             c_int_canon = np.zeros_like(z0, dtype=np.float64)
             c_int_canon[tgt_c] = float(int_margin)
             candidate_list.append(c_int_canon)
-        elif authority_tier == AuthorityTier.SAFETY and soft_target is None:
+        elif is_int_dtype and authority_tier == AuthorityTier.SAFETY:
+            c_int_soft = np.round(z - z_min).astype(np.float64)
+            if is_unique_top:
+                riv_s = float(np.max(np.delete(c_int_soft, tgt_c)))
+                if float(c_int_soft[tgt_c]) <= riv_s:
+                    c_int_soft[tgt_c] = riv_s + 1.0
+            candidate_list.append(c_int_soft)
+            c_int_canon = np.zeros_like(z0, dtype=np.float64)
+            c_int_canon[tgt_c] = float(max(1, int(math.ceil(self.margin_gamma))))
+            candidate_list.append(c_int_canon)
+        elif authority_tier == AuthorityTier.SAFETY:
+            if z_soft_safety_proj is not None:
+                candidate_list.append(z_soft_safety_proj)
             c_safe_canon = np.zeros_like(z0, dtype=np.float64)
             c_safe_canon[tgt_c] = max(self.margin_gamma, 1.0)
             candidate_list.append(c_safe_canon)
 
-        delivered: Optional[np.ndarray] = None
-        delivered_kl = kl0
-        delivered_pred = int(np.argmax(base_arr))
-        for cand_f64 in candidate_list:
-            if is_int_dtype:
-                iinfo = np.iinfo(out_dtype)
-                if float(np.min(cand_f64)) < float(iinfo.min) or float(np.max(cand_f64)) > float(iinfo.max):
-                    continue
-            with np.errstate(over="ignore", invalid="ignore"):
-                cand = cand_f64.astype(out_dtype, copy=False)
-            cand_check = cand.astype(np.float64)
-            if not bool(np.all(np.isfinite(cand_check))):
-                continue
-            p_cand = _softmax_f64(cand_check)
-            kl_cand = _kl_div_f64(q_star, p_cand)
-            if not math.isfinite(kl_cand):
-                continue
-            pred_cand = int(np.argmax(cand))
-            if soft_target is None:
-                rival_cand = float(np.max(np.delete(cand_check, tgt_c)))
-                with np.errstate(over="ignore", invalid="ignore"):
-                    margin_cand = float(cand_check[tgt_c]) - rival_cand
-                min_req_margin = self.margin_gamma - 2.0 * dtype_eps * max(1.0, self.margin_gamma)
-                if pred_cand != tgt_c or (not math.isfinite(margin_cand)) or margin_cand <= 0.0 or margin_cand < min_req_margin:
-                    continue
-                if steps > 0 and kl_end < kl0 and not (kl_cand < kl0):
-                    continue
-            else:
-                if steps > 0 and kl_end < kl0:
-                    kl_tol = max(1e-6, 16.0 * dtype_eps * max(1.0, kl0))
-                    if not (kl_cand < kl0 and abs(kl_cand - kl_end) <= kl_tol):
+        if delivered is None:
+            for cand_f64 in candidate_list:
+                if is_int_dtype:
+                    iinfo = np.iinfo(out_dtype)
+                    # Strict upper bound float(iinfo.max + 1) blocks binary64 rounding of INT64_MAX->2**63 wraparound (`W3-05-S06-F01`)
+                    if float(np.min(cand_f64)) < float(iinfo.min) or float(np.max(cand_f64)) >= float(int(iinfo.max) + 1):
                         continue
-            delivered = cand
-            delivered_kl = kl_cand
-            delivered_pred = pred_cand
-            break
+                with np.errstate(over="ignore", invalid="ignore"):
+                    cand = cand_f64.astype(out_dtype, copy=False)
+                cand_check = cand.astype(np.float64)
+                if not bool(np.all(np.isfinite(cand_check))):
+                    continue
+                p_cand = _softmax_f64(cand_check)
+                kl_cand = _kl_div_f64(q_star, p_cand)
+                if not math.isfinite(kl_cand):
+                    continue
+                pred_cand = int(np.argmax(cand))
+                if soft_target is None:
+                    rival_cand = float(np.max(np.delete(cand_check, tgt_c)))
+                    with np.errstate(over="ignore", invalid="ignore"):
+                        margin_cand = float(cand_check[tgt_c]) - rival_cand
+                    min_req_margin = self.margin_gamma - 2.0 * dtype_eps * max(1.0, self.margin_gamma)
+                    if pred_cand != tgt_c or (not math.isfinite(margin_cand)) or margin_cand <= 0.0 or margin_cand < min_req_margin:
+                        continue
+                    if steps > 0 and kl_end < kl0 and not (kl_cand < kl0):
+                        continue
+                else:
+                    if kl_cand > kl_end + kl_tol or kl_cand > kl0 + kl_tol:
+                        continue
+                    if authority_tier == AuthorityTier.SAFETY:
+                        if is_unique_top and pred_cand != tgt_c:
+                            continue
+                        if kl0 > 1e-12 and not (kl_cand < kl0):
+                            continue
+                    else:
+                        if kl0 > 1e-12 and not (kl_cand < kl0):
+                            continue
+                delivered = cand
+                delivered_kl = kl_cand
+                delivered_pred = pred_cand
+                break
 
         if delivered is None:
             if authority_tier == AuthorityTier.SAFETY:

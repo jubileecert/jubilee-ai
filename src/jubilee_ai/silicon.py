@@ -2952,17 +2952,11 @@ class ThreeSlotRCUPool(Generic[T]):
             to_scrub.extend(ts0)
             to_drop.extend(td0)
             deadline = time.monotonic() + timeout
-            # Fence against ANY concurrent out-of-lock scrub whose buffer overlaps `new_payload` (`W06-A40-R2-F01`)!
-            while self._scrubbing_payloads and any(
-                self._payloads_share_memory(new_payload, inflight) for inflight in self._scrubbing_payloads
-            ):
-                # Do NOT wait on our own batch (already detached in `to_scrub` and not yet scrubbed)!
-                if any(
-                    any(inflight is mine for mine in to_scrub)
-                    and self._payloads_share_memory(new_payload, inflight)
-                    for inflight in self._scrubbing_payloads
-                ):
-                    # Drop overlapping item from our own not-yet-started scrub batch so live payload stays untouched!
+            free_slots: List[_RCUSlot[T]] = []
+            # Unified fence & grace-period wait loop under self._lock (`W06-A40-R2-F01`, `W3-04-S05-F01`):
+            # publish into a FREE slot ONLY when zero external entries in `_scrubbing_payloads` alias `new_payload`!
+            while True:
+                if to_scrub:
                     keep_scrub: List[Any] = []
                     for item in to_scrub:
                         if self._payloads_share_memory(new_payload, item):
@@ -2974,40 +2968,34 @@ class ThreeSlotRCUPool(Generic[T]):
                         else:
                             keep_scrub.append(item)
                     to_scrub = keep_scrub
-                    continue
+
+                has_external_scrub_alias = bool(
+                    self._scrubbing_payloads
+                    and any(
+                        self._payloads_share_memory(new_payload, inflight)
+                        for inflight in self._scrubbing_payloads
+                    )
+                )
+                free_slots = [s for s in self._slots if s.state == "FREE"]
+                if free_slots and not has_external_scrub_alias:
+                    break
+                if (
+                    (not has_external_scrub_alias)
+                    and (not free_slots)
+                    and (timeout <= 0.0 or self._all_retired_pinned_by_current_thread_locked())
+                ):
+                    break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0.0:
-                    scrub_conflict = True
+                    if has_external_scrub_alias:
+                        scrub_conflict = True
                     break
                 self._cond.wait(timeout=remaining)
+                ts_i, td_i = self._detach_retired_locked()
+                to_scrub.extend(ts_i)
+                to_drop.extend(td_i)
 
-            free_slots = [s for s in self._slots if s.state == "FREE"] if not scrub_conflict else []
-            if not scrub_conflict and not free_slots and timeout > 0.0 and not self._all_retired_pinned_by_current_thread_locked():
-                while not free_slots:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0.0:
-                        break
-                    self._cond.wait(timeout=remaining)
-                    ts_i, td_i = self._detach_retired_locked()
-                    to_scrub.extend(ts_i)
-                    to_drop.extend(td_i)
-                    free_slots = [s for s in self._slots if s.state == "FREE"]
-                    if not free_slots and self._all_retired_pinned_by_current_thread_locked():
-                        break
             if not scrub_conflict and free_slots:
-                # Re-check overlap against our own pending `to_scrub` before publishing so we never scrub a re-staged buffer!
-                if to_scrub:
-                    keep_scrub2: List[Any] = []
-                    for item in to_scrub:
-                        if self._payloads_share_memory(new_payload, item):
-                            for idx, entry in enumerate(self._scrubbing_payloads):
-                                if entry is item:
-                                    self._scrubbing_payloads.pop(idx)
-                                    break
-                            to_drop.append(item)
-                        else:
-                            keep_scrub2.append(item)
-                    to_scrub = keep_scrub2
                 target = free_slots[0]
                 target.state = "STAGING"
                 target.epoch = self._next_epoch
@@ -3449,7 +3437,7 @@ def run_sigkill_wal_crash_harness(
     control_cycles: int = 32,
     seed: int = 20261210,
     base_dir: Optional[Path] = None,
-    max_kill_delay_ms: float = 10.0,
+    max_kill_delay_ms: float = 40.0,
     max_workers: int = 6,
 ) -> Dict[str, Any]:
     """Real OS subprocess `SIGKILL` / `TerminateProcess` WAL crash-cut certification harness (C.6 / K-S2).
@@ -3533,6 +3521,7 @@ def run_sigkill_wal_crash_harness(
             or any(cdir.glob("wal.tmp*"))
             or any(cdir.glob("state.tmp*"))
             or any(cdir.glob("epoch.hwm.tmp*"))
+            or any(cdir.glob("events.wal.tmp*"))
         )
 
         # Verify fail-closed recovery + full cryptographic hash chain + monotonicity + leak bounds
@@ -3556,6 +3545,7 @@ def run_sigkill_wal_crash_harness(
             and not any(cdir.glob("wal.tmp*"))
             and not any(cdir.glob("state.tmp*"))
             and not any(cdir.glob("epoch.hwm.tmp*"))
+            and not any(cdir.glob("events.wal.tmp*"))
         )
         chain_valid = bool(recovered.verify_chain())
         min_expected_epoch = max(baseline_epoch, int(mon_state["max_committed_epoch"]))
@@ -3972,14 +3962,43 @@ _VERSION_ANCHOR_RE = re.compile(r"^\d+\.\d+(?:[.\-+_A-Za-z0-9]*)?\Z")
 _TP_KEY_RE = re.compile(r"^TP\d+\Z")
 
 
+_INVALID_LIVE_ANCHOR_TOKENS: frozenset[str] = frozenset(
+    {"UNMEASURED", "ABSTAIN", "UNKNOWN", "NONE", "NULL", "MOCK", "FAKE", "TBD", "PLACEHOLDER"}
+)
+_ABSTAIN_PLACEHOLDER_TAG_TOKENS: frozenset[str] = frozenset(
+    {"UNMEASURED", "ABSTAIN", "UNKNOWN", "NONE", "NULL", "TBD", "CONJECTURE", "PLACEHOLDER", "DESIGN"}
+)
+_SKIPPED_STAGE_TOKENS: frozenset[str] = frozenset(
+    {"ABSTAIN", "UNMEASURED", "SKIPPED", "PENDING", "UNRUN"}
+)
+
+
 def _is_valid_live_anchor_str(val: Any) -> bool:
-    """Reject empty strings, whitespace, `ABSTAIN_TOKEN`, and placeholder strings on live GPU claims."""
+    """Reject empty strings, whitespace, `ABSTAIN_TOKEN` variants, and placeholder strings on live GPU claims (`W3-10-S06-F02`)."""
     if not isinstance(val, str):
         return False
     s = val.strip()
-    if not s or s == ABSTAIN_TOKEN:
+    if not s:
         return False
-    return s.lower() not in {"unknown", "none", "null", "n/a", "unmeasured", "mock", "fake", "tbd"}
+    up = s.upper()
+    if up == ABSTAIN_TOKEN.upper() or up == "N/A":
+        return False
+    tokens = {tok for tok in _TOKEN_SPLIT_MODE_RE.split(up) if tok}
+    return not bool(tokens & _INVALID_LIVE_ANCHOR_TOKENS)
+
+
+def _is_abstain_or_placeholder_tag(val: Any) -> bool:
+    """Reject `ABSTAIN_TOKEN` and unmeasured/placeholder/design-spec epistemic tags unconditionally (`W3-10-S06-F01`)."""
+    if not isinstance(val, str):
+        return True
+    s = val.strip()
+    if not s:
+        return True
+    up = s.upper()
+    if up == ABSTAIN_TOKEN.upper() or up == "N/A":
+        return True
+    tokens = {tok for tok in _TOKEN_SPLIT_MODE_RE.split(up) if tok}
+    return bool(tokens & _ABSTAIN_PLACEHOLDER_TAG_TOKENS)
 
 
 def _is_valid_version_anchor_str(val: Any) -> bool:
@@ -4044,6 +4063,7 @@ _PROD_SIGNING_MODE_ALLOWLIST: frozenset[str] = frozenset(
         "PRODUCTION",
         "PROD",
         "ENV_PROVIDED",
+        "ENV_PROVIDED_ED25519",
         "ENV_ED25519",
         "ENV_KEY",
         "KMS",
@@ -4067,12 +4087,14 @@ _PROD_SIGNING_MODE_ALLOWLIST: frozenset[str] = frozenset(
 
 
 def _has_non_prod_mode_token(val: Any, *, is_epistemic_tag: bool = False) -> bool:
-    """Word-boundary & production-allowlist check avoiding substring false positives like HSM_DEVICE_KMS."""
-    if not isinstance(val, str):
+    """Word-boundary & production-allowlist check avoiding substring false positives like HSM_DEVICE_KMS (`W3-06-S03-F02`)."""
+    if val is None:
         return False
+    if not isinstance(val, str):
+        return not is_epistemic_tag
     up = val.strip().upper()
     if not up:
-        return False
+        return not is_epistemic_tag
     if "NON_PRODUCTION" in up or "NON-PRODUCTION" in up:
         return True
     tokens = {tok for tok in _TOKEN_SPLIT_MODE_RE.split(up) if tok}
@@ -4133,6 +4155,34 @@ def _validate_kill_bars_list(kb: Any) -> bool:
             continue
         return False
     return True
+
+
+def _has_signing_mode_conflict(envelope: Any, payload: Any) -> bool:
+    """Detect conflicting signing_mode/signing_key_mode/key_origin across outer envelope, payload, environment_anchors, and ed25519_signature (`W3-04-S05-F02`)."""
+    env_dict = envelope if isinstance(envelope, dict) else {}
+    pay_dict = payload if isinstance(payload, dict) else {}
+    env_anchors = pay_dict.get("environment_anchors") if isinstance(pay_dict.get("environment_anchors"), dict) else {}
+    ed_sig_env = env_dict.get("ed25519_signature")
+    ed_sig_env_ko = ed_sig_env.get("key_origin") if isinstance(ed_sig_env, dict) else None
+    ed_sig_pay = pay_dict.get("ed25519_signature")
+    ed_sig_pay_ko = ed_sig_pay.get("key_origin") if isinstance(ed_sig_pay, dict) else None
+    for field_name in ("signing_mode", "signing_key_mode", "key_origin"):
+        vals: List[Any] = []
+        for candidate in (
+            env_dict.get(field_name),
+            pay_dict.get(field_name),
+            env_anchors.get(field_name),
+        ):
+            if candidate is not None:
+                vals.append(candidate)
+        if field_name == "key_origin":
+            if ed_sig_env_ko is not None:
+                vals.append(ed_sig_env_ko)
+            if ed_sig_pay_ko is not None:
+                vals.append(ed_sig_pay_ko)
+        if len(vals) > 1 and any(v != vals[0] for v in vals[1:]):
+            return True
+    return False
 
 
 def _extract_signing_mode_values(envelope: Any, payload: Any) -> Tuple[Any, ...]:
@@ -4341,7 +4391,12 @@ def _summarize_receipt_scientific_status(
                 failed_kill_bar_stages.append(k)
                 continue
             st_u = raw_st.strip().upper()
-            if st_u in ("SKIPPED", "NOT_RUN", "UNRUN", "PENDING", "ABSTAIN", "UNMEASURED_ABSTAIN") or raw_st == ABSTAIN_TOKEN:
+            st_tokens = {t for t in _TOKEN_SPLIT_MODE_RE.split(st_u) if t}
+            if (
+                st_u in ("SKIPPED", "NOT_RUN", "UNRUN", "PENDING", "ABSTAIN", "UNMEASURED_ABSTAIN")
+                or st_u == ABSTAIN_TOKEN.upper()
+                or bool(st_tokens & _SKIPPED_STAGE_TOKENS)
+            ):
                 skipped_stages.append(k)
                 continue
             executed_stage_keys.append(k)
@@ -4439,6 +4494,7 @@ def audit_silicon_receipt(
     expected_stages: Optional[Sequence[str]] = None,
     require_complete_stages: bool = False,
     require_kill_bars_passed: bool = False,
+    allow_dev_signing_mode: bool = False,
 ) -> Dict[str, Any]:
     """Fail-closed Pass-5 §2.3 / SR-47 silicon receipt auditor enforcing NEG_01..NEG_08.
 
@@ -4542,8 +4598,13 @@ def audit_silicon_receipt(
     )
     has_py = env is not None and _is_valid_live_anchor_str(env.get("python_version"))
     epistemic_tag = receipt_payload.get("epistemic_tag")
-    tag_valid_str = isinstance(epistemic_tag, str) and len(epistemic_tag.strip()) > 0
+    tag_valid_str = (
+        isinstance(epistemic_tag, str)
+        and len(epistemic_tag.strip()) > 0
+        and not _is_abstain_or_placeholder_tag(epistemic_tag)
+    )
     tag_has_whitespace_tamper = isinstance(epistemic_tag, str) and (epistemic_tag != epistemic_tag.strip())
+    tag_dev_blocked = (not allow_dev_signing_mode) and _has_non_prod_mode_token(epistemic_tag, is_epistemic_tag=True)
     tag_upper = epistemic_tag.strip().upper() if isinstance(epistemic_tag, str) else ""
     is_multigpu_claim = ("MULTI" in tag_upper and "GPU" in tag_upper) or ("MULTIGPU" in tag_upper)
     is_live_claim = require_live_gpu_anchors or _is_live_gpu_claim_tag(tag_upper)
@@ -4559,6 +4620,7 @@ def audit_silicon_receipt(
         neg02_ok = (
             tag_valid_str
             and not tag_has_whitespace_tamper
+            and not tag_dev_blocked
             and has_kernel_sha
             and tree_sha_ok
             and kernel_sha_match
@@ -4572,6 +4634,7 @@ def audit_silicon_receipt(
         neg02_ok = (
             tag_valid_str
             and not tag_has_whitespace_tamper
+            and not tag_dev_blocked
             and has_kernel_sha
             and tree_sha_ok
             and kernel_sha_match
@@ -4580,7 +4643,19 @@ def audit_silicon_receipt(
         )
     checks["NEG_02_environment_and_kernel_anchors"] = neg02_ok
     if not neg02_ok:
-        reasons.append("NEG_02_MISSING_HARDWARE_OR_KERNEL_ANCHOR")
+        if tag_dev_blocked:
+            reasons.append("NEG_02_DEV_SIGNING_KEY_MODE_FORBIDDEN")
+        if (not tag_dev_blocked) or not (
+            tag_valid_str
+            and not tag_has_whitespace_tamper
+            and has_kernel_sha
+            and tree_sha_ok
+            and kernel_sha_match
+            and script_sha_match
+            and has_py
+            and ((not is_live_claim) or (has_live and has_gpu_cnt_ok and has_multigpu))
+        ):
+            reasons.append("NEG_02_MISSING_HARDWARE_OR_KERNEL_ANCHOR")
         if not kernel_sha_match:
             reasons.append("NEG_02_KERNEL_SOURCE_SHA_MISMATCH")
         if not script_sha_match:
@@ -4981,6 +5056,10 @@ def _get_benchmark_envelope_schema(envelope: Any) -> Optional[str]:
         return None
     s_val = envelope.get("schema")
     sv_val = envelope.get("schema_version")
+    if "schema" in envelope and s_val is not None and (not isinstance(s_val, str) or not s_val.strip()):
+        return None
+    if "schema_version" in envelope and sv_val is not None and (not isinstance(sv_val, str) or not sv_val.strip()):
+        return None
     if (
         isinstance(s_val, str)
         and s_val.strip()
@@ -5014,6 +5093,7 @@ def _audit_benchmark_signed_envelope(
     require_signature: bool,
     allow_dev_signing_mode: bool,
     allow_legacy_unbound_benchmark_schema: bool = False,
+    expected_signing_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Fail-closed verifier branch for whitelisted v4..v10 GPU benchmark signed envelopes (`B06-F06`)."""
     from ._ed25519 import ed25519_verify
@@ -5028,14 +5108,34 @@ def _audit_benchmark_signed_envelope(
         or ("ed25519_signature" in envelope)
         or ("hmac_signature" in envelope)
     )
+    if "version" in envelope:
+        env_ver = envelope.get("version")
+        pay_ver = payload.get("version")
+        man_ver = manifest_obj.get("version") if isinstance(manifest_obj, dict) else None
+        if not isinstance(env_ver, str) or not env_ver.strip():
+            mixed_schema_conflict = True
+        elif pay_ver is not None and env_ver != pay_ver:
+            mixed_schema_conflict = True
+        elif man_ver is not None and env_ver != man_ver:
+            mixed_schema_conflict = True
     if mixed_schema_conflict:
         reasons.append("NEG_00_MIXED_RECEIPT_SCHEMA")
+    meta_sig_ok = True
+    if "signature_domain" in envelope and envelope.get("signature_domain") is not None:
+        sd = envelope.get("signature_domain")
+        if sd != "jubilee_benchmark_envelope:v2":
+            meta_sig_ok = False
+            reasons.append("NEG_06_INVALID_ED25519_SIGNATURE")
     if "ed25519_verified_offline" in envelope and envelope.get("ed25519_verified_offline") is not True:
-        reasons.append("NEG_06_INVALID_ED25519_SIGNATURE")
+        meta_sig_ok = False
+        if "NEG_06_INVALID_ED25519_SIGNATURE" not in reasons:
+            reasons.append("NEG_06_INVALID_ED25519_SIGNATURE")
     if "signature_scheme" in envelope and envelope.get("signature_scheme") is not None:
         ss = envelope.get("signature_scheme")
         if not isinstance(ss, str) or ss.strip().lower() != "ed25519":
-            reasons.append("NEG_06_INVALID_ED25519_SIGNATURE")
+            meta_sig_ok = False
+            if "NEG_06_INVALID_ED25519_SIGNATURE" not in reasons:
+                reasons.append("NEG_06_INVALID_ED25519_SIGNATURE")
 
     # NEG_01: Manifest SHA-256 + manifest/payload source-tree SHA agreement
     rec_msha = payload.get("manifest_sha256")
@@ -5064,7 +5164,11 @@ def _audit_benchmark_signed_envelope(
 
     # NEG_02: Hardware & source-tree anchors + DEV signing-mode block
     epistemic_tag = payload.get("epistemic_tag")
-    tag_valid_str = isinstance(epistemic_tag, str) and len(epistemic_tag.strip()) > 0
+    tag_valid_str = (
+        isinstance(epistemic_tag, str)
+        and len(epistemic_tag.strip()) > 0
+        and not _is_abstain_or_placeholder_tag(epistemic_tag)
+    )
     tag_has_whitespace_tamper = isinstance(epistemic_tag, str) and (epistemic_tag != epistemic_tag.strip())
     tag_upper = epistemic_tag.strip().upper() if isinstance(epistemic_tag, str) else ""
     is_multigpu_claim = ("MULTI" in tag_upper and "GPU" in tag_upper) or ("MULTIGPU" in tag_upper)
@@ -5087,6 +5191,7 @@ def _audit_benchmark_signed_envelope(
         has_cuda = hw is not None and _is_valid_version_anchor_str(hw.get("cuda"))
         has_torch = hw is not None and _is_valid_version_anchor_str(hw.get("torch"))
         has_py = hw is not None and _is_valid_version_anchor_str(hw.get("python"))
+        py_field_ok = hw is not None and (("python" not in hw) or (hw.get("python") is None) or has_py)
         cc = hw.get("compute_capability") if hw is not None else None
         vram = hw.get("vram_gb") if hw is not None else None
         has_hw_spec = (
@@ -5100,26 +5205,46 @@ def _audit_benchmark_signed_envelope(
         has_multigpu = (not is_multigpu_claim) or (
             hw is not None and _is_real_int(hw.get("gpu_count")) and int(hw["gpu_count"]) >= 2
         )
-        hw_ok = has_gpu_name and has_cuda and has_torch and (has_py or has_hw_spec) and has_multigpu
+        hw_ok = has_gpu_name and has_cuda and has_torch and (has_py or has_hw_spec) and py_field_ok and has_multigpu
     else:
-        hw_ok = hw is not None and (
-            _is_valid_live_anchor_str(hw.get("python"))
-            or _is_valid_version_anchor_str(hw.get("torch"))
-            or _is_valid_live_anchor_str(hw.get("gpu_name"))
+        py_field_ok_nonlive = hw is not None and (
+            ("python" not in hw) or (hw.get("python") is None) or _is_valid_live_anchor_str(hw.get("python"))
+        )
+        hw_ok = (
+            hw is not None
+            and py_field_ok_nonlive
+            and (
+                _is_valid_live_anchor_str(hw.get("python"))
+                or _is_valid_version_anchor_str(hw.get("torch"))
+                or _is_valid_live_anchor_str(hw.get("gpu_name"))
+            )
         )
 
     signing_mode_only = _extract_signing_mode_values(envelope, payload)
+    non_null_signing_modes = [m for m in signing_mode_only if m is not None]
     # Epistemic tag is checked by word tokens; signing/key-origin fields use strict production allowlist.
+    # Require explicit non-empty signing_mode presence unless allow_dev_signing_mode=True (`W3-06-S04-F02`).
     dev_mode_blocked = (
         (
-            any(_has_non_prod_mode_token(m, is_epistemic_tag=False) for m in signing_mode_only)
+            len(non_null_signing_modes) == 0
+            or any(_has_non_prod_mode_token(m, is_epistemic_tag=False) for m in signing_mode_only)
             or _has_non_prod_mode_token(epistemic_tag, is_epistemic_tag=True)
         )
         and not allow_dev_signing_mode
     )
-    for f_nm in ("signing_mode", "signing_key_mode", "key_origin"):
-        if envelope.get(f_nm) is not None and payload.get(f_nm) is not None and envelope.get(f_nm) != payload.get(f_nm):
+    if expected_signing_mode is not None:
+        if (
+            not isinstance(expected_signing_mode, str)
+            or not expected_signing_mode.strip()
+            or not non_null_signing_modes
+            or any(
+                (not isinstance(m, str)) or (m.strip() != expected_signing_mode.strip())
+                for m in non_null_signing_modes
+            )
+        ):
             dev_mode_blocked = True
+    if _has_signing_mode_conflict(envelope, payload):
+        dev_mode_blocked = True
     neg02_ok = (
         tag_valid_str
         and not tag_has_whitespace_tamper
@@ -5182,7 +5307,12 @@ def _audit_benchmark_signed_envelope(
                 failed_kill_bar_stages.append(sk)
                 continue
             st_u = raw_st.strip().upper()
-            if st_u in ("SKIPPED", "NOT_RUN", "UNRUN", "PENDING", "ABSTAIN", "UNMEASURED_ABSTAIN") or raw_st == ABSTAIN_TOKEN:
+            st_tokens = {t for t in _TOKEN_SPLIT_MODE_RE.split(st_u) if t}
+            if (
+                st_u in ("SKIPPED", "NOT_RUN", "UNRUN", "PENDING", "ABSTAIN", "UNMEASURED_ABSTAIN")
+                or st_u == ABSTAIN_TOKEN.upper()
+                or bool(st_tokens & _SKIPPED_STAGE_TOKENS)
+            ):
                 skipped_stages.append(sk)
                 continue
             executed_stage_keys.append(sk)
@@ -5293,9 +5423,9 @@ def _audit_benchmark_signed_envelope(
         reasons.append("NEG_00_MIXED_RECEIPT_SCHEMA")
 
     ed25519_verified = False
-    ed25519_failed = False
+    ed25519_failed = not meta_sig_ok
     unbound_schema_rejected = False
-    sig_ok = not inner_schema_mismatch
+    sig_ok = (not inner_schema_mismatch) and meta_sig_ok
 
     emb_pk = envelope.get("ed25519_public_key_hex")
     sig_hex = envelope.get("ed25519_signature_hex")
@@ -5404,6 +5534,7 @@ def audit_signed_receipt_envelope(
     require_signature: bool = True,
     allow_dev_signing_mode: bool = False,
     allow_legacy_unbound_benchmark_schema: bool = False,
+    expected_signing_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Fail-closed auditor for signed SR-47 receipt envelopes (`NEG_01..NEG_08`, HMAC + offline Ed25519)."""
     empty_sci = {
@@ -5525,15 +5656,21 @@ def audit_signed_receipt_envelope(
                     manifest_obj = emb
                     resolved_manifest_sha = emb_sha
 
-    # Reject conflicting outer schema vs schema_version declarations fail-closed (`W2-11-S04-F01`).
+    # Reject malformed/non-string/blank or conflicting outer schema vs schema_version declarations fail-closed (`W2-11-S04-F01`, `W3-06-S04-F03`).
     outer_s = envelope.get("schema")
     outer_sv = envelope.get("schema_version")
+    bad_outer_s = "schema" in envelope and outer_s is not None and (not isinstance(outer_s, str) or not outer_s.strip())
+    bad_outer_sv = "schema_version" in envelope and outer_sv is not None and (not isinstance(outer_sv, str) or not outer_sv.strip())
     if (
-        isinstance(outer_s, str)
-        and outer_s.strip()
-        and isinstance(outer_sv, str)
-        and outer_sv.strip()
-        and outer_s != outer_sv
+        bad_outer_s
+        or bad_outer_sv
+        or (
+            isinstance(outer_s, str)
+            and outer_s.strip()
+            and isinstance(outer_sv, str)
+            and outer_sv.strip()
+            and outer_s != outer_sv
+        )
     ):
         return {
             "verdict": "REJECT_ABSTAIN",
@@ -5574,6 +5711,7 @@ def audit_signed_receipt_envelope(
             require_signature=require_signature,
             allow_dev_signing_mode=allow_dev_signing_mode,
             allow_legacy_unbound_benchmark_schema=allow_legacy_unbound_benchmark_schema,
+            expected_signing_mode=expected_signing_mode,
         )
 
     expected_stages: Optional[Sequence[str]] = None
@@ -5601,6 +5739,7 @@ def audit_signed_receipt_envelope(
         expected_stages=expected_stages,
         require_complete_stages=require_complete_stages,
         require_kill_bars_passed=require_kill_bars_passed,
+        allow_dev_signing_mode=allow_dev_signing_mode,
     )
     reasons = list(base["reason_codes"])
     checks = dict(base["checks"])
@@ -5612,19 +5751,29 @@ def audit_signed_receipt_envelope(
             reasons.append("NEG_01_MANIFEST_SHA_MISMATCH")
         checks["NEG_01_manifest_sha_integrity"] = False
 
-    # Block any DEV/EPHEMERAL/NON_PRODUCTION signing or epistemic mode unless explicitly opted in (`VF-0331`, `W01-A06-F02`, `W1-11-S05-F03`)
+    # Block any DEV/EPHEMERAL/NON_PRODUCTION signing or epistemic mode unless explicitly opted in (`VF-0331`, `W01-A06-F02`, `W1-11-S05-F03`),
+    # and reject signing-mode conflicts across envelope/payload/environment_anchors unconditionally (`W3-04-S05-F02`)!
     payload_env = payload.get("environment_anchors") if isinstance(payload.get("environment_anchors"), dict) else {}
     signing_key_mode = payload_env.get("signing_key_mode")
     signing_mode_only = _extract_signing_mode_values(envelope, payload)
     ep_tag_sr47 = payload.get("epistemic_tag")
-    mode_conflict = any(
-        envelope.get(f_nm) is not None and payload.get(f_nm) is not None and envelope.get(f_nm) != payload.get(f_nm)
-        for f_nm in ("signing_mode", "signing_key_mode", "key_origin")
-    )
-    if (
+    mode_conflict = _has_signing_mode_conflict(envelope, payload)
+    non_null_sr47_modes = [m for m in signing_mode_only if m is not None]
+    expected_sm_mismatch = False
+    if expected_signing_mode is not None:
+        if (
+            not isinstance(expected_signing_mode, str)
+            or not expected_signing_mode.strip()
+            or not non_null_sr47_modes
+            or any(
+                (not isinstance(m, str)) or (m.strip() != expected_signing_mode.strip())
+                for m in non_null_sr47_modes
+            )
+        ):
+            expected_sm_mismatch = True
+    if mode_conflict or expected_sm_mismatch or (
         (
-            mode_conflict
-            or any(_has_non_prod_mode_token(m, is_epistemic_tag=False) for m in signing_mode_only)
+            any(_has_non_prod_mode_token(m, is_epistemic_tag=False) for m in signing_mode_only)
             or _has_non_prod_mode_token(ep_tag_sr47, is_epistemic_tag=True)
         )
         and not allow_dev_signing_mode

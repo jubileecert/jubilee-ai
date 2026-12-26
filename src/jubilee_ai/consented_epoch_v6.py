@@ -56,15 +56,26 @@ def _require_bool(val: object, name: str) -> bool:
 
 
 def _require_int_labels(y: object, n: int, num_classes: int) -> np.ndarray:
-    arr = np.asarray(y)
-    if arr.dtype == np.bool_ or arr.dtype.kind not in ("i", "u"):
-        raise ValueError(f"y must be a strict integer array, got dtype={arr.dtype}.")
-    flat = arr.reshape(-1)
-    _require(flat.shape == (n,), "y shape mismatch")
-    y_i64 = np.ascontiguousarray(flat, dtype=np.int64)
-    if n > 0 and (int(np.min(y_i64)) < 0 or int(np.max(y_i64)) >= num_classes):
-        raise ValueError(f"class label out of range 0..{num_classes - 1}")
-    return y_i64
+    if isinstance(y, np.ma.MaskedArray):
+        raise ValueError("y forbids MaskedArray inputs.")
+    if isinstance(y, np.ndarray):
+        if y.ndim != 1 or y.shape != (n,):
+            raise ValueError(f"y must be a 1D integer array of shape ({n},), got shape {y.shape}.")
+        if y.dtype == np.bool_ or y.dtype.kind not in ("i", "u"):
+            raise ValueError(f"y must be a strict integer array, got dtype={y.dtype}.")
+        if n > 0:
+            if int(np.min(y)) < 0 or int(np.max(y)) >= num_classes:
+                raise ValueError(f"class label out of range 0..{num_classes - 1}")
+        return np.ascontiguousarray(y, dtype=np.int64)
+    if isinstance(y, (str, bytes, bytearray, memoryview)) or not isinstance(y, Sequence):
+        raise ValueError(f"y must be a 1D integer array or sequence, got {type(y).__name__}.")
+    if len(y) != n:
+        raise ValueError(f"y length mismatch: expected {n}, got {len(y)}.")
+    vals = [
+        require_strict_int(el, f"y[{idx}]", min_value=0, max_value=num_classes - 1)
+        for idx, el in enumerate(y)
+    ]
+    return np.array(vals, dtype=np.int64)
 
 
 # Witness transition tags for v6 Consented Epoch Evolution (fit inside 0..15)

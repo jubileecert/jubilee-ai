@@ -229,7 +229,7 @@ class NonRefundablePassivityTank:
         self.balance = ib
         self.total_metered_supply = ib
         self.total_excision_events = 0
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
     def step(self, delta_energy: int) -> bool:
         """Apply signed energy delta (`< 0` draw, `> 0` deposit clipped at `capacity`). Fails closed if underflow."""

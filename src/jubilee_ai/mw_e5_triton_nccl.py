@@ -2,22 +2,58 @@
 Public entry points: fused_mw_e5([K,N]), DeterministicNCCLAllReduceMWE5.
 Input ownership: caller must keep each shard immutable through replay.
 """
-try:
-    import torch
-except ImportError:  # pragma: no cover - optional GPU dep
-    torch = None
-try:
-    import triton
-    import triton.language as tl
-except ImportError:
-    triton = None
+import threading
+
+torch = None
+triton = None
+tl = None
+
+_KERNELS_LOCK = threading.Lock()
+_KERNELS_LOADED = False
+mw_e5_block_encode_kernel = None
+mw_e5_exact_reduce_and_finalize_kernel = None
+_export_kernel = None
+_uniform_finish = None
 
 B = 256
 TILE = 16
 CAP = 65536
 MASK = (1 << 48) - 1
 
-if triton is not None:
+
+def _load_kernels():
+    """Thread-safe lazy import of PyTorch + Triton and JIT kernel binding (`W3-11-S04-F01`)."""
+    global torch, triton, tl, _KERNELS_LOADED
+    global mw_e5_block_encode_kernel, mw_e5_exact_reduce_and_finalize_kernel
+    global _export_kernel, _uniform_finish
+    if _KERNELS_LOADED and torch is not None and triton is not None:
+        return
+    with _KERNELS_LOCK:
+        if _KERNELS_LOADED and torch is not None and triton is not None:
+            return
+        if torch is None:
+            try:
+                import torch as _torch
+            except ImportError as exc:  # pragma: no cover - optional GPU dep
+                raise RuntimeError("PyTorch is required for Triton MW-E5 kernels") from exc
+            torch = _torch
+        if triton is None or tl is None:
+            try:
+                import triton as _triton
+                import triton.language as _tl
+            except ImportError as exc:  # pragma: no cover - optional GPU dep
+                raise RuntimeError("Triton is required for GPU MW-E5 kernels") from exc
+            triton = _triton
+            tl = _tl
+        if _KERNELS_LOADED:
+            return
+        _define_triton_kernels()
+        _KERNELS_LOADED = True
+
+
+def _define_triton_kernels():
+    global mw_e5_block_encode_kernel, mw_e5_exact_reduce_and_finalize_kernel
+    global _export_kernel, _uniform_finish
     @triton.jit
     def _split(w):
         e = (w >> 23) & 255
@@ -111,7 +147,7 @@ if triton is not None:
         return tl.load(X + idx, mask=ok, other=-2147483648).to(tl.int64)
 
     @triton.jit
-    def mw_e5_block_encode_kernel(X, Shift, Top, Meta, Sticky, K, N,
+    def _mw_e5_block_encode_kernel(X, Shift, Top, Meta, Sticky, K, N,
                                   MODE: tl.constexpr, R: tl.constexpr, B: tl.constexpr):
         # MODE 0: inline exponent, 1: prepass for split grids, 2: given common shift
         block = tl.program_id(0).to(tl.int64)
@@ -220,7 +256,7 @@ if triton is not None:
         return _round_pair(h, l, below != 0, base.to(tl.int64), neg)
 
     @triton.jit
-    def mw_e5_exact_reduce_and_finalize_kernel(X, Shift, Top, Meta, Sticky, Result, Flags,
+    def _mw_e5_exact_reduce_and_finalize_kernel(X, Shift, Top, Meta, Sticky, Result, Flags,
                                               Index, Tails, K, N, Groups, Stride,
                                               ROLE: tl.constexpr, R: tl.constexpr, B: tl.constexpr):
         # ROLE 0 standalone, 1 collapse local groups, 2 global certify, 3 finish with wire tails
@@ -273,7 +309,7 @@ if triton is not None:
             tl.store(Result + col, _special(word, meta).to(tl.int32), mask=valid)
 
     @triton.jit
-    def _export_kernel(X, Shift, Blocks, Digits, Meta, N, K, Stride, FULL: tl.constexpr,
+    def __export_kernel(X, Shift, Blocks, Digits, Meta, N, K, Stride, FULL: tl.constexpr,
                        R: tl.constexpr, B: tl.constexpr):
         idx = tl.program_id(0).to(tl.int64)
         n64 = tl.full((), N, tl.int64)
@@ -297,7 +333,7 @@ if triton is not None:
                 tl.store(Digits + off, digits[i], mask=col < n64)
 
     @triton.jit
-    def _uniform_finish(Digits, Meta, Result, N, B: tl.constexpr):
+    def __uniform_finish(Digits, Meta, Result, N, B: tl.constexpr):
         n64 = tl.full((), N, tl.int64)
         col = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B).to(tl.int64)
         digits = ()
@@ -306,6 +342,12 @@ if triton is not None:
         flags = tl.load(Meta + col, mask=col < n64, other=0).to(tl.int32)
         out = _special(_wide_word(digits), flags)
         tl.store(Result + col, out.to(tl.int32), mask=col < n64)
+
+    mw_e5_block_encode_kernel = _mw_e5_block_encode_kernel
+    mw_e5_exact_reduce_and_finalize_kernel = _mw_e5_exact_reduce_and_finalize_kernel
+    _export_kernel = __export_kernel
+    _uniform_finish = __uniform_finish
+
 
 def _empty(x, shape, dtype=None):
     if torch is None:
@@ -320,6 +362,8 @@ def _blocks(n):
 
 
 def _check(x, device):
+    if torch is None:
+        raise RuntimeError("PyTorch is required for Triton MW-E5 kernels")
     if triton is None:
         raise RuntimeError("Triton required")
     if not isinstance(x, torch.Tensor) or x.dtype != torch.float32 or x.ndim != 2:
@@ -367,6 +411,9 @@ def _final(x, encoded, role, k, index=None, tails=None):
 
 def fused_mw_e5(x, *, return_flags=False):
     """Local binary32 [K,N] -> [N]. Canonical specials. No implicit device moves."""
+    _load_kernels()
+    if torch is None or triton is None:
+        raise RuntimeError("PyTorch and Triton are required for GPU MW-E5 kernels")
     w = _check(x, torch.device("cuda", torch.cuda.current_device()))
     enc = _encode(w)
     out, _ = _final(w, enc, 0, w.shape[0])
@@ -598,6 +645,9 @@ class DeterministicNCCLAllReduceMWE5:
         self.process_group = process_group
 
     def _runtime(self):
+        _load_kernels()
+        if torch is None or triton is None:
+            raise RuntimeError("PyTorch and Triton are required for GPU MW-E5 kernels")
         import torch.distributed as dist
         if not dist.is_initialized() or dist.get_backend(self.process_group) != "nccl":
             raise RuntimeError("initialize a default NCCL group first")

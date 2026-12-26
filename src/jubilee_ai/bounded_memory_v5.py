@@ -378,7 +378,8 @@ class DeletableCountSketchZone2:
         if existing is not None:
             if existing == cid:
                 return True
-            raise ValueError(f"TASK_ALREADY_ENROLLED_IN_DIFFERENT_CELL: task_id={tid} in cell {existing}, got {cid}")
+            tid_fmt = hex(tid) if tid.bit_length() > 128 else str(tid)
+            raise ValueError(f"TASK_ALREADY_ENROLLED_IN_DIFFERENT_CELL: task_id={tid_fmt} in cell {existing}, got {cid}")
         if len(self._cell_of_task) >= self._max_capacity:
             return False  # Explicit V5-M21 saturation refusal (`sIns_full_refuses`)
         self._cell_of_task[tid] = cid

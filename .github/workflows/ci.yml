@@ -23,14 +23,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Resolve package root (standalone repo or monorepo subdir)
+      - name: Resolve package root
         id: pkg
         shell: bash
         run: |
           if [ -f pyproject.toml ]; then
             echo "dir=." >> "$GITHUB_OUTPUT"
-          elif [ -f boss6_open_source_engine/pyproject.toml ]; then
-            echo "dir=boss6_open_source_engine" >> "$GITHUB_OUTPUT"
           else
             echo "Could not locate jubilee-ai pyproject.toml" >&2
             exit 1
@@ -87,21 +85,22 @@ jobs:
         run: |
           CI_TMP="$(mktemp -d)"
           trap 'rm -rf "$CI_TMP"' EXIT
-          python -B -m jubilee_ai.cli audit
-          python -B -m jubilee_ai.cli planetary-audit
-          python -B -m jubilee_ai.cli verify --seed 42 --out "$CI_TMP/verify.json" --manifest-out "$CI_TMP/manifest.json"
+          python -O -B -m jubilee_ai.cli audit
+          python -O -B -m jubilee_ai.cli planetary-audit
+          python -O -B -m jubilee_ai.cli loom-audit
+          python -O -B -m jubilee_ai.cli verify --seed 42 --out "$CI_TMP/verify.json" --manifest-out "$CI_TMP/manifest.json"
           # Omitting external --manifest MUST fail closed with exit code 1 and NEG_01 even when valid key is supplied!
           set +e
-          NEG_OUT="$(JUBILEE_CI_VERIFY_SEED='jubilee_ai_verify_42' python -B -m jubilee_ai.cli audit --receipt "$CI_TMP/verify.json" --root-seed-env JUBILEE_CI_VERIFY_SEED --require-signature)"
+          NEG_OUT="$(JUBILEE_CI_VERIFY_SEED='jubilee_ai_verify_42' python -O -B -m jubilee_ai.cli audit --receipt "$CI_TMP/verify.json" --root-seed-env JUBILEE_CI_VERIFY_SEED --require-signature)"
           NEG_RC=$?
           set -e
           test "$NEG_RC" -eq 1
-          python -B -c "import json, sys; d = json.loads(sys.argv[1]); ok = (d.get('verdict') == 'REJECT_ABSTAIN' and 'NEG_01_MANIFEST_SHA_MISMATCH' in d.get('reason_codes', [])); sys.exit(0 if ok else 1)" "$NEG_OUT"
+          python -O -B -c "import json, sys; d = json.loads(sys.argv[1]); ok = (d.get('verdict') == 'REJECT_ABSTAIN' and 'NEG_01_MANIFEST_SHA_MISMATCH' in d.get('reason_codes', [])); sys.exit(0 if ok else 1)" "$NEG_OUT"
           # Positive source audit via --root-seed-env (never argv secret!) AND offline asymmetric --public-key-hex
-          JUBILEE_CI_VERIFY_SEED="jubilee_ai_verify_42" python -B -m jubilee_ai.cli audit --receipt "$CI_TMP/verify.json" --manifest "$CI_TMP/manifest.json" --root-seed-env JUBILEE_CI_VERIFY_SEED --require-signature
-          PUB_HEX="$(python -B -c "import json, sys; print(json.load(open(sys.argv[1]))['ed25519_public_key_hex'])" "$CI_TMP/verify.json")"
-          python -B -m jubilee_ai.cli audit --receipt "$CI_TMP/verify.json" --manifest "$CI_TMP/manifest.json" --public-key-hex "$PUB_HEX" --require-signature
-          python -B -m jubilee_ai.cli demo
+          JUBILEE_CI_VERIFY_SEED="jubilee_ai_verify_42" python -O -B -m jubilee_ai.cli audit --receipt "$CI_TMP/verify.json" --manifest "$CI_TMP/manifest.json" --root-seed-env JUBILEE_CI_VERIFY_SEED --require-signature
+          PUB_HEX="$(python -O -B -c "import json, sys; print(json.load(open(sys.argv[1]))['ed25519_public_key_hex'])" "$CI_TMP/verify.json")"
+          python -O -B -m jubilee_ai.cli audit --receipt "$CI_TMP/verify.json" --manifest "$CI_TMP/manifest.json" --public-key-hex "$PUB_HEX" --require-signature
+          python -O -B -m jubilee_ai.cli demo
 
       - name: Clean & build fresh sdist and wheel (PEP 517)
         working-directory: ${{ steps.pkg.outputs.dir }}
@@ -124,11 +123,15 @@ jobs:
           "$SMOKE_TMP/wheel-venv/bin/python" -m pip install --upgrade pip
           "$SMOKE_TMP/wheel-venv/bin/python" -m pip install dist/jubilee_ai-*.whl "tomli>=2.0.1; python_version < '3.11'"
           EXPECTED_VER="$(python -c 'import re; q = chr(34); print(re.search(rf"^version\s*=\s*{q}([^{q}]+){q}", open("pyproject.toml", encoding="utf-8").read(), re.M).group(1))')"
+          LAKE_VER="$(python -c 'import re; q = chr(34); print(re.search(rf"^version\s*=\s*{q}([^{q}]+){q}", open("lakefile.toml", encoding="utf-8").read(), re.M).group(1))')"
+          test "$EXPECTED_VER" = "$LAKE_VER"
           # Confirm wheel resolves from site-packages (NOT shadowed by src/) and excludes cathedral_cl (safe under -O!)
           "$SMOKE_TMP/wheel-venv/bin/python" -O -c "import importlib.util, sys, jubilee_ai; expected = sys.argv[1]; (None if jubilee_ai.__version__ == expected else (_ for _ in ()).throw(SystemExit(f'bad version: {jubilee_ai.__version__} != {expected}'))); (None if 'site-packages' in str(jubilee_ai.__file__) else (_ for _ in ()).throw(SystemExit(f'not site-packages: {jubilee_ai.__file__}'))); (None if importlib.util.find_spec('cathedral_cl') is None else (_ for _ in ()).throw(SystemExit('cathedral_cl shim must not pollute PyPI wheel')))" "$EXPECTED_VER"
           "$SMOKE_TMP/wheel-venv/bin/jubilee" verify --seed 42 --out "$SMOKE_TMP/wheel_verify.json" --manifest-out "$SMOKE_TMP/wheel_manifest.json"
           JUBILEE_CI_VERIFY_SEED="jubilee_ai_verify_42" "$SMOKE_TMP/wheel-venv/bin/jubilee-ai" audit --receipt "$SMOKE_TMP/wheel_verify.json" --manifest "$SMOKE_TMP/wheel_manifest.json" --root-seed-env JUBILEE_CI_VERIFY_SEED --require-signature
           "$SMOKE_TMP/wheel-venv/bin/jubilee" audit
+          "$SMOKE_TMP/wheel-venv/bin/jubilee" planetary-audit
+          "$SMOKE_TMP/wheel-venv/bin/jubilee" loom-audit
           "$SMOKE_TMP/wheel-venv/bin/jubilee" demo
           # Run full test suite against the INSTALLED WHEEL (without src/ shadowing!)
           JUBILEE_TEST_INSTALLED=1 JUBILEE_REQUIRE_NATIVE_C99=1 "$SMOKE_TMP/wheel-venv/bin/python" -O -B -m unittest discover -s tests -v
@@ -152,8 +155,6 @@ jobs:
         run: |
           if [ -f pyproject.toml ]; then
             echo "dir=." >> "$GITHUB_OUTPUT"
-          elif [ -f boss6_open_source_engine/pyproject.toml ]; then
-            echo "dir=boss6_open_source_engine" >> "$GITHUB_OUTPUT"
           else
             exit 1
           fi
@@ -347,8 +348,6 @@ jobs:
         run: |
           if [ -f lakefile.toml ]; then
             echo "dir=." >> "$GITHUB_OUTPUT"
-          elif [ -f boss6_open_source_engine/lakefile.toml ]; then
-            echo "dir=boss6_open_source_engine" >> "$GITHUB_OUTPUT"
           else
             exit 1
           fi

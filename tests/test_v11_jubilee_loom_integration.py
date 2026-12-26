@@ -43,17 +43,23 @@ class LoomIntegration(unittest.TestCase):
                 self.assertFalse(isinstance(n, ast.Name) and n.id == "float")
 
     def test_pins_and_one_bit_rejection_before_every_load(self):
-        self.assertEqual(sum(p.stat().st_size for p in BINS.glob("*.dll")), 55808)
-        self.assertEqual(len(loom_v1.PINS), 6)
+        plat = loom_v1.current_platform_key()
+        pins = loom_v1.platform_pins(plat)
+        suffix = loom_v1._PLATFORM_SUFFIX[plat]
+        self.assertEqual(len(pins), 6)
+        self.assertEqual(
+            sum(BINS.joinpath(name + suffix).stat().st_size for name in pins),
+            sum(size for size, _ in pins.values()),
+        )
         with tempfile.TemporaryDirectory() as tmp:
-            for name, (size, pin) in loom_v1.PINS.items():
-                data = bytearray(BINS.joinpath(name+".dll").read_bytes())
+            for name, (size, pin) in pins.items():
+                data = bytearray(BINS.joinpath(name + suffix).read_bytes())
                 self.assertEqual((len(data), hashlib.sha256(data).hexdigest()), (size, pin))
                 data[len(data)//2] ^= 1
-                Path(tmp, name+".dll").write_bytes(data)
+                Path(tmp, name + suffix).write_bytes(data)
                 with patch("ctypes.CDLL") as loader:
                     with self.assertRaisesRegex(RuntimeError, "SHA-256"):
-                        loom_v1._load(Path(tmp), name)
+                        loom_v1._load(Path(tmp), name, platform_key=plat)
                     loader.assert_not_called()
             with self.assertRaises(RuntimeError):
                 JubileeLoom(tmp)
@@ -231,6 +237,10 @@ class LoomIntegration(unittest.TestCase):
         for j,(status,evidence) in enumerate(cases):
             self.assertEqual(g.admit_claim(str(j),str(j),"observed","claim",evidence).status,status)
 
+    @unittest.skipUnless(
+        (ROOT / "benchmarks" / "loom_v1_integration" / "run_federal_loom_demos.py").is_file(),
+        "Repo-only benchmark test (benchmarks/ excluded from sdist)",
+    )
     def test_federal_demos(self):
         script = ROOT.joinpath("benchmarks","loom_v1_integration","run_federal_loom_demos.py")
         spec = importlib.util.spec_from_file_location("loom_demo_test",script)

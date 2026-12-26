@@ -17,6 +17,7 @@ import itertools
 import math
 import os
 import random
+import os
 import shutil
 import subprocess
 import sys
@@ -32,7 +33,7 @@ import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_ROOT = REPO_ROOT / "src"
-if str(SRC_ROOT) not in sys.path:
+if os.environ.get("JUBILEE_TEST_INSTALLED") != "1" and str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from jubilee_ai import chord_index as ch

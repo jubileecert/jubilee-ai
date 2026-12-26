@@ -120,8 +120,8 @@ def _load(directory: Path, name: str, *, platform_key: str | None = None) -> c.C
                 return c.CDLL(str(path))
         except OSError as e:
             raise RuntimeError(f"cannot verify or load {filename}") from e
-    # POSIX / Linux x86_64 & aarch64 pinned fd verification before dlopen.
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    # POSIX / Linux x86_64 & aarch64 pinned fd verification before dlopen (O_BINARY avoids Win32 0x1A EOF truncation).
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
         if path.resolve(strict=True) != path:
             raise RuntimeError(f"redirected shared library path: {filename}")
@@ -377,6 +377,13 @@ _MAX_STRATEGIC_POW_BITS = 500000
 
 
 def _budget(leak: Fraction, risk: Fraction, *, max_trials: int = _MAX_STRATEGIC_TRIALS) -> int | None:
+    _check(
+        type(leak) in (Fraction, int)
+        and type(risk) in (Fraction, int)
+        and 0 <= leak <= 1
+        and 0 <= risk <= 1,
+        "probability range",
+    )
     if leak == 1 or risk == 0:
         return None
     p, q = leak.as_integer_ratio()
@@ -396,12 +403,11 @@ def _budget(leak: Fraction, risk: Fraction, *, max_trials: int = _MAX_STRATEGIC_
                "strategic exponentiation bit budget exceeded")
         return b * pow(p + q, n) < a * pow(2 * q, n)
 
-    if not sufficient(max_trials):
-        raise ValueError("strategic trial horizon exceeds maximum supported budget")
-
     lo, hi = 0, 1
     while hi < max_trials and not sufficient(hi):
         lo, hi = hi, min(max_trials, hi * 2)
+    if not sufficient(hi):
+        raise ValueError("strategic trial horizon exceeds maximum supported budget")
     while hi - lo > 1:
         mid = (lo + hi) // 2
         if sufficient(mid):

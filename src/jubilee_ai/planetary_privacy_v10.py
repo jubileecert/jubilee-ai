@@ -1661,13 +1661,28 @@ class CrossColumnRobustPrivatePool:
             raise ValueError(
                 f"Quantized integer frame W_int is ill-conditioned (cond={float(svals[0]) / float(svals[-1]):.2e} > 1e6)"
             )
-        self.V_exact, self.R_exact = np.linalg.qr(W_f64, mode="reduced")
-        signs = np.where(np.diag(self.R_exact) < 0.0, -1.0, 1.0)
-        self.V_exact = self.V_exact * signs[None, :]
-        self.R_exact = self.R_exact * signs[:, None]
-        self.R_exact_inv = np.linalg.solve(self.R_exact, np.eye(self.sketch_cols, dtype=np.float64))
-        orth_err = float(np.linalg.norm(self.V_exact.T @ self.V_exact - np.eye(self.sketch_cols), ord=2))
-        q_frame = float(np.linalg.norm(W_f64 @ self.R_exact_inv, ord=2))
+        with np.errstate(over="ignore", invalid="ignore"):
+            try:
+                self.V_exact, self.R_exact = np.linalg.qr(W_f64, mode="reduced")
+                signs = np.where(np.diag(self.R_exact) < 0.0, -1.0, 1.0)
+                self.V_exact = self.V_exact * signs[None, :]
+                self.R_exact = self.R_exact * signs[:, None]
+                if not (np.all(np.isfinite(self.V_exact)) and np.all(np.isfinite(self.R_exact))):
+                    raise ValueError("Integer frame QR produced non-finite factors")
+                self.R_exact_inv = np.linalg.solve(self.R_exact, np.eye(self.sketch_cols, dtype=np.float64))
+            except np.linalg.LinAlgError as exc:
+                raise ValueError(f"Integer frame QR/solve failed: {exc}") from exc
+            if not (np.all(np.isfinite(self.V_exact)) and np.all(np.isfinite(self.R_exact_inv))):
+                raise ValueError("Integer frame QR produced non-finite factors")
+            try:
+                vtv_err = self.V_exact.T @ self.V_exact - np.eye(self.sketch_cols)
+                wr_prod = W_f64 @ self.R_exact_inv
+                if not (np.all(np.isfinite(vtv_err)) and np.all(np.isfinite(wr_prod))):
+                    raise ValueError("Integer frame QR failed strict orthonormality/conditioning verification")
+                orth_err = float(np.linalg.norm(vtv_err, ord=2))
+                q_frame = float(np.linalg.norm(wr_prod, ord=2))
+            except np.linalg.LinAlgError as exc:
+                raise ValueError(f"Integer frame QR norm check failed: {exc}") from exc
         if not math.isfinite(orth_err) or orth_err > 1e-8 or not math.isfinite(q_frame) or q_frame > 1.0 + 1e-6:
             raise ValueError("Integer frame QR failed strict orthonormality/conditioning verification")
         self._frame_sens_q: float = q_frame * (1.0 + 1e-9)

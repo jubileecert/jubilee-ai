@@ -818,6 +818,10 @@ class HuggingFaceBackend:
                 )
                 ref_1d[ref_tok] = 20.0
 
+            if scalar_veto:
+                ref_out = ref_1d.expand_as(logits).clone()
+                return (ref_out,) + output[1:] if is_tuple else ref_out
+
             if raw_batch_veto is not None:
                 veto_flags = [bool(v) for v in raw_batch_veto]
                 if not any(veto_flags):
@@ -7399,10 +7403,8 @@ class OursGContinualEngine:
                         and boundary_handoff_fn is not None
                     ):
                         cand_q = boundary_handoff_fn(cur_query, seg_emitted + [next_tok])
-                        if (
-                            self.rcu_pool.active_epoch != guard.epoch
-                            and self.serve_state_sha256() != start_serve_sha
-                        ):
+                        # Lock-free epoch check while holding RCU reader pin (avoids AB-BA deadlock with _write_lock; W3-04-S04-F02)
+                        if self.rcu_pool.active_epoch != guard.epoch:
                             epoch_mutated_mid_turn = True
                             break
                         if cand_q is not None:

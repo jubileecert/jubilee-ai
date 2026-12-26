@@ -450,7 +450,7 @@ class KleisliMultiHopEngine(Generic[S]):
             if self._epoch == reconcile_epoch:
                 for ck, tr in rebuilt.items():
                     if not (tr.ancestors & dead_now):
-                        self.trace_cache[ck] = tr
+                        self._put_trace_cache_locked(ck, tr)
         return {
             "traces_untouched": traces_untouched,
             "traces_suffix_replayed": traces_suffix_replayed,
