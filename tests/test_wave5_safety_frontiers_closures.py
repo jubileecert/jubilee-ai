@@ -1,4 +1,4 @@
-"""OP77-V11 Wave V Surgical Closures — Lane 2 (Public Safety, Frontiers & v1-v9 Math).
+"""Wave V Surgical Closures — Lane 2 (Public Safety, Frontiers & v1-v9 Math).
 
 Reproduces and verifies fail-closed closure of all 42 Wave V findings assigned to Lane 2:
   - W5-02-S03-F01..F10 (10 findings): stream_defense_v3, compact_ood_veto_v6,

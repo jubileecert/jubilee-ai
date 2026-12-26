@@ -800,7 +800,7 @@ class LoomGuardedMemory:
             frames, valid_end = AtomicWALStore.iter_valid_delta_frames_with_end(raw)
             _require(valid_end > 0 and len(frames) >= 1, "empty or corrupted Loom WAL")
             # Pre-check INIT signing key in RAM (read-only) so wrong signing_key surfaces a clear
-            # RuntimeError("WAL signing key mismatch") before HWM HMAC fails (`test_v11_1`), while still
+            # RuntimeError("WAL signing key mismatch") before HWM HMAC fails (`test_loom_v1_production_hardening`), while still
             # validating HWM BEFORE any destructive torn-tail trimming (`W1-10-S07-F01`, `W1-10-S07-F08`)!
             try:
                 init_rec = loads_strict_json(frames[0][2])

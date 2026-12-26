@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """OP77 Public V10 Wave-I Security & Hardening Regression Suite (`v10.3.4` public engine closure).
 
-Covers 100% of confirmed `jubilee_v2_engine` findings across all five Wave-I audit reports:
+Covers 100% of confirmed `jubilee-ai` findings across all five Wave-I audit reports:
   - W1-10-S07 (F01, F02, F03, F04, F05, F06, F07, F08, F09, F10, F11)
   - W1-11-S05 (F03, F04)
   - W1-11-S06 (F01, F02, F03, F04, F05, F08, F09)

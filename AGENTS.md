@@ -41,7 +41,7 @@ Repository instructions for autonomous coding agents working in `jubilee-ai` (`v
 | `src/jubilee_ai/loom_v1.py`, `loom_gate.py`, `loom_adapters.py`, `src/jubilee_ai/_loom_bins/` | `Jubilee Loom v1.0` epistemic pre-write firewall: 6 freestanding cross-ISA zero-float C99 kernels (SHA-256 verified before load), `LoomGuardedMemory` + `admit_synchronized()` + crash-safe `CATHDEL1` WAL recovery |
 | `src/jubilee_ai/cli.py` | CLI entrypoint (`jubilee` / `jubilee-ai`): `verify`, `audit`, `demo`, `planetary-audit`, `loom-audit` |
 | `lean/` + `LemmaCPlusVerified.lean` | `277` canonical Lean 4.36.0 modules (`156` zero-Mathlib standalone + `121` Mathlib; `11,299` public / `11,934` total theorems), including `JubileeV10PlanetaryScaleCapstone.lean`, `JubileeV9FrontierDropInCapstone.lean`, `JubileeOmegaParetoTheorem.lean`, `JubileeV7Capstone.lean`, `JubileeV6Capstone.lean`, `JubileeV5Capstone.lean`, `JubileeV4Capstone.lean`, `JubileeV3Capstone.lean`, `JubileeV2Capstone.lean`, `JubileeUnificationM1M5.lean`, `JubileeCrossProofVerified.lean`, `JubileeAnalyticFoundationsVerified.lean` (complete catalog in `PROOFS_INDEX.md`) |
-| `tests/` | Offline unit, contract, `MW-E4`/`MW-E5`, `M1–M5` unification, 7-Law Algebraic Armor, `v2.0–v10.3.3`, `MONOLITH-Σ`, and `Jubilee Loom v1.0` production hardening suites across **`65` test modules** (zero GPU/network) |
+| `tests/` | Offline unit, contract, `MW-E4`/`MW-E5`, `M1–M5` unification, 7-Law Algebraic Armor, `v2.0–v10.3.3`, `MONOLITH-Σ`, and `Jubilee Loom v1.0` production hardening suites across **`70` test modules (`597` tests)** (zero GPU/network) |
 | `benchmarks/` | Preregistered live-GPU harnesses and archived signed NVIDIA A100 receipts (`wave1_outputs/`..`v10_gpu_outputs/`, `v10_2_torture_proof/`, `compose_cl_and_clbench_2026/`, `loom_v1_integration/`; excluded from PyPI wheels) |
 | `README.md`, `HOW_IT_WAS_MADE.md`, `ORIGINS_AND_ACKNOWLEDGEMENTS.md`, `ARCHITECTURE.md`, `WHITEPAPER.md`, `AGENCY_BRIEF.md`, `DEPLOYMENT_SECURITY.md`, `docs/` | Concise public README (preserving the Gospel & bottom Bible verses), creation history / AI attribution / full 15-stage archive (`HOW_IT_WAS_MADE.md`), track briefs, whitepaper, and MIG security guide |
 
@@ -56,7 +56,7 @@ Run all commands from the repository root (`jubilee-ai/`).
 PYTHONPATH=src python -O -B -m unittest discover -s tests -v
 
 # Fast targeted suites (run first when iterating)
-PYTHONPATH=src python -O -B -m unittest tests.test_maxwell_mw_e4 tests.test_unification_m1_m5 tests.test_adversarial_redteam_hardening tests.test_sr47_certification_and_release tests.test_v11_1_loom_production_hardening -v
+PYTHONPATH=src python -O -B -m unittest tests.test_maxwell_mw_e4 tests.test_unification_m1_m5 tests.test_adversarial_redteam_hardening tests.test_sr47_certification_and_release tests.test_loom_v1_production_hardening -v
 
 # Syntax check after edits
 python -B -m py_compile src/jubilee_ai/*.py

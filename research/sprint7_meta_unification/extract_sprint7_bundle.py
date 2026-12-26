@@ -347,7 +347,7 @@ def build_bundle() -> str:
         [
             "## 3. All-8 Hostile Crucible Round-2 Certification & Irreducible Boundaries",
             "",
-            "All 8 read-only hostile Crucible suites (`CRUCIBLE-01`..`08`) were re-executed against `jubilee_v2_engine/src` after Sprints 1–6 (plus `178/178` `.venv` PyTorch/Transformers tests passing under `python -O -B`).",
+            "All 8 read-only hostile Crucible suites (`CRUCIBLE-01`..`08`) were re-executed against `jubilee-ai/src` after Sprints 1–6 (plus `178/178` `.venv` PyTorch/Transformers tests passing under `python -O -B`).",
             "",
             "| Crucible | Domain Attacked | Round-2 Status | Exact Hardening Verified | Surviving Irreducible Boundary (v3.0 Frontier) |",
             "|---|---|---|---|---|",

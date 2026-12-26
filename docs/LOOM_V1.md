@@ -7,7 +7,7 @@ Supports Windows x64 (`*.dll`), Linux x86_64 (`*.so`), and Linux AArch64 (`*_arm
 ~~~powershell
 $env:PYTHONPATH = "src"
 python -O -B -m jubilee_ai.cli loom-audit
-python -O -B -m unittest tests/test_v11_jubilee_loom_integration.py tests/test_v11_1_loom_production_hardening.py -v
+python -O -B -m unittest tests/test_loom_v1_integration.py tests/test_loom_v1_production_hardening.py -v
 ~~~
 
 To include optional CPU tests when using a separate virtual environment, prepend its `site-packages` directory to `PYTHONPATH` alongside `src`, set `CUDA_VISIBLE_DEVICES=-1`, `HF_HUB_OFFLINE=1`, and `TRANSFORMERS_OFFLINE=1`, then run `python -O -B -m unittest discover -s tests -v`.

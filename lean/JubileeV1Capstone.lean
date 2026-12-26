@@ -7,7 +7,7 @@ ZERO custom `axiom`, ZERO `native_decide`, ZERO `implemented_by`) unifying all
 coherent algebraic engine (`JubileeV1Engine`) and ONE master theorem
 (`jubilee_v1_0_master_capstone`).
 
-## Companion Lean 4.36.0 Modules in `boss6_open_source_engine/`
+## Companion Lean 4.36.0 Modules in `jubilee-ai/`
 1. `lean/OursGDeepGenerativeVerified.lean`    — Track 1: 28-Layer Open-Ended Generative CL (`Ours-G v1`)
 2. `lean/Track2OwnRouteV3Verified.lean`       — Track 2: Adversarial-Proof Own-Route `v3` (`<=1/120` Adv OOD)
 3. `lean/Track3NonOrthogonalComposition.lean` — Track 3: Deep Non-Orthogonal 6-Lane `GESB-Z` Composition

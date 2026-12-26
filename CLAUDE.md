@@ -18,12 +18,12 @@ Read `AGENTS.md` above as the canonical engineering contract. Public companion r
 1. **Tight loop first:** After editing a module, run `python -B -m py_compile <file>` and the matching targeted test suite under `python -O -B`:
    - `silicon.py` → `tests.test_maxwell_mw_e4`, `tests.test_silicon_rcu_wal_kulisch`, `tests.test_sr47_certification_and_release`
    - `router.py` / `integer_retrieval.py` / `chord_index.py` / `ghost_rank.py` → `tests.test_track2_own_route_v3`, `tests.test_cstar_anti_shadowing`, plus matching `MONOLITH-Σ` test modules
-   - `loom_v1.py` / `loom_gate.py` / `loom_adapters.py` → `tests.test_v11_1_loom_production_hardening`
+   - `loom_v1.py` / `loom_gate.py` / `loom_adapters.py` → `tests.test_loom_v1_production_hardening`
    - `data_plane.py` → `tests.test_exact_composition`, `tests.test_track3_non_orthogonal_composition`, `tests.test_lemma_c_plus`, `tests.test_track4_lifelong_10k_sleep100`
    - `hf_wrapper.py` → `tests.test_ours_g_track1`, `tests.test_end_to_end_lifecycle`, `tests.test_track4_lifelong_10k_sleep100`
    - `audit_ledger.py` / security changes → `tests.test_adversarial_redteam_hardening`, `tests.test_breaker12_empirical_and_receipt_fixes`, `tests.test_hot_eq_cold_contracts`
    - `README.md` / `AGENTS.md` / `ARCHITECTURE.md` / `WHITEPAPER.md` → `tests.test_unification_m1_m5`, `tests.test_sr47_certification_and_release`
-2. **Full gate before finishing:** Run `PYTHONPATH=src python -O -B -m unittest discover -s tests -v` across all `65` test modules and verify `0` failures and `0` regressions.
+2. **Full gate before finishing:** Run `PYTHONPATH=src python -O -B -m unittest discover -s tests -v` across all `70` test modules (`597` tests) and verify `0` failures and `0` regressions.
 3. **CLI & receipt regression checks:** Always verify all three CLI auditors exit `0` (pass `--verify-kernel-sha` ONLY when the audited receipt matches the current `engine_source_tree_sha256`):
    ```bash
    PYTHONPATH=src python -O -B -m jubilee_ai.cli audit

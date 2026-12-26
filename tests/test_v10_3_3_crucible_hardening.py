@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Crucible #49 regression suite for jubilee_v2_engine v10.3.3 hardening:
+"""Crucible #49 regression suite for jubilee-ai v10.3.3 hardening:
 CAP-08, CAP-10, CAP-11, CAP-12, CAP-22, CAP-23, CAP-26.
 """
 from __future__ import annotations

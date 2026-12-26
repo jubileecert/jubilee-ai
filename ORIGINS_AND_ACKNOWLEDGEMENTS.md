@@ -292,7 +292,7 @@ Scripture quotations taken from *The Holy Bible, New International Version® NIV
 
 ### Related Repository Documents
 - [README.md](README.md) — **Jubilee (`jubilee_ai` v10.3.3)** overview, quickstart, verified live NVIDIA A100 silicon scorecard, and Acknowledgments.
-- [WHITEPAPER.md](WHITEPAPER.md) — Complete formal and empirical technical whitepaper (`277` canonical Lean 4.36.0 modules = `11,298` public / `11,933` total ASCII line-leading theorems; `281` selected release = `11,414 / 12,049`; `282` local = `11,428 / 12,063`, Maxwell Unification, multi-wave audits, and sixteen boundaries `F1–F16`).
+- [WHITEPAPER.md](WHITEPAPER.md) — Complete formal and empirical technical whitepaper (`277` canonical Lean 4.36.0 modules = `11,299` public / `11,934` total ASCII line-leading theorems; `281` selected release = `11,415 / 12,050`, Maxwell Unification, multi-wave audits, and sixteen boundaries `F1–F16`).
 - [AGENCY_BRIEF.md](AGENCY_BRIEF.md) — 1-page executive technical brief for safety, verification, and systems evaluators.
 - [ARCHITECTURE.md](ARCHITECTURE.md) — 5-plane system diagram and 1:1 code-to-theorem & live-receipt traceability map.
 - [DEPLOYMENT_SECURITY.md](DEPLOYMENT_SECURITY.md) — Mandatory NVIDIA MIG / physical hardware isolation rules and impossibility walls.

@@ -1,4 +1,4 @@
-"""OP77-V11 Wave V Surgical Closures — Lane 1 (Public Loom, Core Runtime, WAL, HF/TTT/Memory).
+"""Wave V Surgical Closures — Lane 1 (Public Loom, Core Runtime, WAL, HF/TTT/Memory).
 
 Zero bare `assert` statements (`python -O -B` safe). Covers every Lane 1 Wave V finding:
   - W5-01-S01-F01..F03 (`planetary_generations_v10.py`)
