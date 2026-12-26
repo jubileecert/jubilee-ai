@@ -201,8 +201,6 @@ I am deeply grateful to God, who is Jesus Christ, the King of Kings and Lord of 
 
 - **Read Scripture (NIV):** [The Gospel of John](https://www.biblegateway.com/passage/?search=John+1&version=NIV) · [1 Corinthians 15](https://www.biblegateway.com/passage/?search=1+Corinthians+15&version=NIV) · [The Book of Revelation](https://www.biblegateway.com/passage/?search=Revelation+1&version=NIV) · [YouVersion Bible App](https://www.bible.com/app)
 
-I am also deeply grateful to **my care team at Walter Reed National Military Medical Center (WRNMMC)** — including **Dr. Harshita Saxena, MD**, and the physicians, cardiologists, allergists, specialists, and medical staff there — for listening carefully, taking my health seriously, and watching over and caring for me throughout the development of this project.
-
 For how this project was built, the engineering and AI attribution ledger, and historical Scriptural conceptual catalysts, see **[`HOW_IT_WAS_MADE.md`](HOW_IT_WAS_MADE.md)** and **[`ORIGINS_AND_ACKNOWLEDGEMENTS.md`](ORIGINS_AND_ACKNOWLEDGEMENTS.md)**.
 
 ### Scripture Copyright & License Exclusion
