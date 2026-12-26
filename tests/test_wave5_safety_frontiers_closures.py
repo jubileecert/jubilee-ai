@@ -729,7 +729,10 @@ class TestWave5S07FoundationsFrontierClosures(unittest.TestCase):
         self.assertEqual(out_empty.shape, (0, 4))
         self.assertEqual(z_empty.shape, (0, 4))
 
-        import torch
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("optional torch dependency not installed")
 
         class _DummyMLP(torch.nn.Module):
             def __init__(self) -> None:

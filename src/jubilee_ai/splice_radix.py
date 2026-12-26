@@ -1109,9 +1109,13 @@ def _load_verified_splice_cdll(lib_path: _Path, expected_size: int, expected_sha
             data = b"".join(chunks)
             if len(data) != expected_size or not hmac.compare_digest(sha256(data).hexdigest(), expected_sha256):
                 return None
-            proc_fd = _Path(f"/proc/self/fd/{fd}")
-            target = str(proc_fd) if proc_fd.exists() else str(path)
-            return _ctypes.CDLL(target)
+            # path lives in a process-private 0o700 dir with a unique random filename; verify inode match
+            # and load by unique path (never /proc/self/fd/{fd}, which aliases in glibc dlopen!).
+            lst = _os.lstat(str(path))
+            if (lst.st_dev, lst.st_ino) != (fst.st_dev, fst.st_ino) or lst.st_nlink > 1:
+                return None
+            _os.chmod(str(path), 0o500)
+            return _ctypes.CDLL(str(path))
         finally:
             _os.close(fd)
     except OSError:

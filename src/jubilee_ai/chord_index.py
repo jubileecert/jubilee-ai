@@ -447,9 +447,13 @@ def _load_verified_chord_cdll(lib_path: Path, expected_size: int, expected_sha25
                 hashlib.sha256(data).hexdigest(), expected_sha256
             ):
                 return None
-            proc_fd = Path(f"/proc/self/fd/{fd}")
-            target = str(proc_fd) if proc_fd.exists() else str(path)
-            return ctypes.CDLL(target)
+            # path lives in a process-private 0o700 dir with a unique random filename; verify inode match
+            # and load by unique path (never /proc/self/fd/{fd}, which aliases in glibc dlopen!).
+            lst = os.lstat(str(path))
+            if (lst.st_dev, lst.st_ino) != (fst.st_dev, fst.st_ino) or lst.st_nlink > 1:
+                return None
+            os.chmod(str(path), 0o500)
+            return ctypes.CDLL(str(path))
         finally:
             os.close(fd)
     except OSError:

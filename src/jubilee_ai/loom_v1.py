@@ -1,17 +1,47 @@
 """Exact, pinned Windows x64, Linux x86_64 and Linux AArch64 Jubilee Loom v1.0 kernels. Loading is opt-in."""
 from __future__ import annotations
 
+import atexit
 import ctypes as c
 import hashlib
+import hmac
 import os
 import platform
+import shutil
+import stat
 import sys
+import tempfile
+import threading
 from collections import Counter
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping, Sequence
+
+_LOOM_POSIX_PRIV_LOCK = threading.Lock()
+_LOOM_POSIX_PRIV_DIR: Path | None = None
+
+
+def _cleanup_loom_posix_priv_dir() -> None:
+    global _LOOM_POSIX_PRIV_DIR
+    d = _LOOM_POSIX_PRIV_DIR
+    _LOOM_POSIX_PRIV_DIR = None
+    if d is not None:
+        shutil.rmtree(str(d), ignore_errors=True)
+
+
+atexit.register(_cleanup_loom_posix_priv_dir)
+
+
+def _loom_posix_priv_dir() -> Path:
+    global _LOOM_POSIX_PRIV_DIR
+    with _LOOM_POSIX_PRIV_LOCK:
+        if _LOOM_POSIX_PRIV_DIR is None or not _LOOM_POSIX_PRIV_DIR.is_dir():
+            d = Path(tempfile.mkdtemp(prefix="jubilee_loom_priv_")).resolve(strict=True)
+            os.chmod(str(d), 0o700)
+            _LOOM_POSIX_PRIV_DIR = d
+        return _LOOM_POSIX_PRIV_DIR
 
 PINS = MappingProxyType({
     "oriel": (13312, "d5cdcb4787d651435982acfe20541e38d2083bf01add5fbb67613fe9ff134224"),
@@ -120,13 +150,18 @@ def _load(directory: Path, name: str, *, platform_key: str | None = None) -> c.C
                 return c.CDLL(str(path))
         except OSError as e:
             raise RuntimeError(f"cannot verify or load {filename}") from e
-    # POSIX / Linux x86_64 & aarch64 pinned fd verification before dlopen (O_BINARY avoids Win32 0x1A EOF truncation).
+    # POSIX / Linux x86_64 & aarch64 pinned fd verification into a 0o700 private unique path.
+    # Never dlopen("/proc/self/fd/{fd}"): glibc caches handles by filename string, so closing fd=3
+    # and reopening the next library at fd=3 returns the FIRST library's handle!
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
         if path.resolve(strict=True) != path:
             raise RuntimeError(f"redirected shared library path: {filename}")
         fd = os.open(str(path), flags)
         try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                raise RuntimeError(f"{filename} is not a regular file")
             chunks = []
             remaining = size + 1
             while remaining > 0:
@@ -136,13 +171,27 @@ def _load(directory: Path, name: str, *, platform_key: str | None = None) -> c.C
                 chunks.append(chunk)
                 remaining -= len(chunk)
             data = b"".join(chunks)
-            if len(data) != size or hashlib.sha256(data).hexdigest() != pin:
+            if len(data) != size or not hmac.compare_digest(hashlib.sha256(data).hexdigest(), pin):
                 raise RuntimeError(f"{filename} SHA-256 mismatch")
-            proc_fd = Path(f"/proc/self/fd/{fd}")
-            target = str(proc_fd) if proc_fd.exists() else str(path)
-            return c.CDLL(target)
         finally:
             os.close(fd)
+        priv_dir = _loom_posix_priv_dir()
+        priv_so = priv_dir.joinpath(f"{name}_{pin[:16]}.so")
+        with _LOOM_POSIX_PRIV_LOCK:
+            if not priv_so.is_file():
+                tmp_so = priv_dir.joinpath(f".{name}_{pin[:16]}_{os.getpid()}.tmp")
+                wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                wfd = os.open(str(tmp_so), wflags, 0o600)
+                try:
+                    view = memoryview(data)
+                    written = 0
+                    while written < len(view):
+                        written += os.write(wfd, view[written:])
+                finally:
+                    os.close(wfd)
+                os.chmod(str(tmp_so), 0o500)
+                os.replace(str(tmp_so), str(priv_so))
+        return c.CDLL(str(priv_so))
     except OSError as e:
         raise RuntimeError(f"cannot verify or load {filename}") from e
 
