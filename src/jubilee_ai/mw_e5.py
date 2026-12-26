@@ -15,7 +15,7 @@ Zero `assert` statements (`python -O` safe) and 100% pure-NumPy + stdlib at impo
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple
@@ -1085,6 +1085,23 @@ def mw_e5_single_int64_frontier_reduce(
             seen.add(oid)
             try:
                 for it in obj:
+                    _reject_bools_deep(it, seen)
+            finally:
+                seen.discard(oid)
+            return
+        if not isinstance(obj, (Mapping, np.generic)) and hasattr(obj, "__len__") and hasattr(obj, "__getitem__"):
+            seen = _seen if _seen is not None else set()
+            oid = id(obj)
+            if oid in seen:
+                raise ValueError("Shards contains a cyclic container.")
+            seen.add(oid)
+            try:
+                n_items = len(obj)
+                for idx in range(n_items):
+                    try:
+                        it = obj[idx]
+                    except (KeyError, IndexError, TypeError) as exc:
+                        raise ValueError(f"Shards contains an unreadable sequence container {type(obj).__name__}.") from exc
                     _reject_bools_deep(it, seen)
             finally:
                 seen.discard(oid)

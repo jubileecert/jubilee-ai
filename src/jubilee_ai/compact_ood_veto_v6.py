@@ -170,12 +170,34 @@ class CompactEllipsoidQuotientRouter:
         with self._lock:
             snap = sorted(self._profiles.items(), key=lambda kv: kv[0])
         h = hashlib.sha256()
-        h.update(b"compact_ood_v6|")
+        h.update(b"compact_ood_v6_framed|")
+        h.update(struct.pack(">Q", len(snap)))
         for sid, p in snap:
-            h.update(f"{sid}:{p.ellipsoid_radius_sq:.12g}:{p.admit_threshold_tau:.12g}|".encode("utf-8"))
-            h.update(p.center.tobytes())
-            h.update(p.basis_u.tobytes())
-            h.update(p.precision_diag.tobytes())
+            sb = sid.encode("utf-8")
+            c_c = np.where(p.center == 0.0, 0.0, p.center).astype("<f8", copy=False)
+            u_c = np.where(p.basis_u == 0.0, 0.0, p.basis_u).astype("<f8", copy=False)
+            w_c = np.where(p.precision_diag == 0.0, 0.0, p.precision_diag).astype("<f8", copy=False)
+            h.update(struct.pack(">Q", len(sb)))
+            h.update(sb)
+            h.update(
+                struct.pack(
+                    "<dd",
+                    canonical_signed_zero(float(p.ellipsoid_radius_sq)),
+                    canonical_signed_zero(float(p.admit_threshold_tau)),
+                )
+            )
+            h.update(
+                struct.pack(
+                    ">QQQQ",
+                    int(c_c.shape[0]),
+                    int(u_c.shape[0]),
+                    int(u_c.shape[1]),
+                    int(w_c.shape[0]),
+                )
+            )
+            h.update(c_c.tobytes())
+            h.update(u_c.tobytes())
+            h.update(w_c.tobytes())
         return h.hexdigest()
 
 
@@ -471,10 +493,27 @@ class DenseBandVetoRetriever:
         with self._lock:
             docs_snap = sorted(self._docs.items(), key=lambda kv: kv[0])
         h = hashlib.sha256()
-        h.update(f"dense_veto_v6|fl={self.dense_floor:.12g}|".encode("utf-8"))
+        h.update(b"dense_veto_v6_framed|")
+        h.update(
+            struct.pack(
+                "<ddd",
+                canonical_signed_zero(float(self.dense_floor)),
+                canonical_signed_zero(float(self.bm25_weight)),
+                canonical_signed_zero(float(self.bm25_k1)),
+            )
+        )
+        h.update(struct.pack(">Q", len(docs_snap)))
         for did, d in docs_snap:
-            h.update(f"{did}|{' '.join(d.tokens)}|".encode("utf-8"))
-            h.update(d.embedding.tobytes())
+            db = did.encode("utf-8")
+            h.update(struct.pack(">QQ", len(db), len(d.tokens)))
+            h.update(db)
+            for tok in d.tokens:
+                tb = tok.encode("utf-8")
+                h.update(struct.pack(">Q", len(tb)))
+                h.update(tb)
+            emb_c = np.where(d.embedding == 0.0, 0.0, d.embedding).astype("<f8", copy=False)
+            h.update(struct.pack(">Q", int(emb_c.shape[0])))
+            h.update(emb_c.tobytes())
         return h.hexdigest()
 
 

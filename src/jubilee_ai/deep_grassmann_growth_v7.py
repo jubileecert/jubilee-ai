@@ -248,14 +248,14 @@ class RevocableDeepMicroColumnBank:
         self._tombstones: Set[str] = set()
 
     def enroll(self, packet: DeepMicroColumnPacket) -> bool:
-        _require(
-            packet.epoch_pin == self.epoch_pin,
-            f"Epoch pin mismatch: expected {self.epoch_pin}, got {packet.epoch_pin}.",
-        )
-        _require(
-            int(packet.output_bias.shape[0]) == self.out_dim,
-            f"Output dim mismatch: expected {self.out_dim}, got {packet.output_bias.shape[0]}.",
-        )
+        if packet.epoch_pin != self.epoch_pin:
+            exp_s = f"<int:{self.epoch_pin.bit_length()}b>" if self.epoch_pin.bit_length() > 128 else str(self.epoch_pin)
+            got_s = f"<int:{packet.epoch_pin.bit_length()}b>" if packet.epoch_pin.bit_length() > 128 else str(packet.epoch_pin)
+            raise ValueError(f"Epoch pin mismatch: expected {exp_s}, got {got_s}.")
+        if int(packet.output_bias.shape[0]) != self.out_dim:
+            raise ValueError(
+                f"Output dim mismatch: expected {self.out_dim}, got {packet.output_bias.shape[0]}."
+            )
         with self._lock:
             if packet.column_id in self._tombstones or packet.column_id in self._live:
                 return False

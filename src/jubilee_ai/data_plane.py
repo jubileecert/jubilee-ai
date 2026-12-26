@@ -4056,8 +4056,11 @@ class ExactCompositionalBank:
             self._staged_pending_ids.discard(str(skill_id))
 
     def _sync_cstar_locked(self) -> Dict[str, ExactCompositionalSkill]:
-        """Synchronize `active_skills` against ONE atomic C* snapshot (pruning peer-excised / graduated / refused skills)."""
+        """Synchronize `active_skills` against ONE atomic C* snapshot (pruning peer-excised / graduated / refused / role-tombstoned skills)."""
         _rev, live_ids, live_roles = self.cstar.snapshot_live_roles()
+        shared_mode = not getattr(self, "_cstar_owned", True)
+        staged = getattr(self, "_staged_pending_ids", set())
+        stale: List[str] = []
         with self.cstar._lock:
             dead = frozenset(
                 self.cstar.tombstoned_skills
@@ -4065,21 +4068,17 @@ class ExactCompositionalBank:
                 | self.cstar.refused_history
                 | self.cstar.graduated_skills
             )
-            tomb_roles = frozenset(self.cstar.tombstoned_roles)
-        shared_mode = not getattr(self, "_cstar_owned", True)
-        staged = getattr(self, "_staged_pending_ids", set())
-        stale: List[str] = []
-        for sid, sk in self.active_skills.items():
-            rk = sk.role_key if sk.role_key is not None else f"skill_role:{sid}"
-            if sid in live_ids:
-                staged.discard(sid)
-            if sid in dead or rk in tomb_roles:
-                stale.append(sid)
-                staged.discard(sid)
-            elif shared_mode and sid not in live_ids and sid not in staged:
-                stale.append(sid)
-            elif sid in live_roles and sk.role_key is not None and live_roles[sid] != rk:
-                stale.append(sid)
+            for sid, sk in self.active_skills.items():
+                rk = sk.role_key if sk.role_key is not None else f"skill_role:{sid}"
+                if sid in live_ids:
+                    staged.discard(sid)
+                if sid in dead or self.cstar._is_role_tombstoned_locked(rk):
+                    stale.append(sid)
+                    staged.discard(sid)
+                elif shared_mode and sid not in live_ids and sid not in staged:
+                    stale.append(sid)
+                elif sid in live_roles and sk.role_key is not None and live_roles[sid] != rk:
+                    stale.append(sid)
         for sid in stale:
             self.active_skills.pop(sid, None)
         return dict(self.active_skills)
@@ -7235,13 +7234,22 @@ class DeepCompositionalBankV2:
         self._gpu_skill_lru: "OrderedDict[str, DeepCompiledSkillV2]" = OrderedDict()
 
     def _sync_cstar_locked(self) -> None:
-        """Auto-purge any skill tombstoned, graduated, or refused in shared `self.cstar` (`VF-0541`)."""
-        dead = (
-            self.cstar.tombstoned_skills
-            | self.cstar.graduated_skills
-            | self.cstar.sticky_refused_skills
-        )
-        purged = [sid for sid in list(self.active_skills.keys()) if sid in dead]
+        """Auto-purge any skill tombstoned, graduated, refused, or on a tombstoned role in shared `self.cstar` (`VF-0541`, `W4-04-S02-F03`)."""
+        with self.cstar._lock:
+            dead = (
+                self.cstar.tombstoned_skills
+                | self.cstar.graduated_skills
+                | self.cstar.sticky_refused_skills
+                | self.cstar.refused_history
+            )
+            purged = [
+                sid
+                for sid, sk in list(self.active_skills.items())
+                if sid in dead
+                or self.cstar._is_role_tombstoned_locked(
+                    sk.role_key if sk.role_key is not None else f"deep_role:{sid}"
+                )
+            ]
         if purged:
             self._cache_generation += 1
             for sid in purged:
@@ -7283,12 +7291,19 @@ class DeepCompositionalBankV2:
 
         if is_live_bank:
             with self._cache_lock:
+                rk_chk = sk.role_key if sk.role_key is not None else f"deep_role:{sid}"
+                with self.cstar._lock:
+                    cstar_ok = (
+                        sid not in self.cstar.tombstoned_skills
+                        and sid not in self.cstar.graduated_skills
+                        and sid not in self.cstar.sticky_refused_skills
+                        and sid not in self.cstar.refused_history
+                        and not self.cstar._is_role_tombstoned_locked(rk_chk)
+                    )
                 still_live = (
                     self._cache_generation == gen
                     and self.active_skills.get(sid) is sk
-                    and sid not in self.cstar.tombstoned_skills
-                    and sid not in self.cstar.graduated_skills
-                    and sid not in self.cstar.sticky_refused_skills
+                    and cstar_ok
                 )
                 if still_live:
                     # Evict BEFORE inserting so live cache NEVER exceeds `max_cached_gpu_skills` (`VF-0210`/`VF-0211`)

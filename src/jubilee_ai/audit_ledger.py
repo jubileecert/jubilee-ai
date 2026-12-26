@@ -1861,8 +1861,17 @@ class AtomicWALStore:
                         and len(tail_bytes) >= c_len
                         and sha256_bytes(tail_bytes[:c_len]) == c_sha
                     ):
+                        anchor_tx_cap = (
+                            (cur_anchor[1] if cur_anchor is not None else 0)
+                            if self.external_anchor is not None
+                            else None
+                        )
                         if len(tail_bytes) == c_len:
-                            if seq > c_seq and tx_i > c_tx:
+                            if (
+                                seq > c_seq
+                                and tx_i > c_tx
+                                and (anchor_tx_cap is None or c_tx <= anchor_tx_cap)
+                            ):
                                 fast_verified = True
                         else:
                             extra = tail_bytes[c_len:]
@@ -1872,9 +1881,9 @@ class AtomicWALStore:
                                 extra_frames, extra_end = [], -1
                             if extra_end == len(extra) and extra_frames:
                                 prev_s, prev_t = c_seq, c_tx
-                                mono_ok = True
+                                mono_ok = anchor_tx_cap is None or c_tx <= anchor_tx_cap
                                 for es, et, _ep in extra_frames:
-                                    if es <= prev_s or et <= prev_t:
+                                    if es <= prev_s or et <= prev_t or (anchor_tx_cap is not None and et > anchor_tx_cap):
                                         mono_ok = False
                                         break
                                     prev_s, prev_t = es, et
@@ -1888,6 +1897,22 @@ class AtomicWALStore:
             if st_delta is not None and not fast_verified:
                 existing_raw = self._read_bytes_safe(self.delta_path)
                 existing_frames, valid_end = self.iter_valid_delta_frames_with_end(existing_raw)
+                if self.external_anchor is not None:
+                    # Wall-F3 (`W4-01-S04-F01`): cap and truncate any unanchored suffix frames above the
+                    # external monotonic anchor commit epoch so a prior failed anchor publish never
+                    # bricks retries or gets silently promoted into committed history.
+                    anchor_tx_cap = cur_anchor[1] if cur_anchor is not None else 0
+                    kept_frames: List[Tuple[int, int, bytes]] = []
+                    kept_end = 0
+                    hdr_len = len(DELTA_MAGIC) + 20
+                    for f_seq, f_tx_id, f_payload in existing_frames:
+                        if f_tx_id <= anchor_tx_cap:
+                            kept_frames.append((f_seq, f_tx_id, f_payload))
+                            kept_end += hdr_len + len(f_payload) + 32
+                        else:
+                            break
+                    existing_frames = kept_frames
+                    valid_end = kept_end
                 if valid_end < len(existing_raw):
                     if cur_anchor is not None and cur_anchor[1] > cur_anchor[0]:
                         max_valid_tx = max((f_tx for _, f_tx, _ in existing_frames), default=cur_anchor[0])

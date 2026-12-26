@@ -411,19 +411,20 @@ class SynchronousStigmergicCascade:
                     ver_reg = reg_init.copy()
                     ver_seen: Set[str] = set()
                     ver_hasher = self._new_trace_hasher(ver_reg)
+                    sorted_all = sorted(self._skills.keys())
                     for wtup_v in prior_trace.waves:
                         if not wtup_v:
                             trace_bound = False
                             break
-                        for s_v in wtup_v:
-                            if s_v not in self._skills or s_v in ver_seen:
-                                trace_bound = False
-                                break
-                            ver_seen.add(s_v)
-                        if not trace_bound:
+                        expected_wave = tuple(
+                            s for s in sorted_all if (s not in ver_seen) and self._skills[s].matches(ver_reg)
+                        )
+                        if tuple(wtup_v) != expected_wave:
+                            trace_bound = False
                             break
-                        ver_reg = self._apply_checked_wave(ver_reg, wtup_v)
-                        self._update_trace_hasher(ver_hasher, wtup_v, ver_reg)
+                        ver_seen.update(expected_wave)
+                        ver_reg = self._apply_checked_wave(ver_reg, expected_wave)
+                        self._update_trace_hasher(ver_hasher, expected_wave, ver_reg)
                     if trace_bound and (
                         ver_hasher.hexdigest() != prior_trace.trace_witness_sha256
                         or self._hash_register(ver_reg) != prior_trace.register_sha256

@@ -208,7 +208,8 @@ class TestBreaker14CliPackagingReleaseHardening(unittest.TestCase):
     def test_04_zero_local_machine_paths_or_private_workspace_leaks(self) -> None:
         # Generic local Windows drive-path detector (allows only the documented placeholder `C:\Users\...`)
         win_path_re = re.compile(
-            r"(?<![A-Za-z0-9_])[C-Z]:[\\/]+(?:Users[\\/]+[A-Za-z0-9_-]+|Python\d+|[A-Za-z0-9_-]+[\\/][A-Za-z0-9_.-]+)"
+            r"(?<![A-Za-z0-9_])[C-Z]:[\\/]+(?:Users[\\/]+[A-Za-z0-9_-]+|Python\d+|[A-Za-z0-9_-]+[\\/][A-Za-z0-9_.-]+)",
+            re.IGNORECASE,
         )
         # SHA-256 digests of normalized lowercase private/internal sibling workspace tokens
         # (never stored in plaintext inside this public Apache-2.0 repository).

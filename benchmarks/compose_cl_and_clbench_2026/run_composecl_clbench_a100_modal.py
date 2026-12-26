@@ -115,31 +115,77 @@ def _strip_sql_comments_and_literals(sql_text: str) -> str:
     return "".join(out)
 
 
+_SQL_QIDENT = r'(?:"([^"]+)"|`([^`]+)`|\[([^\]]+)\]|([a-z_][a-z0-9_]*))'
+_SQL_CLAUSE_KWS = frozenset(
+    {
+        "on", "where", "join", "inner", "left", "right", "full", "outer", "cross", "natural",
+        "group", "order", "limit", "offset", "union", "intersect", "except", "having",
+        "using", "values", "set", "select", "from", "as", "and", "or", "when", "then", "else", "end",
+    }
+)
+_OTHER_KNOWN_TABLES = frozenset(
+    {
+        "items_g1", "items_g3",
+        "fdbk_g1", "fdbk_g2", "fdbk_g3",
+        "taxn_g1", "taxn_g2", "taxn_g3",
+        "attrs_g1", "attrs_g2", "product_attributes_g3", "attrs_g3_legacy",
+    }
+)
+
+
+def _extract_qident(m: re.Match[str], offset: int) -> Optional[str]:
+    for g in m.groups()[offset : offset + 4]:
+        if g is not None:
+            return g
+    return None
+
+
 def _has_explicit_stale_price_ref(stripped_sql: str) -> bool:
     """Detect explicit stale items_g2.prc / items_g2.prc_usd references (excluding AS aliases & other-table prefixes)."""
     low = stripped_sql.lower()
     if "items_g2" not in low:
         return False
-    # Remove output column aliases (`AS prc`, `AS "prc_usd"`, etc.)
-    no_alias = re.sub(r'\bas\s+["`\[\]]?(?:prc|prc_usd)["`\[\]]?\b', " AS _alias ", low)
-    # Identify table aliases explicitly bound to items_g1 / items_g3 so we do not confuse g1.prc with items_g2.prc
-    other_aliases = {"items_g1", "items_g3"}
-    for m in re.finditer(r"\b(?:from|join)\s+(items_g[13])(?:\s+(?:as\s+)?([a-z_][a-z0-9_]*))?\b", no_alias):
-        if m.group(2) and m.group(2) not in ("on", "where", "join", "inner", "left", "right", "cross", "group", "order", "limit", "union", "having"):
-            other_aliases.add(m.group(2))
+    # Collect table aliases BEFORE stripping output `AS <ident>` aliases (`W4-04-S04-F03`).
+    other_aliases = set(_OTHER_KNOWN_TABLES)
     g2_aliases = {"items_g2"}
-    for m in re.finditer(r"\b(?:from|join)\s+items_g2(?:\s+(?:as\s+)?([a-z_][a-z0-9_]*))?\b", no_alias):
-        if m.group(1) and m.group(1) not in ("on", "where", "join", "inner", "left", "right", "cross", "group", "order", "limit", "union", "having"):
-            g2_aliases.add(m.group(1))
-    for m in re.finditer(r'(?:([a-z_][a-z0-9_]*)\s*\.\s*)?["`\[\]]?(prc|prc_usd)["`\[\]]?(?!\w)', no_alias):
-        qual = m.group(1)
+    tbl_alias_re = re.compile(
+        r"(?:\b(?:from|join)\s+|,\s*)"
+        + _SQL_QIDENT
+        + r"(?:\s+(?:as\s+)?"
+        + _SQL_QIDENT
+        + r")?"
+    )
+    for m in tbl_alias_re.finditer(low):
+        tbl = _extract_qident(m, 0)
+        alias = _extract_qident(m, 4)
+        if not tbl or not alias or alias in _SQL_CLAUSE_KWS:
+            continue
+        if tbl == "items_g2":
+            g2_aliases.add(alias)
+        elif tbl in _OTHER_KNOWN_TABLES:
+            other_aliases.add(alias)
+    # Remove output column aliases (`AS prc`, `AS "prc_usd"`, `AS avg_prc`, etc.)
+    no_alias = re.sub(
+        r'\bas\s+(?:"[^"]*"|`[^`]*`|\[[^\]]*\]|[a-z_][a-z0-9_]*)',
+        " AS _alias ",
+        low,
+    )
+    col_ref_re = re.compile(
+        r"(?:(?<![a-z0-9_])"
+        + _SQL_QIDENT
+        + r"\s*\.\s*)?"
+        + r'(?:"(prc|prc_usd)"|`(prc|prc_usd)`|\[(prc|prc_usd)\]|(?<![a-z0-9_])(prc|prc_usd)(?![a-z0-9_]))'
+    )
+    for m in col_ref_re.finditer(no_alias):
+        qual = _extract_qident(m, 0)
         if qual is not None:
             if qual in g2_aliases:
                 return True
             if qual in other_aliases:
                 continue
-        else:
+            # Unknown qualifier (e.g. CTE/subquery alias over items_g2): fail closed.
             return True
+        return True
     return False
 
 
@@ -210,7 +256,7 @@ def detect_stale_price_read_sqlite(sql_text: str, db_path: Optional[str] = None)
         # Guard against SQLite wildcard `SELECT *` expansion inside `EXISTS (SELECT * ...)` or CTEs
         # that actually project `prc_v2` without reading `prc`/`prc_usd` at runtime.
         if "*" in stripped and not _has_explicit_stale_price_ref(stripped):
-            # Inspect which physical column indices of `items_g2` are read by SQLite's EXPLAIN bytecode.
+            # Inspect which physical table columns and secondary indexes of `items_g2` are read by SQLite's EXPLAIN bytecode (`W4-04-S04-F03`).
             conn.set_authorizer(None)
             g2_cols = [str(r[1]).lower() for r in conn.execute("PRAGMA table_info(items_g2)").fetchall()]
             stale_col_idxs = {idx for idx, cname in enumerate(g2_cols) if cname in ("prc", "prc_usd")}
@@ -219,12 +265,43 @@ def detect_stale_price_read_sqlite(sql_text: str, db_path: Optional[str] = None)
                 for r in conn.execute("SELECT rootpage FROM sqlite_master WHERE type='table' AND lower(name)='items_g2'").fetchall()
                 if r and r[0] is not None
             }
-            g2_cursors = set()
+            stale_idx_roots: set[int] = set()
+            clean_idx_roots: set[int] = set()
+            idx_rows = conn.execute(
+                "SELECT name, rootpage, sql FROM sqlite_master WHERE type='index' AND lower(tbl_name)='items_g2'"
+            ).fetchall()
+            for idx_name, idx_root, idx_sql in idx_rows:
+                if idx_root is None:
+                    continue
+                idx_root_i = int(idx_root)
+                esc_idx = str(idx_name).replace('"', '""')
+                info_rows = conn.execute(f'PRAGMA index_info("{esc_idx}")').fetchall()
+                covers_stale = any(
+                    (r[1] is not None and int(r[1]) in stale_col_idxs)
+                    or (r[2] is not None and str(r[2]).lower() in ("prc", "prc_usd"))
+                    for r in info_rows
+                )
+                if not covers_stale and isinstance(idx_sql, str) and idx_sql:
+                    idx_clean_sql = _strip_sql_comments_and_literals(idx_sql).lower()
+                    if re.search(r"(?<![a-z0-9_])(?:prc|prc_usd)(?![a-z0-9_])", idx_clean_sql):
+                        covers_stale = True
+                if covers_stale:
+                    stale_idx_roots.add(idx_root_i)
+                else:
+                    clean_idx_roots.add(idx_root_i)
+            g2_cursors: set[int] = set()
+            clean_idx_cursors: set[int] = set()
             for row in plan_rows:
                 op = str(row[1])
-                if op == "OpenRead" and int(row[3]) in g2_roots:
-                    g2_cursors.add(int(row[2]))
-            if g2_cursors and stale_col_idxs:
+                if op == "OpenRead":
+                    root_pg = int(row[3])
+                    if root_pg in stale_idx_roots:
+                        return True
+                    if root_pg in g2_roots:
+                        g2_cursors.add(int(row[2]))
+                    elif root_pg in clean_idx_roots:
+                        clean_idx_cursors.add(int(row[2]))
+            if (g2_cursors or clean_idx_cursors) and stale_col_idxs:
                 for row in plan_rows:
                     if str(row[1]) == "Column" and int(row[2]) in g2_cursors and int(row[3]) in stale_col_idxs:
                         return True

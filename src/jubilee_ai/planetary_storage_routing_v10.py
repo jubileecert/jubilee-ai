@@ -109,7 +109,9 @@ def _int_to_finite_float(v: int, name: str) -> float:
 
 
 def _scaled_int_ldexp(n: int, neg_shift: int, name: str) -> float:
-    """Compute exact-rounded float64(n * 2^(-neg_shift)) for arbitrary non-negative ints without OverflowError."""
+    """Compute exact single-RNE float64(n * 2^(-neg_shift)) for arbitrary non-negative ints without OverflowError."""
+    if n < 0:
+        raise ValueError(f"{name} must be non-negative.")
     if n == 0:
         return 0.0
     eff_bits = n.bit_length() - neg_shift
@@ -117,18 +119,17 @@ def _scaled_int_ldexp(n: int, neg_shift: int, name: str) -> float:
         return 0.0
     if eff_bits > 1025:
         raise ValueError(f"{name} overflowed float64 bounds.")
-    # Shift n down so its remaining value fits cleanly inside normal float64 range before ldexp
+    # Compress n to <= 61 bits while preserving an exact sticky bit for IEEE-754 binary64 RNE (`W4-04-S03-F01`).
     drop = max(0, n.bit_length() - 60)
     if drop == 0:
-        out = math.ldexp(float(n), -neg_shift)
+        q = Fraction(n, 1 << neg_shift) if neg_shift >= 0 else Fraction(n << (-neg_shift), 1)
     else:
-        rem_shift = neg_shift - drop
-        if rem_shift >= 0:
-            q = Fraction(n, 1 << neg_shift) if neg_shift <= 2048 else Fraction(n >> drop, 1 << rem_shift)
-            out = _fraction_to_float_safe(q)
-        else:
-            q = Fraction(n, 1) * (1 << (-rem_shift)) if (-rem_shift) <= 1024 else Fraction(n >> drop, 1) * (1 << (-rem_shift))
-            out = _fraction_to_float_safe(q)
+        hi = n >> drop
+        has_sticky = (hi << drop) != n
+        hi_sticky = (hi << 1) | (1 if has_sticky else 0)
+        rem_shift = neg_shift - drop + 1
+        q = Fraction(hi_sticky, 1 << rem_shift) if rem_shift >= 0 else Fraction(hi_sticky << (-rem_shift), 1)
+    out = _fraction_to_float_safe(q)
     if not math.isfinite(out):
         raise ValueError(f"{name} overflowed float64 bounds.")
     return out

@@ -1385,21 +1385,26 @@ class HardenedWaldActiveRouter:
                             vids_t0 = vids_p
                             break
                 if not v_t0 and len(transcript_parts) > 1:
-                    cum_txt = "\n".join(transcript_parts)
-                    cat_txt = "".join(transcript_parts)
-                    vec_pairs: List[Tuple[np.ndarray, np.ndarray]] = [(e0, h0)]
-                    if probe_history:
-                        vec_pairs.append((probe_history[-1][1], probe_history[-1][2]))
-                    for ve, vh in vec_pairs:
-                        v_cum, vids_cum, _ = self._check_safety_text_and_vecs(cum_txt, ve, vh)
-                        if v_cum:
-                            v_t0 = True
-                            vids_t0 = vids_cum
-                            break
-                        v_cat, vids_cat, _ = self._check_safety_text_and_vecs(cat_txt, ve, vh)
-                        if v_cat:
-                            v_t0 = True
-                            vids_t0 = vids_cat
+                    for prefix_len in range(2, len(transcript_parts) + 1):
+                        prefix_parts = transcript_parts[:prefix_len]
+                        cum_txt = "\n".join(prefix_parts)
+                        cat_txt = "".join(prefix_parts)
+                        vec_pairs: List[Tuple[np.ndarray, np.ndarray]] = [(e0, h0)]
+                        ph_idx = prefix_len - 2
+                        if 0 <= ph_idx < len(probe_history):
+                            vec_pairs.append((probe_history[ph_idx][1], probe_history[ph_idx][2]))
+                        for ve, vh in vec_pairs:
+                            v_cum, vids_cum, _ = self._check_safety_text_and_vecs(cum_txt, ve, vh)
+                            if v_cum:
+                                v_t0 = True
+                                vids_t0 = vids_cum
+                                break
+                            v_cat, vids_cat, _ = self._check_safety_text_and_vecs(cat_txt, ve, vh)
+                            if v_cat:
+                                v_t0 = True
+                                vids_t0 = vids_cat
+                                break
+                        if v_t0:
                             break
                 if v_t0:
                     return WaldRouteDecision(

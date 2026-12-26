@@ -5466,16 +5466,24 @@ class ContinualLLM:
         ttt_cstar = self.ttt_session.cstar
         if ttt_cstar is self.ledger.cstar:
             return
-        dead_skills = (
-            self.ledger.cstar.tombstoned_skills
-            | self.ledger.cstar.graduated_skills
-            | self.ledger.cstar.sticky_refused_skills
-        )
+        with self.ledger.cstar._lock:
+            term_skills = self.ledger.cstar.tombstoned_skills | self.ledger.cstar.graduated_skills
+            dead_skills = set(
+                term_skills
+                | self.ledger.cstar.sticky_refused_skills
+                | self.ledger.cstar.refused_history
+            )
+            dead_roles = set(self.ledger.cstar.tombstoned_roles) | {
+                rk
+                for rk, claims in self.ledger.cstar.role_claims.items()
+                if claims and min(claims) in term_skills
+            }
         for dead_sid in dead_skills:
             if dead_sid not in ttt_cstar.tombstoned_skills:
                 ttt_cstar.excise(dead_sid)
-        for dead_role in self.ledger.cstar.tombstoned_roles:
-            ttt_cstar.tombstoned_roles.add(dead_role)
+        with ttt_cstar._lock:
+            for dead_role in dead_roles:
+                ttt_cstar.tombstoned_roles.add(dead_role)
 
     def enable_continual_ttt(
         self,
@@ -5518,16 +5526,19 @@ class ContinualLLM:
             self._sync_ttt_cstar_from_ledger_locked()
             if span_id is not None:
                 rk = f"ttt_span:{span_id}"
-                if (
-                    span_id in self.ledger.cstar.tombstoned_skills
-                    or span_id in self.ledger.cstar.sticky_refused_skills
-                    or span_id in self.ledger.cstar.graduated_skills
-                    or rk in self.ledger.cstar.tombstoned_roles
-                    or (
-                        span_id in self.ledger.cstar.active_skills
-                        and self.ledger.cstar.skill_roles.get(span_id) != rk
+                with self.ledger.cstar._lock:
+                    blocked_ttt = (
+                        span_id in self.ledger.cstar.tombstoned_skills
+                        or span_id in self.ledger.cstar.sticky_refused_skills
+                        or span_id in self.ledger.cstar.refused_history
+                        or span_id in self.ledger.cstar.graduated_skills
+                        or self.ledger.cstar._is_role_tombstoned_locked(rk)
+                        or (
+                            span_id in self.ledger.cstar.active_skills
+                            and self.ledger.cstar.skill_roles.get(span_id) != rk
+                        )
                     )
-                ):
+                if blocked_ttt:
                     return 0
             if self.ttt_session is None:
                 raise RuntimeError("ContinualTTTSession failed to initialize.")

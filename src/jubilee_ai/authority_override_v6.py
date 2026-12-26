@@ -614,16 +614,33 @@ class AuthorityReAnchoredTrustRegion:
             c_int_canon = np.zeros_like(z0, dtype=np.float64)
             c_int_canon[tgt_c] = float(int_margin)
             candidate_list.append(c_int_canon)
-        elif is_int_dtype and authority_tier == AuthorityTier.SAFETY:
+        elif is_int_dtype and soft_target is not None:
             c_int_soft = np.round(z - z_min).astype(np.float64)
-            if is_unique_top:
+            if authority_tier == AuthorityTier.SAFETY and is_unique_top:
                 riv_s = float(np.max(np.delete(c_int_soft, tgt_c)))
                 if float(c_int_soft[tgt_c]) <= riv_s:
                     c_int_soft[tgt_c] = riv_s + 1.0
             candidate_list.append(c_int_soft)
-            c_int_canon = np.zeros_like(z0, dtype=np.float64)
-            c_int_canon[tgt_c] = float(max(1, int(math.ceil(self.margin_gamma))))
-            candidate_list.append(c_int_canon)
+            iinfo_cand = np.iinfo(out_dtype)
+            if iinfo_cand.bits <= 32:
+                c_int_clip = np.clip(
+                    np.round(z - z_max) + float(iinfo_cand.max),
+                    float(iinfo_cand.min),
+                    float(iinfo_cand.max),
+                )
+                if authority_tier == AuthorityTier.SAFETY and is_unique_top:
+                    riv_c = float(np.max(np.delete(c_int_clip, tgt_c)))
+                    if float(c_int_clip[tgt_c]) <= riv_c:
+                        if riv_c < float(iinfo_cand.max):
+                            c_int_clip[tgt_c] = riv_c + 1.0
+                        else:
+                            c_int_clip = np.minimum(c_int_clip, float(iinfo_cand.max) - 1.0)
+                            c_int_clip[tgt_c] = float(iinfo_cand.max)
+                candidate_list.append(c_int_clip)
+            if authority_tier == AuthorityTier.SAFETY:
+                c_int_canon = np.zeros_like(z0, dtype=np.float64)
+                c_int_canon[tgt_c] = float(max(1, int(math.ceil(self.margin_gamma))))
+                candidate_list.append(c_int_canon)
         elif authority_tier == AuthorityTier.SAFETY:
             if z_soft_safety_proj is not None:
                 candidate_list.append(z_soft_safety_proj)
@@ -632,6 +649,7 @@ class AuthorityReAnchoredTrustRegion:
             candidate_list.append(c_safe_canon)
 
         if delivered is None:
+            pick_best_int_soft = is_int_dtype and soft_target is not None
             for cand_f64 in candidate_list:
                 if is_int_dtype:
                     iinfo = np.iinfo(out_dtype)
@@ -657,6 +675,21 @@ class AuthorityReAnchoredTrustRegion:
                         continue
                     if steps > 0 and kl_end < kl0 and not (kl_cand < kl0):
                         continue
+                elif pick_best_int_soft:
+                    # Integer-lattice soft targets carry irreducible unit-spacing quantization KL above continuous
+                    # `kl_end`; waive continuous `kl_end + kl_tol` and pick the minimum-KL feasible integer candidate (`W4-04-S03-F02`).
+                    if authority_tier == AuthorityTier.SAFETY and is_unique_top and pred_cand != tgt_c:
+                        continue
+                    if kl0 > 1e-12:
+                        if not (kl_cand < kl0):
+                            continue
+                    elif kl_cand > kl0 + kl_tol:
+                        continue
+                    if delivered is None or kl_cand < delivered_kl:
+                        delivered = cand
+                        delivered_kl = kl_cand
+                        delivered_pred = pred_cand
+                    continue
                 else:
                     if kl_cand > kl_end + kl_tol or kl_cand > kl0 + kl_tol:
                         continue
@@ -675,6 +708,20 @@ class AuthorityReAnchoredTrustRegion:
 
         if delivered is None:
             if authority_tier == AuthorityTier.SAFETY:
+                if is_int_dtype and soft_target is not None and (not is_unique_top or int(np.argmax(base_arr)) == tgt_c):
+                    # Prior integer logits already satisfy SAFETY top-class dominance and no integer candidate
+                    # strictly improves KL on the discrete lattice; retain prior cleanly without spurious crash.
+                    out_keep = skip_gated_apply(base_arr, None, active_count=0)
+                    return AuthorityOverrideResult(
+                        logits=out_keep,
+                        effective_tier=authority_tier,
+                        overrode_prior=False,
+                        virtual_steps_used=steps,
+                        kl_initial=float(kl0),
+                        kl_final=float(kl0),
+                        predicted_class=int(np.argmax(out_keep)),
+                        skip_zero_drift=True,
+                    )
                 raise RuntimeError(
                     f"SAFETY_OVERRIDE_FAILED_CLOSED: unable to represent certified SAFETY override in dtype {out_dtype}."
                 )

@@ -546,8 +546,17 @@ class ContinualTTTSession:
                     | set(self.cstar.sticky_refused_skills)
                     | (set(self.cstar.enrolled_ever) - live_skills)
                 )
+                term_skills = self.cstar.tombstoned_skills | self.cstar.graduated_skills
                 live_roles = {live_roles_by_skill[s] for s in live_skills if s in live_roles_by_skill}
-                dead_roles = set(self.cstar.tombstoned_roles) | (set(self.cstar.role_claims.keys()) - live_roles)
+                dead_roles = (
+                    set(self.cstar.tombstoned_roles)
+                    | (set(self.cstar.role_claims.keys()) - live_roles)
+                    | {
+                        rk
+                        for rk, claims in self.cstar.role_claims.items()
+                        if claims and min(claims) in term_skills
+                    }
+                )
                 for sid in sorted(live_skills):
                     cstar_clean.enroll(sid, role_key=live_roles_by_skill.get(sid))
                 for sid in dead_skills:
@@ -583,10 +592,15 @@ class ContinualTTTSession:
 
     def _cstar_dead_snapshot_locked(self) -> Tuple[set[str], set[str]]:
         with self.cstar._lock:
+            term_skills = self.cstar.tombstoned_skills | self.cstar.graduated_skills
             dead_skills = set(
-                self.cstar.tombstoned_skills | self.cstar.graduated_skills | self.cstar.sticky_refused_skills
+                term_skills | self.cstar.sticky_refused_skills | self.cstar.refused_history
             )
-            dead_roles = set(self.cstar.tombstoned_roles)
+            dead_roles = set(self.cstar.tombstoned_roles) | {
+                rk
+                for rk, claims in self.cstar.role_claims.items()
+                if claims and min(claims) in term_skills
+            }
         return dead_skills, dead_roles
 
     def _sync_cstar_locked(self) -> None:
@@ -648,27 +662,28 @@ class ContinualTTTSession:
             span_id in self.cstar.tombstoned_skills
             or span_id in self.cstar.graduated_skills
             or span_id in self.cstar.sticky_refused_skills
+            or span_id in self.cstar.refused_history
             or self._tombstone_skill_digest(span_id) in self._tombstoned_skill_digests
         ):
             return False, default_rk, False
         if span_id in self.cstar.active_skills:
             existing_rk = self.cstar.skill_roles.get(span_id)
             if rk_explicit is not None:
-                if existing_rk != rk_explicit or rk_explicit in self.cstar.tombstoned_roles:
+                if existing_rk != rk_explicit or self.cstar._is_role_tombstoned_locked(rk_explicit):
                     return False, rk_explicit, False
                 return True, rk_explicit, False
             if not eff_update_cstar:
                 # Passive-sync mode (`W2-11-S03-F06`): honor the ledger-owned role without stealing or mutating C*
                 resolved_rk = existing_rk or default_rk
-                if resolved_rk in self.cstar.tombstoned_roles:
+                if self.cstar._is_role_tombstoned_locked(resolved_rk):
                     return False, resolved_rk, False
                 return True, resolved_rk, False
-            if existing_rk != default_rk or default_rk in self.cstar.tombstoned_roles:
+            if existing_rk != default_rk or self.cstar._is_role_tombstoned_locked(default_rk):
                 # Active-mutating default mode preserves W05-A29-R2-F04 non-TTT role isolation
                 return False, default_rk, False
             return True, default_rk, False
         rk = rk_explicit or default_rk
-        if rk in self.cstar.tombstoned_roles or self._tombstone_role_digest(rk) in self._tombstoned_role_digests:
+        if self.cstar._is_role_tombstoned_locked(rk) or self._tombstone_role_digest(rk) in self._tombstoned_role_digests:
             return False, rk, False
         allowed, _ = self.cstar.check_sticky_guard(span_id, role_key=rk)
         if not allowed:

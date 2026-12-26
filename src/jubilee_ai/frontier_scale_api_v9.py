@@ -292,10 +292,11 @@ class PartitionedPacedLRUGate:
             raise ValueError(
                 f"Observed latency {obs_us:.3f} us exceeded constant pacing ceiling {self.pacing_bucket_us:.3f} us"
             )
-        ratio = max(obs_us, 1e-6) / self.pacing_bucket_us
+        ratio = obs_us / self.pacing_bucket_us
         if not math.isfinite(ratio):
             raise ValueError("Paced latency overflowed finite float64 bounds")
-        paced_us = math.ceil(ratio) * self.pacing_bucket_us
+        buckets = max(1, math.ceil(ratio))
+        paced_us = buckets * self.pacing_bucket_us
         if not math.isfinite(paced_us):
             raise ValueError("Paced latency overflowed finite float64 bounds")
         if enforce_wall_clock:

@@ -40,13 +40,19 @@ TARGETS = [
 
 FP_X64_RE = re.compile(
     r"(?:^|[\s,(%])(?:xmm\d+|ymm\d+|zmm\d+|mm[0-7]|st(?:\(\d+\))?|k[0-7])\b|"
-    r"^\s*(?:v?(?:add|sub|mul|div|sqrt|cvt|mov|cmp|comi|ucomi|max|min|and|or|xor|pxor|por|pand|pshuf|punpck|padd|psub|pmul|fmadd|fmsub|fnmadd|fnmsub|zero(?:upper|all)|broadcast|gather|scatter|perm|blend|extract|insert|pack|round|rcp|rsqrt)(?:ss|sd|ps|pd|ph|sh|bf16|dqa|dqu|aps|apd|s|d|q|w|b)?\b|"
-    r"f(?:ld|st|add|sub|mul|div|i(?:ld|st|add|sub|mul|div|com)|chs|abs|sqrt|cos|sin|tan|ptan|patan|com|ucom|xch|init|ninit|wait|scale|prem|2xm1|yl2x|xsave|xrstor|emms|stenv|ldenv|stcw|ldcw|stsw|save|rstor|decstp|incstp|free|nop|cmov)[a-z0-9]*\b|"
-    r"(?:emms|femms|wait|ldmxcsr|stmxcsr|vldmxcsr|vstmxcsr|fxsave\w*|fxrstor\w*|xsave\w*|xrstor\w*)\b)",
+    r"^\s*(?:"
+    r"v[a-z0-9]+\b|"
+    r"f[a-z0-9]+\b|"
+    r"cvt[a-z0-9]*\b|"
+    r"(?:add|sub|mul|div|sqrt|rsqrt|rcp|max|min|andn?|or|xor|cmp|u?comi|mov|unpck|shuf|blend|dp|round|hadd|hsub|addsub)"
+    r"(?:ss|sd|ps|pd|ph|sh|bf16|dqa|dqu|aps|apd|ups|upd|hpd|lpd|hps|lps|ntdq|ntdqa|ntpd|ntps|ntq|mskps|mskpd|dd|q2dq|dq2q|hlps|lhps)\b|"
+    r"p(?:xor|or|andn?|add|sub|mul|avg|min|max|cmp|shuf|unpck|ack|sll|srl|sra|alignr|blend|extr|insr|movmsk|movsx|movzx|sign|abs|hadd|hsub|test|sad|mpsad|hminpos|clmul|madd)[a-z0-9]*\b|"
+    r"(?:emms|wait|ldmxcsr|stmxcsr|xsave[a-z0-9]*|xrstor[a-z0-9]*|xgetbv|xsetbv|maskmovdqu|maskmovq|extractps|insertps|aes[a-z0-9]*|sha[a-z0-9]*)\b"
+    r")",
     re.IGNORECASE,
 )
 ARM64_FP_OP_RE = re.compile(
-    r"^(?:f\w+|scvtf|ucvtf|fcvt\w*|ld[1-4]r?|st[1-4]|dup|ins|umov|smov|tbl|tbx|zip[12]|uzp[12]|trn[12]|rev(?:16|32|64)|ext|cnt|abs|neg|addp|addv|smax|smin|umax|umin|mla|mls|sq\w+|uq\w+|srshl|urshl|sha\w+|aes\w+|pmul\w*)$",
+    r"^(?:f\w+|scvtf|ucvtf|fcvt\w*|ld[1-4]r?|st[1-4]|dup|ins|umov|smov|tbl|tbx|zip[12]|uzp[12]|trn[12]|ext|addp|addv|mla|mls|sq\w+|uq\w+|srshl|urshl|sha\w+|aes\w+|pmul\w*)$",
     re.IGNORECASE,
 )
 ARM64_FP_REG_RE = re.compile(

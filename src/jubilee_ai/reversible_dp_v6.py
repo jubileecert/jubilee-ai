@@ -590,11 +590,18 @@ class ReversibleDPSufficientStatBank:
 
         clip_q = Fraction(self.tenant_l2_clip)
         clip_sq_q = clip_q * clip_q
-        scale_f = float(self.feature_scale)
+        force_exact_scale = self.feature_scale > (1 << 500)
+        scale_f = 0.0
+        if not force_exact_scale:
+            scale_f = float(self.feature_scale)
+            with np.errstate(over="ignore", invalid="ignore"):
+                clip_scaled = self.tenant_l2_clip * scale_f
+            if (not math.isfinite(scale_f)) or (not math.isfinite(clip_scaled)) or clip_scaled > 1e300:
+                force_exact_scale = True
         q_py: List[List[int]] = []
 
         for r in range(n_rows):
-            row_exact = bool(x_underflowed[r]) or p_underflowed_any
+            row_exact = force_exact_scale or bool(x_underflowed[r]) or p_underflowed_any
             if not row_exact:
                 zs_r = z_scaled[r]
                 za_r = z_abs_sum[r]

@@ -26,7 +26,7 @@ Pure-NumPy + stdlib at import time (lazy `torch` and `triton` imports; zero `ass
 from __future__ import annotations
 
 from collections import OrderedDict, deque
-from collections.abc import Sequence as AbcSequence
+from collections.abc import Mapping as AbcMapping, Sequence as AbcSequence
 from dataclasses import dataclass
 from enum import Enum
 from fractions import Fraction
@@ -120,6 +120,23 @@ def _reject_nested_bool_input(obj: object, name: str = "z_i64", _seen: Optional[
         seen.add(oid)
         try:
             for item in obj:
+                _reject_nested_bool_input(item, name, seen)
+        finally:
+            seen.discard(oid)
+        return
+    if not isinstance(obj, (AbcMapping, np.generic)) and hasattr(obj, "__len__") and hasattr(obj, "__getitem__"):
+        seen = _seen if _seen is not None else set()
+        oid = id(obj)
+        if oid in seen:
+            raise ValueError(f"{name} contains a cyclic container.")
+        seen.add(oid)
+        try:
+            n_items = len(obj)
+            for idx in range(n_items):
+                try:
+                    item = obj[idx]
+                except (KeyError, IndexError, TypeError) as exc:
+                    raise ValueError(f"{name} contains an unreadable sequence container {type(obj).__name__}.") from exc
                 _reject_nested_bool_input(item, name, seen)
         finally:
             seen.discard(oid)

@@ -256,16 +256,21 @@ class StatelessQuorumEpochGovernor:
         """Exact `k!` order-invariant length-framed SHA-256 digest of the live clipped deposit multiset."""
         with self._lock:
             items = sorted(self._live.items(), key=lambda kv: kv[0])
+
+        def _enc_int(v: int) -> bytes:
+            blen = max(1, (v.bit_length() + 8) // 8)
+            return v.to_bytes(blen, "big", signed=True)
+
         h = hashlib.sha256()
-        h.update(b"quorum_v6:v2:")
-        th_b = str(self.threshold).encode("ascii")
-        cap_b = str(self.clip_cap).encode("ascii")
+        h.update(b"quorum_v6:v3:")
+        th_b = _enc_int(self.threshold)
+        cap_b = _enc_int(self.clip_cap)
         h.update(struct.pack(">QQQ", len(th_b), len(cap_b), len(items)))
         h.update(th_b)
         h.update(cap_b)
         for tid, val in items:
             tb = tid.encode("utf-8")
-            vb = str(val).encode("ascii")
+            vb = _enc_int(val)
             h.update(struct.pack(">QQ", len(tb), len(vb)))
             h.update(tb)
             h.update(vb)
@@ -375,6 +380,38 @@ class DeepNeuroGenesisUnit:
         return self.gate_score(h) >= float(self.gate_threshold)
 
 
+def _safe_l2_norm(v: np.ndarray) -> float:
+    """Underflow- and overflow-safe Euclidean L2 norm for 1-D vectors (`W4-04-S03-F04`)."""
+    a = np.asarray(v, dtype=np.float64)
+    if a.size == 0:
+        return 0.0
+    m = float(np.max(np.abs(a)))
+    if not math.isfinite(m):
+        return float("inf")
+    if m == 0.0:
+        return 0.0
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        scaled = a / m
+        nrm = m * float(np.linalg.norm(scaled))
+    return nrm if math.isfinite(nrm) else float("inf")
+
+
+def _safe_spectral_norm(mat: np.ndarray) -> float:
+    """Underflow- and overflow-safe operator-2 norm for 2-D matrices (`W4-04-S03-F04`)."""
+    a = np.asarray(mat, dtype=np.float64)
+    if a.size == 0:
+        return 0.0
+    m = float(np.max(np.abs(a)))
+    if not math.isfinite(m):
+        return float("inf")
+    if m == 0.0:
+        return 0.0
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        scaled = a / m
+        nrm = m * float(np.linalg.norm(scaled, ord=2))
+    return nrm if math.isfinite(nrm) else float("inf")
+
+
 class DeepNeuroGenesisGateBank:
     """Multi-layer deep NeuroGenesis bank with replay-free closure certificates (`V6-M05`/`V6-M06`).
 
@@ -459,7 +496,7 @@ class DeepNeuroGenesisGateBank:
                 nonzero_units: List[Tuple[DeepNeuroGenesisUnit, float]] = []
                 for v in units_snap:
                     if v.layer_idx == l_i:
-                        d_v = float(np.linalg.norm(v.delta_mat, ord=2))
+                        d_v = _safe_spectral_norm(v.delta_mat)
                         if not math.isfinite(d_v):
                             return False, -float("inf")
                         if d_v > 0.0:
@@ -472,7 +509,9 @@ class DeepNeuroGenesisGateBank:
                     for v, d_v in nonzero_units:
                         _require(h_l.shape == v.gate_vec.shape, f"h_cold_by_layer[{l_i}] dimension mismatch.")
                         s_v = v.gate_score(h_l)
-                        g_v = float(np.linalg.norm(v.gate_vec))
+                        g_v = _safe_l2_norm(v.gate_vec)
+                        if not (math.isfinite(s_v) and math.isfinite(g_v)):
+                            return False, -float("inf")
                         tau_v = float(v.gate_threshold)
                         with np.errstate(over="ignore", invalid="ignore"):
                             hi_score = s_v + g_v * r_cur
@@ -482,26 +521,33 @@ class DeepNeuroGenesisGateBank:
                         if hi_score < tau_v:
                             contrib = 0.0
                         elif lo_score >= tau_v:
-                            contrib = d_v * r_cur
+                            with np.errstate(over="ignore", invalid="ignore"):
+                                contrib = d_v * r_cur
                         else:
                             with np.errstate(over="ignore", invalid="ignore"):
                                 dh_cold = v.delta_mat @ h_l
                             if not bool(np.all(np.isfinite(dh_cold))):
                                 return False, -float("inf")
-                            jump_norm = float(np.linalg.norm(dh_cold))
-                            if s_v >= tau_v:
-                                contrib = max(jump_norm, d_v * r_cur)
-                            else:
-                                contrib = jump_norm + d_v * r_cur
+                            jump_norm = _safe_l2_norm(dh_cold)
+                            if not math.isfinite(jump_norm):
+                                return False, -float("inf")
+                            with np.errstate(over="ignore", invalid="ignore"):
+                                dr_prod = d_v * r_cur
+                                if s_v >= tau_v:
+                                    contrib = max(jump_norm, dr_prod)
+                                else:
+                                    contrib = jump_norm + dr_prod
                         if not math.isfinite(contrib):
                             return False, -float("inf")
                         jump_sum += contrib
                     r_cur = r_cur + jump_sum
                     if not math.isfinite(r_cur):
                         return False, -float("inf")
-        g_norm = float(np.linalg.norm(u.gate_vec))
-        worst_score = u.gate_score(h_vec) + g_norm * r_cur
-        if not math.isfinite(worst_score):
+        g_norm = _safe_l2_norm(u.gate_vec)
+        with np.errstate(over="ignore", invalid="ignore"):
+            base_score = u.gate_score(h_vec)
+            worst_score = base_score + g_norm * r_cur
+        if not (math.isfinite(g_norm) and math.isfinite(base_score) and math.isfinite(worst_score)):
             return False, -float("inf")
         margin = float(u.gate_threshold) - worst_score
         return (margin > 0.0), float(margin)
