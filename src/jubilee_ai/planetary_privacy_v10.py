@@ -5,7 +5,7 @@ established in Revision 2 of the Planetary Mathematical Synthesis and the v10 Dr
 
 - ``PrecisionBandedAccrualMechanism`` (``V10-D09``, ``CT2``):
   Exact B-banded precision matrix Q = Sigma^{-1} enforcing zero post-deletion privacy
-  accrual beyond tick j + B - 1, including the exact B=1 radical recurrence
+  accrual beyond tick j + B - 1, including formal-audit's exact B=1 radical recurrence
   (kappa ~ T^{1/4}), precision-banded block-lift & Toeplitz Wtaper constructions
   (beating hard block restarts by ~6x in kappa / ~36x in cohort size N*), and a causal
   forward Cholesky whitener sampler W N = xi needing only B prior noise values.
@@ -13,7 +13,7 @@ established in Revision 2 of the Planetary Mathematical Synthesis and the v10 Dr
 - ``RankOneToeplitzJoinLeaveMechanism`` (``V10-D03``, ``CT2``):
   Signed join-leave lower-triangular Toeplitz square-root mechanism R^2 = A
   (f_k = C(2k,k)/4^k), exact Dirichlet path-Laplacian lower bound sqrt(2)/pi * ln T,
-  and the rank-one precision family H_rho = M - rho * 1 1^T / T^2 (asymptotically
+  and formal-audit's rank-one precision family H_rho = M - rho * 1 1^T / T^2 (asymptotically
   sharp; cutting finite cohort crossover sizes N* by up to ~19.6% over the CT2 cap).
 
 - ``DiscreteGaussianScaleCalibrator`` (``V10-D05``):
@@ -38,43 +38,36 @@ from __future__ import annotations
 
 import hashlib
 import math
+import sys
+import threading
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_CEILING, ROUND_HALF_EVEN, localcontext
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN, localcontext
 from fractions import Fraction
 from statistics import NormalDist
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
+from ._guards import require_finite_float, require_strict_int
+
 _STD_NORMAL = NormalDist(0.0, 1.0)
 _PI_DEC_STR = "3.14159265358979323846264338327950288419716939937510582097494459"
 
 
 def _require_pos_int(value: int, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ValueError(f"{name} must be a positive integer, got {value!r}")
-    return value
+    return require_strict_int(value, name, min_value=1)
 
 
 def _require_pos_float(value: float, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0.0:
-        raise ValueError(f"{name} must be a finite positive real, got {value!r}")
-    return float(value)
+    return require_finite_float(value, name, min_value=0.0, strict_min=True)
 
 
 def _require_nonneg_float(value: float, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0.0:
-        raise ValueError(f"{name} must be a finite non-negative real, got {value!r}")
-    return float(value)
+    return require_finite_float(value, name, min_value=0.0)
 
 
 def _require_unit_open_float(value: float, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        raise ValueError(f"{name} must be a finite real in (0, 1), got {value!r}")
-    f = float(value)
-    if not (0.0 < f < 1.0):
-        raise ValueError(f"{name} must lie in (0, 1), got {value!r}")
-    return f
+    return require_finite_float(value, name, min_value=0.0, max_value=1.0, strict_min=True, strict_max=True)
 
 
 def _safe_l2_norm(x: np.ndarray) -> float:
@@ -124,6 +117,30 @@ def _dec_to_float_up(val: Decimal) -> float:
     if Fraction(f) < Fraction(val):
         f = math.nextafter(f, math.inf)
     return f
+
+
+def _frac_to_float_up(val: Fraction) -> float:
+    """Round a non-negative exact Fraction strictly upward to binary64 without intermediate Decimal drift."""
+    if val <= 0:
+        return 0.0
+    if val > Fraction(sys.float_info.max):
+        return math.inf
+    f = float(val)
+    if not math.isfinite(f):
+        return f
+    if Fraction(f) < val:
+        f = math.nextafter(f, math.inf)
+    return f
+
+
+def _dec_to_float_down(val: Decimal) -> float:
+    """Round a non-negative high-precision Decimal strictly downward to binary64."""
+    f = float(val)
+    if not math.isfinite(f):
+        return math.nextafter(math.inf, 0.0) if f > 0.0 else 0.0
+    if f > 0.0 and Fraction(f) > Fraction(val):
+        f = math.nextafter(f, 0.0)
+    return max(0.0, f)
 
 
 _PI_CACHE: Dict[int, Decimal] = {}
@@ -419,17 +436,127 @@ def _exact_toeplitz_max_interval_energy_frac(w: np.ndarray, horizon: int) -> Fra
 
 
 def _dec_sqrt_frac_up(q: Fraction) -> float:
-    """Directed-upward binary64 square root of a non-negative Fraction."""
+    """Directed-upward binary64 square root of a non-negative Fraction (f^2 >= q; F06/F11)."""
     if q <= 0:
         return 0.0
+    if q.denominator == 1:
+        s_int = math.isqrt(q.numerator)
+        if s_int * s_int == q.numerator:
+            try:
+                f = float(s_int)
+            except OverflowError:
+                return float("inf")
+            if not math.isfinite(f):
+                return float("inf")
+            while Fraction(f) * Fraction(f) < q:
+                f = math.nextafter(f, math.inf)
+                if not math.isfinite(f):
+                    return float("inf")
+            return f
     with localcontext() as ctx:
-        ctx.prec = 60
+        ctx.prec = 64
         r = (Decimal(q.numerator) / Decimal(q.denominator)).sqrt()
-        # Add 1e-50 relative safety margin for Decimal truncation, then round strictly upward
-        f = _dec_to_float_up(r * (Decimal(1) + Decimal("1e-50")))
+        try:
+            f = float(r)
+        except OverflowError:
+            return float("inf")
+    if not math.isfinite(f):
+        return float("inf")
+    if f == 0.0:
+        f = math.nextafter(0.0, math.inf)
     while Fraction(f) * Fraction(f) < q:
         f = math.nextafter(f, math.inf)
+        if not math.isfinite(f):
+            return float("inf")
+    while f > 0.0:
+        prev = math.nextafter(f, 0.0)
+        if prev > 0.0 and Fraction(prev) * Fraction(prev) >= q:
+            f = prev
+        else:
+            break
     return f
+
+
+def _dec_sqrt_frac_down(q: Fraction) -> float:
+    """Directed-downward binary64 square root of a non-negative Fraction (f^2 <= q; F06)."""
+    if q <= 0:
+        return 0.0
+    if q.denominator == 1:
+        s_int = math.isqrt(q.numerator)
+        if s_int * s_int == q.numerator:
+            try:
+                f = float(s_int)
+            except OverflowError:
+                return math.nextafter(math.inf, 0.0)
+            if not math.isfinite(f):
+                return math.nextafter(math.inf, 0.0)
+            while f > 0.0 and Fraction(f) * Fraction(f) > q:
+                f = math.nextafter(f, 0.0)
+            return max(0.0, f)
+    with localcontext() as ctx:
+        ctx.prec = 64
+        r = (Decimal(q.numerator) / Decimal(q.denominator)).sqrt()
+        try:
+            f = float(r)
+        except OverflowError:
+            return math.nextafter(math.inf, 0.0)
+    if not math.isfinite(f):
+        return math.nextafter(math.inf, 0.0)
+    while f > 0.0 and Fraction(f) * Fraction(f) > q:
+        f = math.nextafter(f, 0.0)
+    while True:
+        nxt = math.nextafter(f, math.inf)
+        if math.isfinite(nxt) and Fraction(nxt) * Fraction(nxt) <= q:
+            f = nxt
+        else:
+            break
+    return max(0.0, f)
+
+
+def _one_tick_radical_optimum_bounds(horizon: int) -> Tuple[float, float]:
+    """Certified directed (lower, upper) binary64 enclosure for B=1 optimal kappa_star(horizon, 1) (F06)."""
+    n = _require_pos_int(horizon, "horizon")
+    if n == 1:
+        return 1.0, 1.0
+    if n == 2:
+        q2 = Fraction(4, 3)
+        return _dec_sqrt_frac_down(q2), _dec_sqrt_frac_up(q2)
+    if n == 3:
+        q3 = Fraction(5, 3)
+        return _dec_sqrt_frac_down(q3), _dec_sqrt_frac_up(q3)
+    if n <= 2048:
+        m = n // 2
+        d1 = Decimal(1)
+        d2 = Decimal(2)
+        d3 = Decimal(3)
+        x_lo = Decimal(0)
+        x_hi = Decimal(0)
+        with localcontext() as ctx:
+            ctx.prec = 40
+            for _ in range(m):
+                ctx.rounding = ROUND_FLOOR
+                rad_lo = (x_lo * x_lo + x_lo + d1).sqrt()
+                x_lo = (x_lo - d1 + d2 * rad_lo) / d3
+                ctx.rounding = ROUND_CEILING
+                rad_hi = (x_hi * x_hi + x_hi + d1).sqrt()
+                x_hi = (x_hi - d1 + d2 * rad_hi) / d3
+            if n % 2 == 1:
+                ctx.rounding = ROUND_FLOOR
+                v_lo = d1 + d2 * x_lo
+                k_lo_dec = v_lo.sqrt()
+                ctx.rounding = ROUND_CEILING
+                v_hi = d1 + d2 * x_hi
+                k_hi_dec = v_hi.sqrt()
+            else:
+                ctx.rounding = ROUND_FLOOR
+                v_lo = d2 * (x_lo * (d1 + x_lo)).sqrt()
+                k_lo_dec = v_lo.sqrt()
+                ctx.rounding = ROUND_CEILING
+                v_hi = d2 * (x_hi * (d1 + x_hi)).sqrt()
+                k_hi_dec = v_hi.sqrt()
+        return _dec_to_float_down(k_lo_dec), _dec_to_float_up(k_hi_dec)
+    k_est, _ = one_tick_radical_optimum(n)
+    return k_est * (1.0 - 1e-11), k_est * (1.0 + 1e-11)
 
 
 def toeplitz_sqrt_coeffs(horizon: int) -> np.ndarray:
@@ -531,7 +658,7 @@ class PrecisionBandedAccrualMechanism:
 
     Supports:
     - ``B = 0``: Exact instant-freeze diagonal mechanism (``kappa = sqrt(T)``).
-    - ``B = 1``: Exact unique radical optimizer (``kappa ~ T^{1/4}``).
+    - ``B = 1``: formal-audit's exact unique radical optimizer (``kappa ~ T^{1/4}``).
     - ``B >= 1``: Exact ``Wtaper`` B-banded Toeplitz whitener & analytic block-lift bound
       ``sqrt(v_m) + D_B`` beating hard block restarts by up to ~6x in kappa (~36x in N*).
     """
@@ -552,21 +679,18 @@ class PrecisionBandedAccrualMechanism:
         T = self.horizon
         B = self.bandwidth
         if B == 0:
-            r_int = math.isqrt(T)
-            if r_int * r_int == T:
-                self._kappa = float(r_int)
-            else:
-                # Conservative outward rounding ensures exact rational T * (1/kappa)^2 <= 1
-                self._kappa = _dec_sqrt_frac_up(Fraction(T, 1))
+            # Directed-upward binary64 sqrt verifies f^2 >= T even on large perfect squares like (2^53+1)^2 (F06)
+            self._kappa = _dec_sqrt_frac_up(Fraction(T, 1))
             self._whitener_taps = np.array([1.0], dtype=np.float64)
             return
         if B == 1:
             k1, r = one_tick_radical_optimum(T)
-            # Conservative outward slack prevents binary64 interval excess > 1 (C01-25)
-            self._kappa = k1 * (1.0 + 1e-12)
+            _, k1_hi = _one_tick_radical_optimum_bounds(T)
+            # Conservative outward slack prevents binary64 interval excess > 1 (C01-25, F06)
+            self._kappa = max(k1_hi, k1 * (1.0 + 1e-12))
             self._one_tick_r = r
             return
-        # B >= 2: Build 4-choice Wtaper B-banded Toeplitz whitener (exact horizon <= B)
+        # B >= 2: Build B-banded Toeplitz Wtaper whitener (includes dyadic 53/64 improving T=14, B=2; F07)
         p = B + 1
         f = toeplitz_sqrt_coeffs(p)
         g = np.empty(p, dtype=np.float64)
@@ -578,7 +702,7 @@ class PrecisionBandedAccrualMechanism:
         best_w = g.copy()
         best_e_q = Fraction(0, 1)
         best_ell_norm = 1.0
-        for delta in (0.15, 0.40, 0.70, 1.0):
+        for delta in (0.15, 0.40, 0.70, 53.0 / 64.0, 1.0):
             w = g.copy()
             w[half_start:] -= (1.0 - delta) * f[B] / float(tail_len)
             kap, e_q, ell_n = _toeplitz_whitener_exact_kappa_and_energy(w, T)
@@ -623,19 +747,20 @@ class PrecisionBandedAccrualMechanism:
         return c_L, max(0.0, d_max)
 
     def analytic_bounds(self) -> Tuple[float, float, float]:
-        """Return (lower_bound, lift_upper_bound, calibrated_hard_block_restart_kappa) from V10-D09 Eq. (5)."""
+        """Return certified (lower_bound, lift_upper_bound, calibrated_hard_block_restart_kappa) from V10-D09 Eq. (5)."""
         T = self.horizon
         B = self.bandwidth
         if B == 0:
-            rt = math.sqrt(float(T))
-            return rt, rt, rt
+            lo = _dec_sqrt_frac_down(Fraction(T, 1))
+            hi = _dec_sqrt_frac_up(Fraction(T, 1))
+            return lo, hi, hi
         m = (T + B - 1) // B
-        k_m, _ = one_tick_radical_optimum(m)
-        n_T = dirichlet_laplacian_lower_bound(T)
-        lower = max(k_m, n_T)
+        k_m_lo, k_m_hi = _one_tick_radical_optimum_bounds(m)
+        n_T = dirichlet_laplacian_lower_bound(T) * (1.0 - 1e-11)
+        lower = max(k_m_lo, n_T)
 
         if B == 1:
-            lift_upper = k_m
+            lift_upper = k_m_hi
         else:
             f_b = toeplitz_sqrt_coeffs(B)
             c_b = float(np.dot(f_b, f_b))
@@ -644,8 +769,12 @@ class PrecisionBandedAccrualMechanism:
             R_b = np.where(diff >= 0, f_b[np.maximum(diff, 0)], 0.0)
             PR_b = R_b - np.mean(R_b, axis=0, keepdims=True)
             max_row_norm = float(np.max(np.linalg.norm(PR_b, axis=1)))
-            D_b = math.sqrt(2.0 * c_b) * max_row_norm
-            lift_upper = k_m + D_b
+            D_b = math.sqrt(2.0 * c_b) * max_row_norm * (1.0 + 1e-11)
+            block_lift_upper = math.nextafter(k_m_hi + D_b, math.inf)
+            # Any narrower B' <= B mechanism (B=0, B=1, or built Wtaper) is feasible for at-most-B bandwidth (F07)
+            _, k_1_hi = _one_tick_radical_optimum_bounds(T)
+            k_0_hi = _dec_sqrt_frac_up(Fraction(T, 1))
+            lift_upper = min(block_lift_upper, k_1_hi, k_0_hi, self.kappa)
 
         # Exact calibrated hard block restart benchmark (blocks of size p = B + 1, incl. partial final block)
         p = B + 1
@@ -836,7 +965,7 @@ class PrecisionBandedAccrualMechanism:
 
     def report(self) -> PrecisionBandReport:
         lower, lift_upper, restart = self.analytic_bounds()
-        freeze = math.sqrt(float(self.horizon))
+        freeze = _dec_sqrt_frac_up(Fraction(self.horizon, 1))
         kap = self.kappa
         leak = self.verify_zero_accrual_past_window(max_dim=min(self.horizon, 128))
         return PrecisionBandReport(
@@ -871,7 +1000,7 @@ class RankOneToeplitzJoinLeaveMechanism:
     """Optimal signed join-leave matrix factorization with rank-one Toeplitz precision correction (V10-D03).
 
     Proves the Dirichlet path-Laplacian lower bound ``sqrt(2)/pi * ln T`` is asymptotically tight,
-    while applying the rank-one precision correction ``H_rho = M - rho * 1 1^T / T^2``
+    while applying formal-audit's rank-one precision correction ``H_rho = M - rho * 1 1^T / T^2``
     (``M_{ij} = 1 / (1 - 4 (i - j)^2)``) to cut finite cohort crossover sizes N* by up to ~19.6%.
     """
 
@@ -1018,10 +1147,15 @@ class DiscreteGaussianScaleCalibrator:
     def partition_function_z(sigma: float) -> float:
         """Compute Z_sigma = sum_{k in Z} exp(-k^2 / (2 * sigma^2)) to float64 precision."""
         s = _require_pos_float(sigma, "sigma")
+        if s < 1e-100:
+            return 1.0
         if s >= 3.0:
             # Exact Jacobi theta / Poisson summation dual: converges in <= 4 terms for s >= 3
             dual = sum(math.exp(-2.0 * (math.pi ** 2) * (m * m) * (s * s)) for m in range(1, 10))
-            return math.sqrt(2.0 * math.pi) * s * (1.0 + 2.0 * dual)
+            val = math.sqrt(2.0 * math.pi) * s * (1.0 + 2.0 * dual)
+            if not math.isfinite(val):
+                raise ValueError(f"partition_function_z overflows float64 for sigma={s}")
+            return val
         k_max = max(24, int(math.ceil(12.0 * s)))
         k = np.arange(1, k_max + 1, dtype=np.float64)
         return float(1.0 + 2.0 * np.sum(np.exp(-(k * k) / (2.0 * s * s))))
@@ -1198,63 +1332,94 @@ class DiscreteGaussianScaleCalibrator:
         max_s = _require_pos_int(max_scale, "max_scale")
         mu_q = Fraction(mu)
         eps_q = Fraction(eps)
+        max_float_q = Fraction(sys.float_info.max)
 
-        # Adapt working precision to tiny eps_lat (R3A-02: e.g. eps=1e-50 -> prec=96, enc=1e-74)
+        # Clip upper search endpoint to exact binary64-representable domain floor(DBL_MAX * mu)
+        # so an overflowing max_scale cannot hide feasible smaller scales such as s=1 (W1-01-S04-F04).
+        max_repr_s = int(max_float_q * mu_q)
+        if max_repr_s < 1:
+            raise ValueError(f"Discrete Gaussian sigma overflows binary64 for scale=1, mu={mu}")
+        hi_search = min(max_s, max_repr_s)
+
+        # Adapt working precision dynamically when lower/upper enclosures straddle 1 + eps (W1-01-S04-F03).
         eps_neg_exp = max(12, int(math.ceil(-math.log10(min(eps, 1e-12)))))
-        work_prec = max(84, eps_neg_exp + 46)
+        base_prec = max(84, eps_neg_exp + 46)
+        max_prec = max(base_prec * 8, 1024)
 
-        with localcontext() as ctx:
-            ctx.prec = work_prec
-            mu_dec = Decimal(mu_q.numerator) / Decimal(mu_q.denominator)
-            eps_dec = Decimal(eps_q.numerator) / Decimal(eps_q.denominator)
-            one_plus_eps = Decimal(1) + eps_dec
-            enc = Decimal(10) ** (-(work_prec - 20))
-
-            def _eval_scale(s_int: int) -> Tuple[float, Decimal, Decimal]:
-                sig_ideal = Decimal(s_int) / mu_dec
-                # Round returned discrete_sigma strictly UPWARD so actual noise >= s_int / mu (R3A-01)
-                sigma_f = _dec_to_float_up(sig_ideal)
-                if not math.isfinite(sigma_f) or sigma_f <= 0.0:
-                    raise ValueError(f"Discrete Gaussian sigma overflows binary64 for scale={s_int}, mu={mu}")
-                sig_f_q = Fraction(sigma_f)
+        def _eval_scale_at_prec(s_int: int, prec: int) -> Tuple[float, Decimal, Decimal, Decimal, Decimal]:
+            sig_q = Fraction(s_int) / mu_q
+            sigma_f = _frac_to_float_up(sig_q)
+            if not math.isfinite(sigma_f) or sigma_f <= 0.0:
+                raise ValueError(f"Discrete Gaussian sigma overflows binary64 for scale={s_int}, mu={mu}")
+            sig_f_q = Fraction(sigma_f)
+            with localcontext() as ctx:
+                ctx.prec = prec
+                mu_d = Decimal(mu_q.numerator) / Decimal(mu_q.denominator)
+                sig_ideal = Decimal(sig_q.numerator) / Decimal(sig_q.denominator)
                 sig_f_dec = Decimal(sig_f_q.numerator) / Decimal(sig_f_q.denominator)
+                enc = Decimal(10) ** (-(prec - 20))
                 infl_ideal = cls._exact_relative_gdp_inflation_dec(sig_ideal)
                 infl_actual = cls._exact_relative_gdp_inflation_dec(sig_f_dec)
-                # Certified upward-enclosed envelope capped at exact mathematical supremum I(sigma) < 2 (R4A-01)
+                # Certified upward/downward enclosures capped at exact mathematical range [1, 2]
                 infl_ideal_ub = min(Decimal(2), infl_ideal * (Decimal(1) + enc))
                 infl_actual_ub = min(Decimal(2), infl_actual * (Decimal(1) + enc))
-                infl_dec = max(infl_ideal_ub, infl_actual_ub)
-                eff_mu_dec = max(mu_dec * infl_ideal_ub, (Decimal(s_int) / sig_f_dec) * infl_actual_ub)
-                return sigma_f, infl_dec, eff_mu_dec
+                infl_ideal_lb = max(Decimal(1), infl_ideal * (Decimal(1) - enc))
+                infl_actual_lb = max(Decimal(1), infl_actual * (Decimal(1) - enc))
+                infl_ub = max(infl_ideal_ub, infl_actual_ub)
+                infl_lb = max(infl_ideal_lb, infl_actual_lb)
+                ratio_f_dec = Decimal(s_int) / sig_f_dec
+                eff_mu_ub = max(mu_d * infl_ideal_ub, ratio_f_dec * infl_actual_ub)
+                eff_mu_lb = max(mu_d * infl_ideal_lb, ratio_f_dec * infl_actual_lb)
+                return sigma_f, infl_lb, infl_ub, eff_mu_lb, eff_mu_ub
 
-            def _is_feasible(s_int: int) -> bool:
-                _, infl_d, eff_mu_d = _eval_scale(s_int)
-                return ((infl_d - Decimal(1)) <= eps_dec) and (eff_mu_d <= mu_dec * one_plus_eps)
+        def _check_feasible(s_int: int) -> Tuple[bool, float, Decimal, Decimal]:
+            prec = base_prec
+            while True:
+                sigma_f, infl_lb, infl_ub, eff_mu_lb, eff_mu_ub = _eval_scale_at_prec(s_int, prec)
+                with localcontext() as ctx:
+                    ctx.prec = prec + 16
+                    mu_d = Decimal(mu_q.numerator) / Decimal(mu_q.denominator)
+                    eps_d = Decimal(eps_q.numerator) / Decimal(eps_q.denominator)
+                    rhs_mu = mu_d * (Decimal(1) + eps_d)
+                    if ((infl_ub - Decimal(1)) <= eps_d) and (eff_mu_ub <= rhs_mu):
+                        return True, sigma_f, infl_ub, eff_mu_ub
+                    if ((infl_lb - Decimal(1)) > eps_d) or (eff_mu_lb > rhs_mu) or prec >= max_prec:
+                        return False, sigma_f, infl_ub, eff_mu_ub
+                prec = min(max_prec, prec * 2)
 
-            if not _is_feasible(max_s):
-                raise ValueError(f"No integer scale <= {max_s} met eps_lat={eps} at mu={mu}")
+        ok_hi, hi_sig, hi_infl, hi_eff = _check_feasible(hi_search)
+        if not ok_hi:
+            raise ValueError(f"No integer scale <= {max_s} met eps_lat={eps} at mu={mu}")
 
-            lo, hi = 1, max_s
-            while lo < hi:
-                mid = (lo + hi) // 2
-                if _is_feasible(mid):
-                    hi = mid
-                else:
-                    lo = mid + 1
+        lo, hi = 1, hi_search
+        best_res: Tuple[float, Decimal, Decimal] = (hi_sig, hi_infl, hi_eff)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            ok_mid, m_sig, m_infl, m_eff = _check_feasible(mid)
+            if ok_mid:
+                hi = mid
+                best_res = (m_sig, m_infl, m_eff)
+            else:
+                lo = mid + 1
 
-            s_star = lo
-            sigma_f, infl_dec, eff_mu_dec = _eval_scale(s_star)
-            infl_ub = _dec_to_float_up(infl_dec)
-            eff_mu_ub = _dec_to_float_up(eff_mu_dec)
-            return DiscreteGaussianCalibration(
-                target_mu=mu,
-                tolerance_eps_lat=eps,
-                min_integer_scale_s=s_star,
-                discrete_sigma=sigma_f,
-                exact_relative_inflation=infl_ub,
-                leading_excess_1_over_24s2=1.0 / (24.0 * sigma_f * sigma_f),
-                actual_effective_mu=eff_mu_ub,
-            )
+        s_star = lo
+        sigma_f, infl_dec, eff_mu_dec = best_res
+        infl_ub = _dec_to_float_up(infl_dec)
+        eff_mu_ub = _dec_to_float_up(eff_mu_dec)
+        # Exact rational evaluation of 1 / (24 * sigma^2) rounded once to binary64 without premature
+        # intermediate overflow/underflow or ZeroDivisionError (W1-01-S04-F05).
+        sig_star_q = Fraction(sigma_f)
+        lead_q = Fraction(1, 24) / (sig_star_q * sig_star_q)
+        lead_excess = math.inf if lead_q > max_float_q else float(lead_q)
+        return DiscreteGaussianCalibration(
+            target_mu=mu,
+            tolerance_eps_lat=eps,
+            min_integer_scale_s=s_star,
+            discrete_sigma=sigma_f,
+            exact_relative_inflation=infl_ub,
+            leading_excess_1_over_24s2=lead_excess,
+            actual_effective_mu=eff_mu_ub,
+        )
 
     @staticmethod
     def nonflat_eigengap_crossover(
@@ -1294,25 +1459,89 @@ class DiscreteGaussianScaleCalibrator:
         if not np.all(np.isfinite(var)) or np.any(var < 0.0):
             raise ValueError("tangent_variances must be finite and non-negative")
         noise_sq = _require_pos_float(noise_scale_sq, "noise_scale_sq")
-        inv_g2 = 1.0 / (gaps * gaps)
-        if not np.all(np.isfinite(inv_g2)):
-            raise ValueError("Eigengaps are too small to invert without overflow")
-        a_clean = float(np.sum(var * inv_g2))
-        if not math.isfinite(a_clean) or a_clean <= 0.0:
-            raise ValueError("Total clean tangent variance must be finite and positive")
-        b_noise = noise_sq * float(np.sum(inv_g2))
-        n_star_nonflat = b_noise / a_clean
-        mean_gap = float(np.mean(gaps))
-        flat_var = float(np.sum(var)) / (mean_gap * mean_gap)
-        n_star_flat = (noise_sq * float(r * (p - r)) / (mean_gap * mean_gap)) / flat_var
-        if not all(math.isfinite(v) and v > 0.0 for v in (b_noise, n_star_nonflat, n_star_flat)):
+        # Overflow/underflow-safe inverse-gap risk evaluation with analytic cancellation of mean_gap^2
+        # in the flat-spectrum proxy (W1-01-S04-F06).
+        flat_gaps = gaps.ravel()
+        flat_vars = var.ravel()
+        max_f_q = Fraction(sys.float_info.max)
+        if flat_gaps.size <= 4096:
+            noise_q = Fraction(noise_sq)
+            a_clean_q = Fraction(0, 1)
+            sum_inv_g2_q = Fraction(0, 1)
+            sum_var_q = Fraction(0, 1)
+            for g_val, v_val in zip(flat_gaps.tolist(), flat_vars.tolist()):
+                g_q = Fraction(g_val)
+                v_q = Fraction(v_val)
+                inv_q = Fraction(1, 1) / (g_q * g_q)
+                sum_inv_g2_q += inv_q
+                a_clean_q += v_q * inv_q
+                sum_var_q += v_q
+            if a_clean_q <= 0 or sum_var_q <= 0:
+                raise ValueError("Total clean tangent variance must be finite and positive")
+            b_noise_q = noise_q * sum_inv_g2_q
+            n_star_nonflat_q = b_noise_q / a_clean_q
+            n_star_flat_q = (noise_q * Fraction(r * (p - r), 1)) / sum_var_q
+            ratio_q = n_star_nonflat_q / n_star_flat_q
+            if any(q > max_f_q for q in (a_clean_q, b_noise_q, n_star_nonflat_q, n_star_flat_q, ratio_q)):
+                raise ValueError("Computed non-flat risk coefficients overflowed or became non-finite")
+            a_clean = float(a_clean_q)
+            b_noise = float(b_noise_q)
+            n_star_nonflat = float(n_star_nonflat_q)
+            n_star_flat = float(n_star_flat_q)
+            ratio = float(ratio_q)
+            if not (math.isfinite(a_clean) and a_clean > 0.0):
+                raise ValueError("Total clean tangent variance must be finite and positive")
+        else:
+            def _safe_ldexp(mant: float, exp2: int) -> float:
+                try:
+                    out = math.ldexp(mant, exp2)
+                except OverflowError as exc:
+                    raise ValueError("Computed non-flat risk coefficients overflowed float64") from exc
+                if not math.isfinite(out):
+                    raise ValueError("Computed non-flat risk coefficients overflowed float64")
+                return out
+
+            g_max = float(np.max(flat_gaps))
+            _, g_exp = math.frexp(g_max)
+            g_scaled = np.ldexp(flat_gaps, -g_exp)
+            with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+                inv_g2_scaled = (1.0 / g_scaled) ** 2
+            if not np.all(np.isfinite(inv_g2_scaled)):
+                raise ValueError("Eigengaps are too small to invert without overflow")
+            v_max = float(np.max(flat_vars))
+            if v_max <= 0.0:
+                raise ValueError("Total clean tangent variance must be finite and positive")
+            _, v_exp = math.frexp(v_max)
+            vars_scaled = np.ldexp(flat_vars, -v_exp)
+            sum_inv_scaled = float(math.fsum(inv_g2_scaled.tolist()))
+            a_clean_scaled = float(math.fsum((vars_scaled * inv_g2_scaled).tolist()))
+            sum_var_scaled = float(math.fsum(vars_scaled.tolist()))
+            if not (math.isfinite(sum_inv_scaled) and sum_inv_scaled > 0.0):
+                raise ValueError("Computed non-flat risk coefficients overflowed or became non-finite")
+            if not (math.isfinite(a_clean_scaled) and a_clean_scaled > 0.0 and math.isfinite(sum_var_scaled) and sum_var_scaled > 0.0):
+                raise ValueError("Total clean tangent variance must be finite and positive")
+
+            ac_m, ac_e = math.frexp(a_clean_scaled)
+            si_m, si_e = math.frexp(sum_inv_scaled)
+            sv_m, sv_e = math.frexp(sum_var_scaled)
+            n_m, n_e = math.frexp(noise_sq)
+            pairs_f = float(r * (p - r))
+
+            a_clean = _safe_ldexp(ac_m, ac_e + v_exp - 2 * g_exp)
+            if a_clean <= 0.0:
+                raise ValueError("Total clean tangent variance must be finite and positive")
+            b_noise = _safe_ldexp(n_m * si_m, n_e + si_e - 2 * g_exp)
+            n_star_nonflat = _safe_ldexp((n_m * si_m) / ac_m, n_e + si_e - ac_e - v_exp)
+            n_star_flat = _safe_ldexp((n_m * pairs_f) / sv_m, n_e - sv_e - v_exp)
+            ratio = _safe_ldexp((si_m * sv_m) / (ac_m * pairs_f), si_e + sv_e - ac_e)
+        if not all(math.isfinite(v) and v > 0.0 for v in (b_noise, n_star_nonflat, n_star_flat, ratio)):
             raise ValueError("Computed non-flat risk coefficients overflowed or became non-finite")
         return {
             "a_clean_weighted": a_clean,
             "b_noise_weighted": b_noise,
             "n_star_nonflat": n_star_nonflat,
             "n_star_flat_proxy": n_star_flat,
-            "nonflat_to_flat_ratio": n_star_nonflat / n_star_flat,
+            "nonflat_to_flat_ratio": ratio,
         }
 
 
@@ -1338,6 +1567,7 @@ class CrossColumnAuditResult:
     overlap_certified: bool = False
     adjacency_model: str = "add_remove"
     single_release_gdp_mu: float = 0.0
+    overlap_is_caller_assumption: bool = False
 
 
 class CrossColumnRobustPrivatePool:
@@ -1352,6 +1582,11 @@ class CrossColumnRobustPrivatePool:
       continual streams must supply correlated innovations from ``PrecisionBandedAccrualMechanism``.
     - Robustness runs the sharp cross-column clean-completion spectral gate
       ``||S V - a V||_op <= a + margin`` (``a = L / 2``).
+    - Note on ``certified_min_overlap`` when ``k < D``: per ``V10D06RobustPrivateRevocablePooling.lean``,
+      ``rho`` MUST certify ``||V^T v_max(S_all)||_2`` for the top eigenvector of the *corrupted*
+      covariance ``S_all`` (not merely the mean-shift overlap). When ``k < D`` this cannot be
+      verified offline without an orthogonal variance bound, so ``overlap_is_caller_assumption``
+      is set to ``True`` on the returned ``CrossColumnAuditResult``.
     """
 
     def __init__(
@@ -1373,9 +1608,21 @@ class CrossColumnRobustPrivatePool:
                 f"clip_radius must lie in [1e-100, 1e100] to avoid float64 norm/square underflow/overflow, got {clip_radius}"
             )
         self.grid_scale = _require_pos_int(grid_scale, "grid_scale")
-        self.delta = self.clip_radius / float(self.grid_scale)
-        if not math.isfinite(self.delta) or self.delta <= 0.0 or not math.isfinite(self.delta * self.delta) or (self.delta * self.delta) <= 0.0:
-            raise ValueError("clip_radius / grid_scale underflows float64 squared precision")
+        seed_i = require_strict_int(basis_seed, "basis_seed")
+        self._delta_q: Fraction = Fraction(self.clip_radius) / Fraction(self.grid_scale)
+        try:
+            self.delta = float(self._delta_q)
+        except OverflowError as exc:
+            raise ValueError("clip_radius / grid_scale overflows float64") from exc
+        if not math.isfinite(self.delta) or self.delta <= 0.0:
+            raise ValueError("clip_radius / grid_scale underflows float64 precision")
+        # Reject grid_scale that cannot be materialized in float64 QR frame
+        try:
+            _gs_f = float(self.grid_scale)
+        except OverflowError as exc:
+            raise ValueError(f"grid_scale overflows float64 frame construction: {self.grid_scale}") from exc
+        if not math.isfinite(_gs_f) or _gs_f <= 0.0:
+            raise ValueError(f"grid_scale is not representable in float64: {self.grid_scale}")
         self.max_total_mu: Optional[float] = (
             _require_pos_float(max_total_mu, "max_total_mu") if max_total_mu is not None else None
         )
@@ -1384,9 +1631,10 @@ class CrossColumnRobustPrivatePool:
         )
         self._spent_mu_sq_q: Fraction = Fraction(0, 1)
         self._spent_mu_sq: float = 0.0
+        self._lock = threading.RLock()
 
         # Data-independent orthonormal sketch V (D x k) quantized to exact integer frame W = round(grid_scale * V)
-        gen = np.random.default_rng(basis_seed)
+        gen = np.random.default_rng(seed_i)
         raw = gen.normal(0.0, 1.0, size=(self.dim, self.sketch_cols))
         Q, _ = np.linalg.qr(raw, mode="reduced")
         self.V = np.ascontiguousarray(Q, dtype=np.float64)
@@ -1432,27 +1680,87 @@ class CrossColumnRobustPrivatePool:
         self._sum_cross: List[List[int]] = [[0] * self.sketch_cols for _ in range(self.dim)]
 
     def _inward_quantize(self, vec: np.ndarray) -> List[int]:
+        if isinstance(vec, np.ma.MaskedArray):
+            raise ValueError("Vector must not be a MaskedArray")
         raw = np.asarray(vec)
-        if raw.dtype == np.bool_:
-            raise ValueError("Vector must be numeric, not boolean")
+        if raw.dtype == np.bool_ or raw.dtype.kind not in ("i", "u", "f"):
+            raise ValueError(f"Vector must be numeric, got dtype {raw.dtype}")
         x = np.asarray(raw, dtype=np.float64)
         if x.shape != (self.dim,):
             raise ValueError(f"Expected vector of shape ({self.dim},), got {x.shape}")
         if not np.all(np.isfinite(x)):
             raise ValueError("Vector contains non-finite entries")
-        # Overflow/underflow-safe L2 ball clipping without reconstructing overflowing norm (A05)
+        # Overflow/underflow-safe exact L2 ball clipping: sum(Fraction(x_i)^2) <= clip_radius^2 (A05)
         x = _clip_vector_l2_safe(x, self.clip_radius)
-        # Inward rounding toward zero + exact integer ball check sum(z_i^2) <= grid_scale^2
-        z = [int(math.trunc(float(val) / self.delta)) for val in x]
+        # O(d) exact rational inward truncation onto integer ball sum(z_i^2) <= grid_scale^2 (W2-04-S05-F07)
+        delta_q = self._delta_q
+        z: List[int] = []
+        for val in x.tolist():
+            if val == 0.0:
+                z.append(0)
+            else:
+                q_coord = Fraction(val) / delta_q
+                mag = abs(q_coord.numerator) // q_coord.denominator
+                z.append(mag if q_coord >= 0 else -mag)
         cap_sq = self.grid_scale * self.grid_scale
         norm_sq = sum(zi * zi for zi in z)
-        while norm_sq > cap_sq:
-            idx = max(range(self.dim), key=lambda i: abs(z[i]))
-            old = z[idx]
-            new = old - 1 if old > 0 else old + 1
-            norm_sq += (new * new) - (old * old)
-            z[idx] = new
+        if norm_sq > cap_sq:
+            z = [
+                (math.isqrt((zi * zi * cap_sq) // norm_sq) if zi >= 0 else -math.isqrt((zi * zi * cap_sq) // norm_sq))
+                if zi != 0
+                else 0
+                for zi in z
+            ]
         return z
+
+    def _compute_exact_sum_and_qv(
+        self,
+        sum_z_snap: Sequence[int],
+        sum_cross_snap: Sequence[Sequence[int]],
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Shared exact dyadic/Fraction (sum_x, QV) evaluator immune to subnormal delta^2 & big-int overflow (W2-04-S05-F02/F06)."""
+        delta_q = self._delta_q
+        try:
+            sum_x = np.array([float(Fraction(v) * delta_q) for v in sum_z_snap], dtype=np.float64)
+        except OverflowError as exc:
+            raise ValueError("Pool sum_x overflows float64") from exc
+        max_cross_int = max((abs(v) for row in sum_cross_snap for v in row), default=0)
+        if max_cross_int == 0:
+            QV = np.zeros((self.dim, self.sketch_cols), dtype=np.float64)
+        else:
+            # Always shift sum_cross_snap to [0.5, 1.0) via exact power-of-two factor so neither
+            # subnormal delta^2 nor > 2^1024 big ints lose precision or raise OverflowError!
+            shift_bits = max_cross_int.bit_length()
+            scale_int_to_f = Fraction(1, 1 << shift_bits)
+            sum_cross_scaled = np.array(
+                [[float(Fraction(v) * scale_int_to_f) for v in row] for row in sum_cross_snap],
+                dtype=np.float64,
+            )
+            r_max = float(np.max(np.abs(self.R_exact_inv))) if self.R_exact_inv.size > 0 else 0.0
+            if r_max <= 0.0:
+                QV = np.zeros((self.dim, self.sketch_cols), dtype=np.float64)
+            else:
+                _, r_exp = math.frexp(r_max)
+                r_scaled = np.ldexp(self.R_exact_inv, -r_exp)
+                prod_scaled = sum_cross_scaled @ r_scaled
+                p_max = float(np.max(np.abs(prod_scaled))) if prod_scaled.size > 0 else 0.0
+                if p_max <= 0.0:
+                    QV = np.zeros((self.dim, self.sketch_cols), dtype=np.float64)
+                else:
+                    _, p_exp = math.frexp(p_max)
+                    prod_unit = np.ldexp(prod_scaled, -p_exp)
+                    tot_exp = shift_bits + r_exp + p_exp
+                    net_scale_q = (delta_q * delta_q) * (
+                        Fraction(1 << tot_exp, 1) if tot_exp >= 0 else Fraction(1, 1 << (-tot_exp))
+                    )
+                    try:
+                        net_scale_f = float(net_scale_q)
+                    except OverflowError as exc:
+                        raise ValueError("Pool QV scale overflows float64") from exc
+                    QV = prod_unit * net_scale_f
+        if not (np.all(np.isfinite(sum_x)) and np.all(np.isfinite(QV))):
+            raise ValueError("Deterministic pool statistics are not representable in float64")
+        return sum_x, QV
 
     def _project_z_exact(self, z: List[int]) -> List[int]:
         """Compute exact arbitrary-precision integer projection z^T W (overflow-free)."""
@@ -1468,63 +1776,67 @@ class CrossColumnRobustPrivatePool:
         """Idempotent sticky enrollment: ignores duplicates and permanently tombstoned IDs."""
         if not isinstance(receipt_id, str) or not receipt_id:
             raise ValueError("receipt_id must be a non-empty string")
-        if receipt_id in self._tombstones or receipt_id in self._records:
-            return False
         z = self._inward_quantize(vec)
-        self._records[receipt_id] = z
-        self._count += 1
         zw = self._project_z_exact(z)
-        for i in range(self.dim):
-            zi = z[i]
-            self._sum_z[i] += zi
-            row = self._sum_cross[i]
-            for j in range(self.sketch_cols):
-                row[j] += zi * zw[j]
-        return True
+        with self._lock:
+            if receipt_id in self._tombstones or receipt_id in self._records:
+                return False
+            self._records[receipt_id] = z
+            self._count += 1
+            for i in range(self.dim):
+                zi = z[i]
+                self._sum_z[i] += zi
+                row = self._sum_cross[i]
+                for j in range(self.sketch_cols):
+                    row[j] += zi * zw[j]
+            return True
 
     def excise(self, receipt_id: str) -> bool:
         """Sticky exact deletion: subtracts integer payload and records permanent tombstone."""
         if not isinstance(receipt_id, str) or not receipt_id:
             raise ValueError("receipt_id must be a non-empty string")
-        self._tombstones.add(receipt_id)
-        z = self._records.pop(receipt_id, None)
-        if z is None:
-            return False
-        self._count -= 1
-        zw = self._project_z_exact(z)
-        for i in range(self.dim):
-            zi = z[i]
-            self._sum_z[i] -= zi
-            row = self._sum_cross[i]
-            for j in range(self.sketch_cols):
-                row[j] -= zi * zw[j]
-        return True
+        with self._lock:
+            self._tombstones.add(receipt_id)
+            z = self._records.pop(receipt_id, None)
+            if z is None:
+                return False
+            self._count -= 1
+            zw = self._project_z_exact(z)
+            for i in range(self.dim):
+                zi = z[i]
+                self._sum_z[i] -= zi
+                row = self._sum_cross[i]
+                for j in range(self.sketch_cols):
+                    row[j] -= zi * zw[j]
+            return True
 
     def audit_digest_sha256(self) -> str:
         """Canonical history-independent SHA-256 digest of the exact integer ledger (DelSHA == 0)."""
-        h = hashlib.sha256()
-        h.update(f"n={self._count};d={self.dim};k={self.sketch_cols}\n".encode("ascii"))
-        h.update(",".join(str(v) for v in self._sum_z).encode("ascii"))
-        h.update(b"\n")
-        for row in self._sum_cross:
-            h.update(",".join(str(v) for v in row).encode("ascii"))
-            h.update(b";")
-        return h.hexdigest()
+        with self._lock:
+            h = hashlib.sha256()
+            h.update(f"n={self._count};d={self.dim};k={self.sketch_cols}\n".encode("ascii"))
+            h.update(",".join(str(v) for v in self._sum_z).encode("ascii"))
+            h.update(b"\n")
+            for row in self._sum_cross:
+                h.update(",".join(str(v) for v in row).encode("ascii"))
+                h.update(b";")
+            return h.hexdigest()
 
     def exact_live_statistics(self) -> Tuple[int, np.ndarray, np.ndarray, np.ndarray]:
         """Recover exact (n, mean, S @ V_exact, V_exact^T @ S @ V_exact) from integer ledger."""
-        n = self._count
-        if n <= 0:
-            return (
-                0,
-                np.zeros(self.dim, dtype=np.float64),
-                np.zeros((self.dim, self.sketch_cols), dtype=np.float64),
-                np.zeros((self.sketch_cols, self.sketch_cols), dtype=np.float64),
-            )
-        mean = (np.array(self._sum_z, dtype=np.float64) * self.delta) / float(n)
-        sum_cross_f = np.array(self._sum_cross, dtype=np.float64)
-        # Q @ V_exact = delta^2 * (sum z_i (z_i^T W_int)) @ R_exact^{-1}
-        QV = (self.delta * self.delta) * (sum_cross_f @ self.R_exact_inv)
+        with self._lock:
+            n = self._count
+            if n <= 0:
+                return (
+                    0,
+                    np.zeros(self.dim, dtype=np.float64),
+                    np.zeros((self.dim, self.sketch_cols), dtype=np.float64),
+                    np.zeros((self.sketch_cols, self.sketch_cols), dtype=np.float64),
+                )
+            sum_z_snap = list(self._sum_z)
+            sum_cross_snap = [list(r) for r in self._sum_cross]
+        sum_x, QV = self._compute_exact_sum_and_qv(sum_z_snap, sum_cross_snap)
+        mean = sum_x / float(n)
         SV = (QV / float(n)) - np.outer(mean, mean @ self.V_exact)
         VSV = self.V_exact.T @ SV
         VSV = 0.5 * (VSV + VSV.T)
@@ -1555,13 +1867,13 @@ class CrossColumnRobustPrivatePool:
           (defaulting conservatively to ``e = g`` per triangle inequality, A04); when ``k < D`` with
           no proved overlap bound, radii fall back to the unconditional clipping-only bound
           ``2 * alpha * C`` with ``overlap_certified = False``.
+        - IMPORTANT (``V10D06``): When ``k < D``, a caller-supplied ``certified_min_overlap`` MUST
+          certify ``||V^T v_max(S_all)||_2`` for the top eigenvector of the *corrupted* covariance
+          ``S_all`` (not merely mean-shift overlap). ``overlap_is_caller_assumption`` records this
+          explicitly on the returned ``CrossColumnAuditResult``.
         """
         L = _require_pos_float(clean_cov_ceiling_L, "clean_cov_ceiling_L")
-        if isinstance(corrupt_fraction_alpha, bool) or not isinstance(corrupt_fraction_alpha, (int, float)) or not math.isfinite(corrupt_fraction_alpha):
-            raise ValueError(f"corrupt_fraction_alpha must be finite in [0, 0.5), got {corrupt_fraction_alpha!r}")
-        alpha = float(corrupt_fraction_alpha)
-        if not (0.0 <= alpha < 0.5):
-            raise ValueError(f"corrupt_fraction_alpha must lie in [0, 0.5), got {alpha}")
+        alpha = require_finite_float(corrupt_fraction_alpha, "corrupt_fraction_alpha", min_value=0.0, max_value=0.5, strict_max=True)
         mu_f = _require_pos_float(mu, "mu")
         kap = _require_pos_float(kappa, "kappa")
         if kap < 1.0:
@@ -1572,38 +1884,47 @@ class CrossColumnRobustPrivatePool:
             raise ValueError(f"adjacency must be 'add_remove' or 'replace_one', got {adjacency!r}")
 
         rho_cert: Optional[float] = None
+        caller_overlap_assumption = False
         if certified_min_overlap is not None:
             rho_val = _require_pos_float(certified_min_overlap, "certified_min_overlap")
             if rho_val > 1.0:
                 raise ValueError(f"certified_min_overlap must lie in (0, 1], got {rho_val}")
             rho_cert = rho_val
+            caller_overlap_assumption = self.sketch_cols < self.dim
         elif self.sketch_cols == self.dim:
             rho_cert = 1.0
 
-        # Validate noise scales BEFORE debiting odometer or releasing anything (A03)
-        q = self._frame_sens_q
+        # Compute exact outward-rounded noise scales BEFORE debiting odometer & reject subnormals (A03, W2-04-S05-F04)
+        q_q = Fraction(self._frame_sens_q)
         if adjacency == "add_remove":
-            sens_l2 = math.sqrt(2.0 + q * q)
+            sens_sq_q = Fraction(2, 1) + q_q * q_q
         else:
-            sens_l2 = math.sqrt(4.5) * max(1.0, q)
-        sigma_unit = (kap * sens_l2) / mu_f
-        sigma_sum = self.clip_radius * sigma_unit
-        sigma_qv = (self.clip_radius ** 2) * sigma_unit
+            q_max = q_q if q_q > Fraction(1, 1) else Fraction(1, 1)
+            sens_sq_q = Fraction(9, 2) * q_max * q_max
+        kap_q = Fraction(kap)
+        mu_q = Fraction(mu_f)
+        C_q = Fraction(self.clip_radius)
+        sigma_unit_sq_q = (kap_q * kap_q * sens_sq_q) / (mu_q * mu_q)
+        sigma_sum_sq_q = sigma_unit_sq_q * (C_q * C_q)
+        sigma_qv_sq_q = sigma_unit_sq_q * (C_q ** 4)
+        sigma_unit = _dec_sqrt_frac_up(sigma_unit_sq_q)
+        sigma_sum = _dec_sqrt_frac_up(sigma_sum_sq_q)
+        sigma_qv = _dec_sqrt_frac_up(sigma_qv_sq_q)
+        min_normal = sys.float_info.min
         if (
             not math.isfinite(sigma_unit)
-            or sigma_unit <= 0.0
+            or sigma_unit < min_normal
             or not math.isfinite(sigma_sum)
-            or sigma_sum <= 0.0
+            or sigma_sum < min_normal
             or not math.isfinite(sigma_qv)
-            or sigma_qv <= 0.0
+            or sigma_qv < min_normal
         ):
             raise ValueError(
-                f"Noise standard deviation underflows or overflows float64 (mu={mu_f}, kappa={kap}, C={self.clip_radius})"
+                f"Noise standard deviation underflows normal float64 or overflows (mu={mu_f}, kappa={kap}, C={self.clip_radius})"
             )
 
         # Compute deterministic certified bias radii in exact rational arithmetic BEFORE debiting odometer (R3A-06/R3A-07)!
         alpha_q = Fraction(alpha)
-        C_q = Fraction(self.clip_radius)
         L_q = Fraction(L)
         a_q = Fraction(1, 2) * L_q
         margin_q = Fraction(margin)
@@ -1630,105 +1951,78 @@ class CrossColumnRobustPrivatePool:
             bias_square = clip_bias_cap
             overlap_ok = False
 
-        # Raw additive statistics prepared & validated BEFORE debiting the GDP odometer (R4A-07)!
-        # Scale arbitrary-precision integer sums by exact delta = clip_radius / grid_scale so sum_x
-        # and QV share identical physical units with exact_live_statistics() and clip_radius!
-        delta_q = Fraction(self.clip_radius) / Fraction(self.grid_scale)
-        sum_x = np.array([float(Fraction(v) * delta_q) for v in self._sum_z], dtype=np.float64)
-        max_cross_int = max((abs(v) for row in self._sum_cross for v in row), default=0)
-        if max_cross_int <= (1 << 900):
-            sum_cross_f = np.array([[float(v) for v in row] for row in self._sum_cross], dtype=np.float64)
-            QV = (self.delta * self.delta) * (sum_cross_f @ self.R_exact_inv)
-        else:
-            # Overflow-safe scaling: shift large ints by power of 2 and apply exact Fraction factor delta^2 * 2^shift
-            shift_bits = max_cross_int.bit_length() - 500
-            scale_int_to_f = Fraction(1, 1 << shift_bits)
-            sum_cross_scaled = np.array(
-                [[float(Fraction(v) * scale_int_to_f) for v in row] for row in self._sum_cross],
-                dtype=np.float64,
-            )
-            # Combine delta^2 * 2^shift_bits with R_exact_inv in exact Fraction scale before float64 narrowing
-            r_max = float(np.max(np.abs(self.R_exact_inv))) if self.R_exact_inv.size > 0 else 0.0
-            if r_max > 0.0:
-                _, r_exp = math.frexp(r_max)
-                r_scaled = np.ldexp(self.R_exact_inv, -r_exp)
-                net_scale_q = (delta_q * delta_q) * Fraction(1 << shift_bits, 1)
-                if r_exp >= 0:
-                    net_scale_q *= Fraction(1 << r_exp, 1)
-                else:
-                    net_scale_q /= Fraction(1 << (-r_exp), 1)
-                net_scale_f = float(net_scale_q)
-                QV = (sum_cross_scaled @ r_scaled) * net_scale_f
-            else:
-                QV = np.zeros((self.dim, self.sketch_cols), dtype=np.float64)
-        if not (np.all(np.isfinite(sum_x)) and np.all(np.isfinite(QV))):
-            raise ValueError("Deterministic pool statistics are not representable in float64")
-
-        # Exact rational squared-GDP odometer (zero underflow/overflow/absorption loss, A03/R3A-06/R4A-07!)
-        eff_mu_q = Fraction(mu_f) / Fraction(kap)
+        eff_mu_q = mu_q / kap_q
         step_mu_sq_q = eff_mu_q * eff_mu_q
         eff_mu = float(eff_mu_q)
-        if self._max_total_mu_sq_q is not None:
-            if (self._spent_mu_sq_q + step_mu_sq_q) > self._max_total_mu_sq_q:
+        a = 0.5 * L
+        gen = rng if rng is not None else np.random.default_rng()
+
+        # Hold _lock across atomic (count, sum_z, sum_cross) snapshot, preflight, sampling, and odometer commit
+        # so concurrent excise/enroll cannot tear snapshots (W2-04-S03-F04) and failed draws never leak budget (W2-04-S05-F05)!
+        with self._lock:
+            if self._max_total_mu_sq_q is not None and (self._spent_mu_sq_q + step_mu_sq_q) > self._max_total_mu_sq_q:
                 raise RuntimeError(
                     f"Cumulative GDP budget exceeded (exact rational check): "
                     f"step eff_mu={eff_mu:.6g} exceeds remaining cap (max_total_mu={self.max_total_mu:.6g})"
                 )
-            self._spent_mu_sq_q += step_mu_sq_q
-            try:
-                self._spent_mu_sq = float(self._spent_mu_sq_q)
-            except OverflowError:
-                self._spent_mu_sq = float("inf")
+            snap_count = self._count
+            snap_sum_z = list(self._sum_z)
+            snap_sum_cross = [list(r) for r in self._sum_cross]
+            sum_x, QV = self._compute_exact_sum_and_qv(snap_sum_z, snap_sum_cross)
 
-        a = 0.5 * L
+            with np.errstate(over="ignore", invalid="ignore"):
+                n_hat = float(snap_count) + float(gen.normal(0.0, sigma_unit))
+                s_hat = sum_x + gen.normal(0.0, sigma_sum, size=self.dim)
+                QV_hat = QV + gen.normal(0.0, sigma_qv, size=(self.dim, self.sketch_cols))
+            if not (math.isfinite(n_hat) and np.all(np.isfinite(s_hat)) and np.all(np.isfinite(QV_hat))):
+                raise ValueError("Private pool Gaussian noise sample overflowed float64 (R4A-10)")
 
-        gen = rng if rng is not None else np.random.default_rng()
-        n_hat = float(self._count) + float(gen.normal(0.0, sigma_unit))
-        s_hat = sum_x + gen.normal(0.0, sigma_sum, size=self.dim)
-        QV_hat = QV + gen.normal(0.0, sigma_qv, size=(self.dim, self.sketch_cols))
-        if not (math.isfinite(n_hat) and np.all(np.isfinite(s_hat)) and np.all(np.isfinite(QV_hat))):
-            raise ValueError("Private pool Gaussian noise sample overflowed float64 (R4A-10)")
+            min_n_floor = max(1.0, 4.0 * sigma_unit)
+            if n_hat <= min_n_floor:
+                result = CrossColumnAuditResult(
+                    accepted=False,
+                    private_count_estimate=n_hat,
+                    private_mean=np.zeros(self.dim, dtype=np.float64),
+                    cross_column_operator_norm=float("inf"),
+                    clean_ceiling_a=a,
+                    projected_square_max_eig=0.0,
+                    certified_bias_radius_cross=bias_cross,
+                    certified_bias_radius_square=bias_square,
+                    overlap_certified=overlap_ok,
+                    adjacency_model=adjacency,
+                    single_release_gdp_mu=eff_mu,
+                    overlap_is_caller_assumption=caller_overlap_assumption,
+                )
+            else:
+                with np.errstate(over="ignore", invalid="ignore"):
+                    noisy_mean = s_hat / n_hat
+                    noisy_SV = (QV_hat / n_hat) - np.outer(noisy_mean, noisy_mean @ self.V_exact)
+                    noisy_VSV = 0.5 * (self.V_exact.T @ noisy_SV + (self.V_exact.T @ noisy_SV).T)
+                    cross_op_norm = float(np.linalg.norm(noisy_SV - a * self.V_exact, ord=2))
+                    sq_max_eig = float(np.max(np.linalg.eigvalsh(noisy_VSV)))
+                if not (np.all(np.isfinite(noisy_mean)) and math.isfinite(cross_op_norm) and math.isfinite(sq_max_eig)):
+                    raise ValueError("Private pool post-noise statistics overflowed float64 (R4A-10)")
+                accepted = cross_op_norm <= (a + margin)
+                result = CrossColumnAuditResult(
+                    accepted=accepted,
+                    private_count_estimate=n_hat,
+                    private_mean=noisy_mean,
+                    cross_column_operator_norm=cross_op_norm,
+                    clean_ceiling_a=a,
+                    projected_square_max_eig=sq_max_eig,
+                    certified_bias_radius_cross=bias_cross,
+                    certified_bias_radius_square=bias_square,
+                    overlap_certified=overlap_ok,
+                    adjacency_model=adjacency,
+                    single_release_gdp_mu=eff_mu,
+                    overlap_is_caller_assumption=caller_overlap_assumption,
+                )
 
-        min_n_floor = max(1.0, 4.0 * sigma_unit)
-        if n_hat <= min_n_floor:
-            return CrossColumnAuditResult(
-                accepted=False,
-                private_count_estimate=n_hat,
-                private_mean=np.zeros(self.dim, dtype=np.float64),
-                cross_column_operator_norm=float("inf"),
-                clean_ceiling_a=a,
-                projected_square_max_eig=0.0,
-                certified_bias_radius_cross=bias_cross,
-                certified_bias_radius_square=bias_square,
-                overlap_certified=overlap_ok,
-                adjacency_model=adjacency,
-                single_release_gdp_mu=eff_mu,
-            )
-
-        noisy_mean = s_hat / n_hat
-        noisy_SV = (QV_hat / n_hat) - np.outer(noisy_mean, noisy_mean @ self.V_exact)
-        noisy_VSV = 0.5 * (self.V_exact.T @ noisy_SV + (self.V_exact.T @ noisy_SV).T)
-
-        # Sharp V10-D06 cross-column clean-completion test: ||Y - a V||_op <= a + margin
-        cross_op_norm = float(np.linalg.norm(noisy_SV - a * self.V_exact, ord=2))
-        sq_max_eig = float(np.max(np.linalg.eigvalsh(noisy_VSV)))
-        if not (np.all(np.isfinite(noisy_mean)) and math.isfinite(cross_op_norm) and math.isfinite(sq_max_eig)):
-            raise ValueError("Private pool post-noise statistics overflowed float64 (R4A-10)")
-        accepted = cross_op_norm <= (a + margin)
-
-        return CrossColumnAuditResult(
-            accepted=accepted,
-            private_count_estimate=n_hat,
-            private_mean=noisy_mean,
-            cross_column_operator_norm=cross_op_norm,
-            clean_ceiling_a=a,
-            projected_square_max_eig=sq_max_eig,
-            certified_bias_radius_cross=bias_cross,
-            certified_bias_radius_square=bias_square,
-            overlap_certified=overlap_ok,
-            adjacency_model=adjacency,
-            single_release_gdp_mu=eff_mu,
-        )
+            # Commit odometer atomically ONLY after all outputs are verified finite (W2-04-S05-F05/F09)!
+            if self._max_total_mu_sq_q is not None:
+                self._spent_mu_sq_q += step_mu_sq_q
+                self._spent_mu_sq = _frac_to_float_up(self._spent_mu_sq_q)
+            return result
 
 
 class SovereignVsCommonsGate:

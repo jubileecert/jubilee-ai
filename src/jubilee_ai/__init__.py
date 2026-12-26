@@ -136,6 +136,7 @@ from .hybrid_memory import (
     ExactDenseMemoryStore,
     HybridTier,
     TwoWorldHybridMemory,
+    canonical_content_hash,
     evaluate_admission_cost,
     recommend_hybrid_tier,
     tokenize_exact_bm25,
@@ -799,11 +800,14 @@ from .planetary_generations_v10 import (
 from .integer_retrieval import (
     IntegerHybridMemory,
     Split as IntegerSplit,
+    TwoStageKeyHashArgusRouter,
+    TwoStageRouteDecision,
     dense36,
     encode as encode_integer_split,
     fuse as fuse_exact_rrf,
     gate36,
     idf24,
+    keyhash64,
     q7_scan_sgemv_f32,
     q15_scan,
     q15_scan_dgemv_f64,
@@ -940,7 +944,42 @@ def __getattr__(name: str):
         return getattr(mod, attr)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
+from .loom_v1 import (
+    JubileeLoom,
+    LoomVerdict,
+    IntervalBound,
+    StrategicBudget,
+    HolonomyResult,
+    GluingResult,
+    PLATFORM_PINS,
+    current_platform_key,
+    platform_pins,
+)
+from .loom_gate import LoomGuardedMemory, LoomReceipt, verify_deletion_bundle
+from .loom_adapters import (
+    SynchronizedFrame,
+    build_min_degree_junction_tree,
+    discretize_integer_patches,
+    audit_signed_network,
+)
+
 __all__ = [
+    "JubileeLoom",
+    "LoomVerdict",
+    "IntervalBound",
+    "StrategicBudget",
+    "HolonomyResult",
+    "GluingResult",
+    "PLATFORM_PINS",
+    "current_platform_key",
+    "platform_pins",
+    "LoomGuardedMemory",
+    "LoomReceipt",
+    "verify_deletion_bundle",
+    "SynchronizedFrame",
+    "build_min_degree_junction_tree",
+    "discretize_integer_patches",
+    "audit_signed_network",
     "__version__",
     # High-level API
     "ContinualLLM",
@@ -1180,6 +1219,7 @@ __all__ = [
     "ExactBM25MemoryStore",
     "ExactDenseMemoryStore",
     "TwoWorldHybridMemory",
+    "canonical_content_hash",
     "AbelianRidgePacket",
     "AbelianRidgeDiscriminantBank",
     # Jubilee v2.0 — Optimal Own-Route Bayes & ExactBnB v4 (Problem #3)
@@ -1662,6 +1702,9 @@ __all__ = [
     "fuse_exact_rrf",
     "rne_integer_ratio",
     "IntegerHybridMemory",
+    "keyhash64",
+    "TwoStageRouteDecision",
+    "TwoStageKeyHashArgusRouter",
     "SPLICE_BLOCKED_VALUE",
     "SPLICE_DUAL_TREE_DOMAIN_TAG",
     "SPLICE_DUAL_TREE_MAGIC",

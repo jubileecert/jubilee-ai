@@ -41,13 +41,25 @@ _IDENTITY: _Point = (0, 1, 1, 0)
 
 
 def _to_exact_bytes(buf: object, name: str) -> bytes:
-    """Convert bytes/bytearray/memoryview strictly to contiguous bytes before length checks."""
-    if not isinstance(buf, (bytes, bytearray, memoryview)):
-        raise TypeError(f"{name} must be bytes-like (bytes, bytearray, or memoryview), got {type(buf).__name__}.")
-    try:
-        return bytes(buf)
-    except (BufferError, TypeError, ValueError) as exc:
-        raise TypeError(f"{name} could not be converted to raw bytes: {exc}") from exc
+    """Convert exact bytes/bytearray/memoryview strictly to contiguous bytes before length checks.
+
+    Uses exact-type dispatch (`type(buf) is ...`) to block `bytes`/`bytearray` subclasses whose
+    overridden `__bytes__()` could mount a TOCTOU verification bypass (`W2-02-S07-F05`).
+    """
+    t = type(buf)
+    if t is bytes:
+        return buf  # type: ignore[return-value]
+    if t is bytearray:
+        return bytes(buf)  # type: ignore[arg-type]
+    if t is memoryview:
+        mv: memoryview = buf  # type: ignore[assignment]
+        if mv.ndim != 1:
+            raise TypeError(f"{name} memoryview must be 1-D (got ndim={mv.ndim}).")
+        try:
+            return mv.tobytes()
+        except (BufferError, TypeError, ValueError) as exc:
+            raise TypeError(f"{name} could not be converted to raw bytes: {exc}") from exc
+    raise TypeError(f"{name} must be exact bytes, bytearray, or memoryview, got {t.__name__}.")
 
 
 def _recover_x(y: int, sign: int) -> Optional[int]:

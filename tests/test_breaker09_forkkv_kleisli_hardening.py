@@ -412,7 +412,6 @@ class TestBreaker09ForkKVKleisliHardening(unittest.TestCase):
         ct = cllm4.root_credential.issue_consent_token("consolidate_to_class_w", cp)
         with self.assertRaises(NotImplementedError):
             cllm4.consolidate_to_class_w(["sk_g"], consent_token=ct, graduate_from_revocable=True)
-        # Active skill MUST remain enrolled (never silently excised!)
         self.assertIn("sk_g", cllm4.heads)
         cllm4.unlearn_skill("sk_g")
         self.assertEqual(cllm4.kv_sessions["s_g"]["last_replayed_boundary"], 0)

@@ -27,6 +27,8 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
+from enum import Enum
+from fractions import Fraction
 import math
 import threading
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -90,6 +92,8 @@ def _validate_quantum_bits(quantum_bits: int) -> int:
 def _reject_nested_bool_input(obj: object, name: str = "z_i64") -> None:
     if isinstance(obj, (str, bytes, bytearray, memoryview)):
         raise ValueError(f"{name} must be integer, not {type(obj).__name__}.")
+    if isinstance(obj, np.ma.MaskedArray):
+        raise ValueError(f"{name} must not be a MaskedArray.")
     if isinstance(obj, np.ndarray):
         if obj.dtype == np.bool_:
             raise ValueError(f"{name} must be integer, not boolean.")
@@ -97,11 +101,28 @@ def _reject_nested_bool_input(obj: object, name: str = "z_i64") -> None:
             for item in obj.flat:
                 _reject_nested_bool_input(item, name)
         return
-    if isinstance(obj, (bool, np.bool_)):
-        raise ValueError(f"{name} must be integer, not boolean.")
+    if isinstance(obj, (bool, np.bool_, Enum)):
+        raise ValueError(f"{name} must be integer, not {type(obj).__name__}.")
     if isinstance(obj, (list, tuple)):
         for item in obj:
             _reject_nested_bool_input(item, name)
+
+
+def _coerce_exact_z_i64_np(z_i64: np.ndarray) -> Tuple[np.ndarray, Tuple[int, ...]]:
+    """Validate and coerce an integer array to contiguous int64 while preserving original shape (incl. 0-D scalars).
+
+    Closes W1-03-S02-F01 / W1-04-S03-F07 (checks unsigned kind + 8-byte width across all byte orders,
+    catching non-native '>u8' >= 2^63 before signed conversion) and W1-04-S03-F08 (preserves 0-D shape).
+    """
+    _reject_nested_bool_input(z_i64, "z_i64")
+    raw = np.asarray(z_i64)
+    if raw.dtype == np.bool_ or raw.dtype.kind not in ("i", "u"):
+        raise ValueError(f"z_i64 must be an integer array, got dtype={raw.dtype}.")
+    if raw.dtype.kind == "u" and raw.dtype.itemsize >= 8 and raw.size > 0 and int(np.max(raw)) >= (1 << 63):
+        raise ValueError("uint64 input >= 2^63 cannot be safely cast to signed int64 without sign wraparound.")
+    orig_shape = raw.shape
+    arr = np.ascontiguousarray(raw, dtype=np.int64)
+    return arr, orig_shape
 
 
 def decode_exact_z_bits_np(
@@ -120,14 +141,7 @@ def decode_exact_z_bits_np(
     p = require_strict_int(precision_bits, "precision_bits")
     if p not in (8, 24):
         raise ValueError(f"precision_bits must be 8 (BF16) or 24 (FP32), got {p}.")
-    _reject_nested_bool_input(z_i64, "z_i64")
-    raw = np.asarray(z_i64)
-    if raw.dtype == np.bool_ or raw.dtype.kind not in ("i", "u"):
-        raise ValueError(f"z_i64 must be an integer array, got dtype={raw.dtype}.")
-    if raw.dtype == np.uint64 and raw.size > 0 and int(np.max(raw)) >= (1 << 63):
-        raise ValueError("uint64 input >= 2^63 cannot be safely cast to signed int64 without sign wraparound.")
-    arr = np.ascontiguousarray(raw, dtype=np.int64)
-    orig_shape = arr.shape
+    arr, orig_shape = _coerce_exact_z_i64_np(z_i64)
     if arr.size == 0:
         return np.empty(orig_shape, dtype=(np.uint16 if p == 8 else np.uint32))
 
@@ -186,23 +200,19 @@ def decode_exact_z_bits_np(
 def decode_exact_z_fp8_e4m3fn_bits_np(
     z_i64: np.ndarray,
     quantum_bits: int = 12,
+    *,
+    canonical_pos_zero: bool = False,
 ) -> np.ndarray:
     """Exact single-RNE integer-to-OCP-FP8-E4M3FN encoder (`uint8` bits, zero double-rounding, saturating).
 
     Closes `F3-B07` / `V9-M15`: avoids `int64 -> float64 -> FP8` double rounding AND saturates
     magnitudes `>= 464` to max finite `0x7E` (`448.0`) instead of overflowing to `0x7F` (NaN).
-    OCP E4M3FN has `1` sign bit, `4` exponent bits (bias `7`), `3` mantissa bits, no Infinities,
-    min subnormal `2^-9`, max normal `448 = 14 * 2^5`.
+    Pass `canonical_pos_zero=True` to canonicalize negative subnormal underflow to `+0.0` (`0x00`).
     """
+    if type(canonical_pos_zero) is not bool:
+        raise ValueError(f"canonical_pos_zero must be a literal bool, got {type(canonical_pos_zero).__name__}.")
     qb = _validate_quantum_bits(quantum_bits)
-    _reject_nested_bool_input(z_i64, "z_i64")
-    raw = np.asarray(z_i64)
-    if raw.dtype == np.bool_ or raw.dtype.kind not in ("i", "u"):
-        raise ValueError(f"z_i64 must be an integer array, got dtype={raw.dtype}.")
-    if raw.dtype == np.uint64 and raw.size > 0 and int(np.max(raw)) >= (1 << 63):
-        raise ValueError("uint64 input >= 2^63 cannot be safely cast to signed int64 without sign wraparound.")
-    z_arr = np.asarray(raw, dtype=np.int64)
-    orig_shape = z_arr.shape
+    z_arr, orig_shape = _coerce_exact_z_i64_np(z_i64)
     flat = z_arr.reshape(-1)
     out = np.zeros(flat.size, dtype=np.uint8)
     for idx in range(flat.size):
@@ -211,14 +221,6 @@ def decode_exact_z_fp8_e4m3fn_bits_np(
             continue
         sign_bit = 0x80 if zv < 0 else 0
         mag = -zv if zv < 0 else zv
-        # Compare |z| / 2^qb against exact FP8 E4M3FN lattice in integer units of 2^-9:
-        # val_sub = mag * 2^(9 - qb) = mag / 2^(qb - 9).
-        # Max finite is 448 = 448 * 512 = 229376 subnormal units. Midpoint to overflow (464) is 464*512.
-        # Exact IEEE-754 RNE against all 126 positive finite E4M3FN levels:
-        # For subnormals (e=0, m=0..7): val = m * 2^-9
-        # For normals (e=1..15, m=0..7 except e=15,m=7): val = (8 + m) * 2^(e - 10)
-        # Compute in exact Python arbitrary-precision int (single RNE, zero double rounding!):
-        # Scale everything by 2^max(qb, 9):
         if qb >= 9:
             shift_sub = qb - 9
             # Check subnormal / normal boundary: 2^-6 = 8 * 2^-9
@@ -235,6 +237,8 @@ def decode_exact_z_fp8_e4m3fn_bits_np(
                     m_sub = q_hi
                 if m_sub >= 8:
                     out[idx] = sign_bit | (1 << 3)
+                elif m_sub == 0 and canonical_pos_zero:
+                    out[idx] = 0
                 else:
                     out[idx] = sign_bit | m_sub
                 continue
@@ -242,10 +246,10 @@ def decode_exact_z_fp8_e4m3fn_bits_np(
         msb = mag.bit_length() - 1
         e_unbiased = msb - qb
         if e_unbiased < -6:
-            # Strict subnormal with qb < 9 (exact integer multiples of 2^-qb >= 2^-8 > 2^-6 impossible here)
-            # Handle generically: shift mag left by (9 - qb)
+            # Reachable strict subnormal for qb in {7, 8} (2^-8 < 2^-7 < 2^-6; e.g. z=1 at q=7 -> code 4,
+            # z in {1,2,3} at q=8 -> codes 2, 4, 6; W1-03-S02-F07). Exact shift into 2^-9 subnormal units.
             m_sub = mag << (9 - qb)
-            out[idx] = sign_bit | min(7, m_sub)
+            out[idx] = sign_bit | m_sub
             continue
         # Precision p = 4 (1 implicit + 3 fraction bits)
         drop = msb - 3
@@ -276,17 +280,17 @@ def decode_exact_z_fp8_e4m3fn_bits_np(
 def decode_exact_z_fp16_bits_np(
     z_i64: np.ndarray,
     quantum_bits: int = 12,
+    *,
+    canonical_pos_zero: bool = False,
 ) -> np.ndarray:
-    """Exact single-RNE integer-to-IEEE-754-FP16 encoder (`uint16` bits, zero double-rounding, saturating)."""
+    """Exact single-RNE integer-to-IEEE-754-FP16 encoder (`uint16` bits, zero double-rounding, saturating).
+
+    Pass `canonical_pos_zero=True` to canonicalize negative subnormal underflow to `+0.0` (`0x0000`).
+    """
+    if type(canonical_pos_zero) is not bool:
+        raise ValueError(f"canonical_pos_zero must be a literal bool, got {type(canonical_pos_zero).__name__}.")
     qb = _validate_quantum_bits(quantum_bits)
-    _reject_nested_bool_input(z_i64, "z_i64")
-    raw = np.asarray(z_i64)
-    if raw.dtype == np.bool_ or raw.dtype.kind not in ("i", "u"):
-        raise ValueError(f"z_i64 must be an integer array, got dtype={raw.dtype}.")
-    if raw.dtype == np.uint64 and raw.size > 0 and int(np.max(raw)) >= (1 << 63):
-        raise ValueError("uint64 input >= 2^63 cannot be safely cast to signed int64 without sign wraparound.")
-    z_arr = np.asarray(raw, dtype=np.int64)
-    orig_shape = z_arr.shape
+    z_arr, orig_shape = _coerce_exact_z_i64_np(z_i64)
     flat = z_arr.reshape(-1)
     out = np.zeros(flat.size, dtype=np.uint16)
     for idx in range(flat.size):
@@ -314,6 +318,8 @@ def decode_exact_z_fp16_bits_np(
                 m_sub = mag << (24 - qb)
             if m_sub >= 1024:
                 out[idx] = sign_bit | (1 << 10)
+            elif m_sub == 0 and canonical_pos_zero:
+                out[idx] = 0
             else:
                 out[idx] = sign_bit | m_sub
             continue
@@ -509,13 +515,21 @@ def _get_triton_rne_kernels() -> Tuple[Any, Any]:
     return _TRITON_RNE_BF16_KERNEL, _TRITON_RNE_FP32_KERNEL
 
 
-def _decode_exact_z_torch_bitwise_fallback(z_i64: Any, q_bits: int, target_dtype: Any) -> Any:
-    """Zero-CPU-sync pure-PyTorch on-device exact single-RNE kernel (`int64 -> BF16 / FP32`).
+def _decode_exact_z_torch_bitwise_fallback(
+    z_i64: Any,
+    q_bits: int,
+    target_dtype: Any,
+    *,
+    canonical_pos_zero: bool = False,
+) -> Any:
+    """Zero-CPU-sync pure-PyTorch on-device exact single-RNE kernel (`int64 -> BF16 / FP16 / FP32`).
 
     Works identically on CPU and CUDA without Triton and with ZERO `.cpu()` / `.item()` calls.
     """
     import torch  # type: ignore[import-not-found]
 
+    if type(canonical_pos_zero) is not bool:
+        raise ValueError(f"canonical_pos_zero must be a literal bool, got {type(canonical_pos_zero).__name__}.")
     qb = _validate_quantum_bits(q_bits)
     if z_i64.dtype not in (torch.int8, torch.int16, torch.int32, torch.int64):
         raise ValueError(
@@ -601,7 +615,8 @@ def _decode_exact_z_torch_bitwise_fallback(z_i64: Any, q_bits: int, target_dtype
         min_code16 = 0x7BFF if min_exp16_val >= 31 else ((min_exp16_val & 0x1F) << 10)
         min_bits16 = torch.full_like(bits_i16, -32768 + min_code16)
         bits_i16 = torch.where(is_min, min_bits16, bits_i16)
-        bits_i16 = torch.where(is_zero, torch.zeros_like(bits_i16), bits_i16)
+        zero_mask16 = (is_zero | (mag_bits == 0)) if canonical_pos_zero else is_zero
+        bits_i16 = torch.where(zero_mask16, torch.zeros_like(bits_i16), bits_i16)
         return bits_i16.view(torch.float16).reshape(orig_shape)
 
     exp_biased = msb - qb + carry.to(torch.int64) + 127
@@ -635,14 +650,17 @@ def decode_exact_z_torch_on_device(
     target_dtype: Any = None,
     *,
     use_triton: bool = True,
+    canonical_pos_zero: bool = False,
 ) -> Any:
-    """On-device bit-exact single-RNE decode (`int64 -> torch.bfloat16 / torch.float32`).
+    """On-device bit-exact single-RNE decode (`int64 -> torch.bfloat16 / torch.float16 / torch.float32`).
 
     Uses the pure-Triton GPU kernel when `z_i64.is_cuda` and Triton is available, and falls back
     seamlessly to the zero-CPU-sync PyTorch bitwise kernel otherwise. Zero `.cpu()` transfers!
     """
     import torch  # type: ignore[import-not-found]
 
+    if type(canonical_pos_zero) is not bool:
+        raise ValueError(f"canonical_pos_zero must be a literal bool, got {type(canonical_pos_zero).__name__}.")
     qb = _validate_quantum_bits(quantum_bits)
     if z_i64.dtype not in (torch.int8, torch.int16, torch.int32, torch.int64):
         raise ValueError(
@@ -672,7 +690,7 @@ def decode_exact_z_torch_on_device(
             # Seamless fallback to zero-CPU-sync PyTorch bitwise kernel if Triton JIT unavailable
             pass
 
-    return _decode_exact_z_torch_bitwise_fallback(z_i64, qb, td)
+    return _decode_exact_z_torch_bitwise_fallback(z_i64, qb, td, canonical_pos_zero=canonical_pos_zero)
 
 
 # ============================================================================
@@ -760,9 +778,10 @@ def _get_triton_sgmv_kernels() -> Tuple[Any, Any]:
 
         acc_i64 = tl.zeros((BLOCK_N,), dtype=tl.int64)
         l1_i64 = tl.zeros((BLOCK_N,), dtype=tl.int64)
+        lane_failed = tl.zeros((BLOCK_N,), dtype=tl.int1)
         max_safe = tl.full((BLOCK_N,), 4611686018427387903, dtype=tl.int64)  # (1 << 62) - 1
         # Exact IEEE-754 binary64 power-of-two threshold 2^62 (note 2^62 - 1 rounds UP to 2^62 in FP64!)
-        limit_f64 = tl.full((BLOCK_N,), 4611686018427387904.0, dtype=tl.float64)
+        limit_pow62_f64 = tl.full((BLOCK_N,), 4611686018427387904.0, dtype=tl.float64)
 
         for local_i in range(0, cnt_p):
             p_idx = start_p + local_i
@@ -775,17 +794,18 @@ def _get_triton_sgmv_kernels() -> Tuple[Any, Any]:
             )
             delta_f32 = tl.sum(b_tile * u_vec[None, :], axis=1)
             scaled_f64 = delta_f32.to(tl.float64) * Q_SCALE
-            bad_val = (scaled_f64 != scaled_f64) | (tl.abs(scaled_f64) >= limit_f64)
+            bad_val = (scaled_f64 != scaled_f64) | (tl.abs(scaled_f64) >= limit_pow62_f64)
+            # Predicate rejected floating terms BEFORE rint/int64 cast and freeze failed lanes (W1-03-S02-F08)
             safe_scaled = tl.where(bad_val, tl.zeros((BLOCK_N,), dtype=tl.float64), scaled_f64)
-            # IEEE round-to-nearest-even in float64 -> exact int64
             rounded_f64 = tl.extra.cuda.libdevice.rint(safe_scaled)
             dz = rounded_f64.to(tl.int64)
             dz_abs = tl.where(dz < 0, -dz, dz)
             ovf = bad_val | (dz_abs > max_safe) | (dz_abs > (max_safe - l1_i64))
+            lane_failed = lane_failed | ovf
             if tl.sum(ovf.to(tl.int32), axis=0) > 0:
                 tl.atomic_max(overflow_ptr, 1)
-            l1_i64 = l1_i64 + dz_abs
-            acc_i64 = acc_i64 + dz
+            l1_i64 = tl.where(lane_failed, l1_i64, l1_i64 + dz_abs)
+            acc_i64 = tl.where(lane_failed, tl.zeros((BLOCK_N,), dtype=tl.int64), acc_i64 + dz)
 
         tl.store(out_i64_ptr + (pid_b * T + pid_t) * D_OUT + n_offs, acc_i64, mask=n_mask)
 
@@ -799,110 +819,100 @@ def _apply_proximal_l2_cap_i64_torch(
     quantum_bits: int,
     proximal_l2_cap: float,
 ) -> Any:
-    """Permutation-invariant exact radial proximal L2 cap on `int64` grid (`0` drift below cap)."""
+    """Permutation-invariant hard radial proximal L2 cap on `int64` grid (`0` drift below cap).
+
+    Uses exact rational radius-squared comparison + O(D) `math.isqrt` inward scaling whenever
+    `r_q` or vector coordinates approach/exceed 53-bit binary64 integer precision (`>= 2^52`),
+    guaranteeing `sum(c_i^2) <= floor((cap * 2^quantum_bits)^2)` across ALL `int64` inputs!
+    """
     import torch  # type: ignore[import-not-found]
 
     cap_f = float(proximal_l2_cap)
-    if not math.isfinite(cap_f) or cap_f <= 0.0:
+    if isinstance(proximal_l2_cap, (bool, np.bool_)) or not math.isfinite(cap_f) or cap_f <= 0.0:
         raise ValueError(f"proximal_l2_cap must be finite > 0, got {proximal_l2_cap!r}.")
-    r_q = cap_f * float(1 << int(quantum_bits))
-    # Compute row-wise L2 norm in float64 per token position (depends SOLELY on the exact Abelian sum!)
+    qb = _validate_quantum_bits(quantum_bits)
+    r_q_exact = Fraction(cap_f) * (1 << qb)
+    r_q = float(r_q_exact)
+    if not math.isfinite(r_q) or r_q <= 0.0:
+        raise ValueError(f"Scaled proximal_l2_cap overflows float64: cap={cap_f}, q={qb}.")
+    if int(acc_z_i64.numel()) == 0:
+        return acc_z_i64
+
+    max_abs_elem = int(acc_z_i64.to(torch.int64).abs().max().item()) if acc_z_i64.numel() > 0 else 0
+    if r_q >= float(1 << 52) or max_abs_elem >= (1 << 52):
+        # Exact arbitrary-precision integer Euclidean L2 cap (eliminates 53-bit float64 ULP overshoot
+        # at 2^53+1 and 2^60 boundaries in O(D) per row with zero iterative shrink loop!).
+        r_sq_frac = r_q_exact * r_q_exact
+        r_q_sq_int = r_sq_frac.numerator // r_sq_frac.denominator
+        orig_shape = acc_z_i64.shape
+        d_last = int(orig_shape[-1])
+        rows = acc_z_i64.detach().to(device="cpu", dtype=torch.int64).reshape(-1, d_last).tolist()
+        out_rows: List[List[int]] = []
+        for row in rows:
+            norm_sq = 0
+            for v in row:
+                norm_sq += v * v
+            if norm_sq <= r_q_sq_int:
+                out_rows.append(row)
+                continue
+            if r_q_sq_int <= 0:
+                out_rows.append([0] * d_last)
+                continue
+            capped: List[int] = []
+            for v in row:
+                if v == 0:
+                    capped.append(0)
+                else:
+                    mag = math.isqrt((v * v * r_q_sq_int) // norm_sq)
+                    capped.append(-mag if v < 0 else mag)
+            out_rows.append(capped)
+        return torch.tensor(out_rows, dtype=torch.int64, device=acc_z_i64.device).reshape(orig_shape)
+
+    # Fast exact vectorized float64 path for strictly exact-int53 domain (< 2^52)
     z_f64 = acc_z_i64.to(torch.float64)
     norms = torch.linalg.vector_norm(z_f64, dim=-1, keepdim=True)
     need_shrink = norms > r_q
-    scale = torch.where(need_shrink, r_q / torch.clamp(norms, min=1e-12), torch.ones_like(norms))
-    return torch.where(need_shrink, torch.round(z_f64 * scale).to(torch.int64), acc_z_i64)
+    r_q_safe = math.nextafter(r_q, 0.0) if r_q > 0.0 else r_q
+    scale = torch.where(need_shrink, r_q_safe / torch.clamp(norms, min=1e-12), torch.ones_like(norms))
+    cand = torch.trunc(z_f64 * scale).to(torch.int64)
+    cand_norms = torch.linalg.vector_norm(cand.to(torch.float64), dim=-1, keepdim=True)
+    still_over = need_shrink & (cand_norms > r_q)
+    cand = torch.where(still_over, cand - torch.sign(cand), cand)
+    return torch.where(need_shrink, cand, acc_z_i64)
 
 
 _SGMV_PACKED_CACHE_LOCK = threading.RLock()
 _SGMV_PACKED_CACHE: "OrderedDict[Any, Tuple[int, Tuple[Any, ...]]]" = OrderedDict()
 _SGMV_PACKED_CACHE_BYTES: int = 0
+_SGMV_PACKED_CACHE_GENERATION: int = 0
 _SGMV_PACKED_CACHE_MAX_BYTES: int = 128 * 1024 * 1024  # 128 MiB bounded LRU
 
 
 def clear_sgmv_packed_cache() -> None:
     """Release all cached packed SGMV banks (called on sidecar excision / GPU cache eviction)."""
-    global _SGMV_PACKED_CACHE_BYTES
+    global _SGMV_PACKED_CACHE_BYTES, _SGMV_PACKED_CACHE_GENERATION
     with _SGMV_PACKED_CACHE_LOCK:
+        _SGMV_PACKED_CACHE_GENERATION += 1
         _SGMV_PACKED_CACHE.clear()
         _SGMV_PACKED_CACHE_BYTES = 0
 
 
-def evict_skill_from_sgmv_packed_cache(skill_id: str) -> int:
-    """Evict every cached packed SGMV bank referencing ``skill_id`` so excised adapters never remain in VRAM."""
-    global _SGMV_PACKED_CACHE_BYTES
+def invalidate_sgmv_packed_cache_for_skill(skill_id: str) -> int:
+    """Evict every cached packed SGMV entry referencing `skill_id` (`W1-04-S03-F12`)."""
+    global _SGMV_PACKED_CACHE_BYTES, _SGMV_PACKED_CACHE_GENERATION
     sid = str(skill_id)
-    evicted = 0
+    removed = 0
     with _SGMV_PACKED_CACHE_LOCK:
-        stale_keys = [k for k in _SGMV_PACKED_CACHE.keys() if sid in k[1]]
-        for k in stale_keys:
-            entry = _SGMV_PACKED_CACHE.pop(k, None)
-            if entry is not None:
-                _SGMV_PACKED_CACHE_BYTES = max(0, _SGMV_PACKED_CACHE_BYTES - int(entry[0]))
-                evicted += 1
-    return evicted
+        _SGMV_PACKED_CACHE_GENERATION += 1
+        dead_keys = [k for k in _SGMV_PACKED_CACHE.keys() if sid in k[1]]
+        for k in dead_keys:
+            ev_b, _ = _SGMV_PACKED_CACHE.pop(k)
+            _SGMV_PACKED_CACHE_BYTES = max(0, _SGMV_PACKED_CACHE_BYTES - ev_b)
+            removed += 1
+    return removed
 
 
-def _get_or_pack_sgmv_bank(
-    dev: Any,
-    skill_order: List[str],
-    row_skills: List[Tuple[str, ...]],
-    unique_tensors: Dict[str, Tuple[Any, Any]],
-) -> Tuple[Any, Any, Any, Any, Any, Any, int]:
-    """Thread-safe bounded 128 MiB LRU cache for packed Triton SGMV banks & index tensors."""
-    global _SGMV_PACKED_CACHE_BYTES
-    import torch  # type: ignore[import-not-found]
-
-    tensor_sig = tuple(
-        (
-            id(unique_tensors[sid][0]),
-            int(unique_tensors[sid][0].data_ptr()),
-            int(getattr(unique_tensors[sid][0], "_version", 0)),
-            id(unique_tensors[sid][1]),
-            int(unique_tensors[sid][1].data_ptr()),
-            int(getattr(unique_tensors[sid][1], "_version", 0)),
-        )
-        for sid in skill_order
-    )
-    key = (str(dev), tuple(skill_order), tuple(row_skills), tensor_sig)
-    with _SGMV_PACKED_CACHE_LOCK:
-        hit = _SGMV_PACKED_CACHE.get(key)
-        if hit is not None:
-            _SGMV_PACKED_CACHE.move_to_end(key)
-            return hit[1][0], hit[1][1], hit[1][2], hit[1][3], hit[1][4], hit[1][5], hit[1][6]
-
-    sid_to_idx = {sid: idx for idx, sid in enumerate(skill_order)}
-    a_bank = torch.stack([unique_tensors[sid][0].contiguous() for sid in skill_order], dim=0)
-    b_bank = torch.stack([unique_tensors[sid][1].contiguous() for sid in skill_order], dim=0)
-
-    pair_rows: List[int] = []
-    pair_skills: List[int] = []
-    row_starts: List[int] = []
-    row_counts: List[int] = []
-    cursor = 0
-    for b, sids_b in enumerate(row_skills):
-        row_starts.append(cursor)
-        row_counts.append(len(sids_b))
-        for sid in sids_b:
-            pair_rows.append(b)
-            pair_skills.append(sid_to_idx[sid])
-            cursor += 1
-    n_pairs = len(pair_rows)
-    pr_t = torch.tensor(pair_rows, dtype=torch.int32, device=dev)
-    ps_t = torch.tensor(pair_skills, dtype=torch.int32, device=dev)
-    rs_t = torch.tensor(row_starts, dtype=torch.int32, device=dev)
-    rc_t = torch.tensor(row_counts, dtype=torch.int32, device=dev)
-    entry_bytes = int(a_bank.numel() * a_bank.element_size() + b_bank.numel() * b_bank.element_size() + 4096)
-    refs = tuple(unique_tensors[sid] for sid in skill_order)
-    payload = (a_bank, b_bank, pr_t, ps_t, rs_t, rc_t, n_pairs, refs)
-    if entry_bytes <= _SGMV_PACKED_CACHE_MAX_BYTES:
-        with _SGMV_PACKED_CACHE_LOCK:
-            while _SGMV_PACKED_CACHE and (_SGMV_PACKED_CACHE_BYTES + entry_bytes > _SGMV_PACKED_CACHE_MAX_BYTES or len(_SGMV_PACKED_CACHE) >= 48):
-                _, (ev_b, _) = _SGMV_PACKED_CACHE.popitem(last=False)
-                _SGMV_PACKED_CACHE_BYTES = max(0, _SGMV_PACKED_CACHE_BYTES - ev_b)
-            _SGMV_PACKED_CACHE[key] = (entry_bytes, payload)
-            _SGMV_PACKED_CACHE_BYTES += entry_bytes
-    return a_bank, b_bank, pr_t, ps_t, rs_t, rc_t, n_pairs
+evict_skill_from_sgmv_packed_cache = invalidate_sgmv_packed_cache_for_skill
 
 
 def _prepare_triton_overflow_flag_i32(overflow_flag_out: Optional[Any], device: Any) -> Tuple[Any, bool]:
@@ -949,6 +959,83 @@ def _commit_triton_overflow_flag_i32(
     overflow_flag_out.copy_(tripped.reshape(overflow_flag_out.shape))
 
 
+def _tensor_nbytes(t: Any) -> int:
+    return int(t.numel() * t.element_size())
+
+
+def _get_or_pack_sgmv_bank(
+    dev: Any,
+    skill_order: List[str],
+    row_skills: List[Tuple[str, ...]],
+    unique_tensors: Dict[str, Tuple[Any, Any]],
+) -> Tuple[Any, Any, Any, Any, Any, Any, int]:
+    """Thread-safe bounded 128 MiB LRU cache for packed Triton SGMV banks & index tensors."""
+    global _SGMV_PACKED_CACHE_BYTES
+    import torch  # type: ignore[import-not-found]
+
+    tensor_sig = tuple(
+        (
+            id(unique_tensors[sid][0]),
+            int(unique_tensors[sid][0].data_ptr()),
+            int(getattr(unique_tensors[sid][0], "_version", 0)),
+            id(unique_tensors[sid][1]),
+            int(unique_tensors[sid][1].data_ptr()),
+            int(getattr(unique_tensors[sid][1], "_version", 0)),
+        )
+        for sid in skill_order
+    )
+    key = (str(dev), tuple(skill_order), tuple(row_skills), tensor_sig)
+    with _SGMV_PACKED_CACHE_LOCK:
+        gen_before = _SGMV_PACKED_CACHE_GENERATION
+        hit = _SGMV_PACKED_CACHE.get(key)
+        if hit is not None:
+            _SGMV_PACKED_CACHE.move_to_end(key)
+            return hit[1][0], hit[1][1], hit[1][2], hit[1][3], hit[1][4], hit[1][5], hit[1][6]
+
+    sid_to_idx = {sid: idx for idx, sid in enumerate(skill_order)}
+    a_bank = torch.stack([unique_tensors[sid][0].contiguous() for sid in skill_order], dim=0)
+    b_bank = torch.stack([unique_tensors[sid][1].contiguous() for sid in skill_order], dim=0)
+
+    pair_rows: List[int] = []
+    pair_skills: List[int] = []
+    row_starts: List[int] = []
+    row_counts: List[int] = []
+    cursor = 0
+    for b, sids_b in enumerate(row_skills):
+        row_starts.append(cursor)
+        row_counts.append(len(sids_b))
+        for sid in sids_b:
+            pair_rows.append(b)
+            pair_skills.append(sid_to_idx[sid])
+            cursor += 1
+    n_pairs = len(pair_rows)
+    pr_t = torch.tensor(pair_rows, dtype=torch.int32, device=dev)
+    ps_t = torch.tensor(pair_skills, dtype=torch.int32, device=dev)
+    rs_t = torch.tensor(row_starts, dtype=torch.int32, device=dev)
+    rc_t = torch.tensor(row_counts, dtype=torch.int32, device=dev)
+    # Charge actual measured byte storage of ALL packed weight and index tensors (W1-04-S03-F11)
+    entry_bytes = (
+        _tensor_nbytes(a_bank)
+        + _tensor_nbytes(b_bank)
+        + _tensor_nbytes(pr_t)
+        + _tensor_nbytes(ps_t)
+        + _tensor_nbytes(rs_t)
+        + _tensor_nbytes(rc_t)
+    )
+    refs = tuple(unique_tensors[sid] for sid in skill_order)
+    payload = (a_bank, b_bank, pr_t, ps_t, rs_t, rc_t, n_pairs, refs)
+    if entry_bytes <= _SGMV_PACKED_CACHE_MAX_BYTES:
+        with _SGMV_PACKED_CACHE_LOCK:
+            # Skip caching if a concurrent removal/invalidation occurred mid-pack (W1-04-S03-F12)
+            if _SGMV_PACKED_CACHE_GENERATION == gen_before:
+                while _SGMV_PACKED_CACHE and (_SGMV_PACKED_CACHE_BYTES + entry_bytes > _SGMV_PACKED_CACHE_MAX_BYTES or len(_SGMV_PACKED_CACHE) >= 48):
+                    _, (ev_b, _) = _SGMV_PACKED_CACHE.popitem(last=False)
+                    _SGMV_PACKED_CACHE_BYTES = max(0, _SGMV_PACKED_CACHE_BYTES - ev_b)
+                _SGMV_PACKED_CACHE[key] = (entry_bytes, payload)
+                _SGMV_PACKED_CACHE_BYTES += entry_bytes
+    return a_bank, b_bank, pr_t, ps_t, rs_t, rc_t, n_pairs
+
+
 def heterogeneous_sgmv_exact_z(
     x_in: Any,
     batch_skill_ids: Sequence[Sequence[str]],
@@ -977,7 +1064,28 @@ def heterogeneous_sgmv_exact_z(
     import torch.nn.functional as F  # type: ignore[import-not-found]
 
     qb = _validate_quantum_bits(quantum_bits)
+    # Fail closed if deferred overflow checking omits a durable fault output (W1-03-S02-F08 / W1-04-S03-F09)
+    if not check_overflow_sync:
+        if per_row_fault_containment:
+            if per_row_overflow_out is None and overflow_flag_out is None:
+                raise ValueError(
+                    "Deferred overflow checking with per_row_fault_containment=True requires "
+                    "per_row_overflow_out or overflow_flag_out so faults are never silently discarded."
+                )
+        elif overflow_flag_out is None:
+            raise ValueError(
+                "Deferred overflow checking (check_overflow_sync=False) requires a durable "
+                "overflow_flag_out sink so faults are never silently discarded."
+            )
+    if not isinstance(x_in, torch.Tensor):
+        raise ValueError(f"heterogeneous_sgmv_exact_z requires torch.Tensor x_in, got {type(x_in).__name__}.")
+    if x_in.is_complex() or x_in.dtype == torch.bool or not x_in.is_floating_point():
+        raise ValueError(
+            f"heterogeneous_sgmv_exact_z requires real floating-point x_in (complex/bool/non-float forbidden), got {x_in.dtype}."
+        )
     td = x_in.dtype if target_dtype is None else target_dtype
+    if td not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+        raise ValueError(f"heterogeneous_sgmv_exact_z unsupported target_dtype={td}.")
     is_2d = x_in.ndim == 2
     if is_2d:
         x3 = x_in.unsqueeze(1)  # [B, 1, D_in]
@@ -990,35 +1098,51 @@ def heterogeneous_sgmv_exact_z(
     if len(batch_skill_ids) != B:
         raise ValueError(f"batch_skill_ids length {len(batch_skill_ids)} != batch size B={B}.")
 
-    # Resolve unique active non-zero skill tensors while deduplicating each row's tuple in sorted order
-    # (sorted canonical order guarantees k! permutation invariance even before exact int64 addition!).
+    # Collect the deduplicated union of skill IDs across the ENTIRE batch once up front and resolve
+    # under ONE atomic snapshot (memoizing absent/zero skills as None so no mid-batch excision or
+    # enrollment can split identical rows or re-query absent skills!).
+    dedup_rows: List[Tuple[str, ...]] = [
+        tuple(sorted(set(str(s) for s in batch_skill_ids[b]))) for b in range(B)
+    ]
+    all_sids = sorted({sid for row in dedup_rows for sid in row})
+    owner_obj = getattr(skill_tensor_getter, "__self__", None)
+    owner_lock = getattr(owner_obj, "_lock", None) or getattr(owner_obj, "_cache_lock", None)
+    resolved_cache: Dict[str, Optional[Tuple[Any, Any]]] = {}
     unique_tensors: Dict[str, Tuple[Any, Any]] = {}
-    row_skills: List[Tuple[str, ...]] = []
     d_out: Optional[int] = None
     rank_set: set[int] = set()
-    any_active = False
 
-    for b in range(B):
-        dedup = sorted(set(str(s) for s in batch_skill_ids[b]))
-        active_for_row: List[str] = []
-        for sid in dedup:
-            if sid not in unique_tensors:
-                entry = skill_tensor_getter(sid)
-                if entry is None or entry[2]:
-                    continue
-                a_t, b_t, _ = entry
-                unique_tensors[sid] = (a_t, b_t)
-                r_cur = int(a_t.shape[0])
-                out_cur = int(b_t.shape[0])
-                rank_set.add(r_cur)
-                if d_out is None:
-                    d_out = out_cur
-                elif d_out != out_cur:
-                    raise ValueError(f"Inconsistent LoRA output width across skills: {d_out} vs {out_cur}.")
-            if sid in unique_tensors:
-                active_for_row.append(sid)
-                any_active = True
-        row_skills.append(tuple(active_for_row))
+    def _resolve_all_upfront() -> None:
+        nonlocal d_out
+        for sid in all_sids:
+            entry = skill_tensor_getter(sid)
+            if entry is None or entry[2]:
+                resolved_cache[sid] = None
+                continue
+            a_t, b_t, _ = entry
+            resolved_cache[sid] = (a_t, b_t)
+            unique_tensors[sid] = (a_t, b_t)
+            r_cur = int(a_t.shape[0])
+            out_cur = int(b_t.shape[0])
+            rank_set.add(r_cur)
+            if d_out is None:
+                d_out = out_cur
+            elif d_out != out_cur:
+                raise ValueError(f"Inconsistent LoRA output width across skills: {d_out} vs {out_cur}.")
+
+    if owner_lock is not None and hasattr(owner_lock, "__enter__"):
+        with owner_lock:
+            _resolve_all_upfront()
+    else:
+        _resolve_all_upfront()
+
+    row_skills: List[Tuple[str, ...]] = []
+    any_active = False
+    for dedup in dedup_rows:
+        active_for_row = tuple(sid for sid in dedup if resolved_cache.get(sid) is not None)
+        if active_for_row:
+            any_active = True
+        row_skills.append(active_for_row)
 
     if not any_active or d_out is None:
         return None
@@ -1099,7 +1223,7 @@ def heterogeneous_sgmv_exact_z(
     # Row-canonical PyTorch SGMV fallback (zero-CPU-sync on-device bitwise RNE + exact B=1 == B=16 parity!)
     dev = x32.device
     acc_i64 = torch.zeros((B, T, d_out), dtype=torch.int64, device=dev)
-    limit_f64 = float(1 << 62)
+    max_safe_f64 = float(_MAX_SAFE_I64)
     ovf_any = torch.zeros((), dtype=torch.bool, device=dev)
     row_ovf_flags = torch.zeros((B,), dtype=torch.bool, device=dev)
 
@@ -1116,8 +1240,8 @@ def heterogeneous_sgmv_exact_z(
             a_t, b_t = unique_tensors[sid]
             delta_f32 = F.linear(F.linear(xb, a_t), b_t)  # [1, T, D_out]
             scaled_f64 = delta_f32.to(torch.float64) * scale_q
-            # Strict `< 2^62` in exact IEEE-754 float64 before int64 cast (`V9-M03` F1-07!)
-            bad_mask = (~torch.isfinite(scaled_f64)) | (scaled_f64.abs() >= limit_f64)
+            # Strict `<` vs `2^62`: reject nonfinite OR `|scaled| >= 2^62` before int64 cast (`V9-M03` F1-07!)
+            bad_mask = (~torch.isfinite(scaled_f64)) | (scaled_f64.abs() >= float(1 << 62)) | (scaled_f64.abs() > max_safe_f64)
             row_ovf = row_ovf | bad_mask.any()
             safe_scaled = torch.where(bad_mask, torch.zeros_like(scaled_f64), scaled_f64)
             dz_i64 = torch.round(safe_scaled).to(torch.int64)
@@ -1125,20 +1249,18 @@ def heterogeneous_sgmv_exact_z(
             # Check first term against integer budget too (`V9-M03` `checked_budget_exact`!)
             row_ovf = row_ovf | (dz_abs > _MAX_SAFE_I64).any()
             if row_acc is None or row_l1 is None:
-                row_acc = dz_i64
-                row_l1 = dz_abs
+                row_acc = torch.where(row_ovf, torch.zeros_like(dz_i64), dz_i64)
+                row_l1 = torch.where(row_ovf, torch.zeros_like(dz_abs), dz_abs)
             else:
-                row_ovf = row_ovf | (dz_abs > (_MAX_SAFE_I64 - row_l1)).any()
-                row_l1 = row_l1 + dz_abs
-                row_acc = row_acc + dz_i64
+                term_ovf = row_ovf | (dz_abs > (_MAX_SAFE_I64 - row_l1)).any()
+                row_ovf = term_ovf
+                row_l1 = torch.where(row_ovf, row_l1, row_l1 + dz_abs)
+                row_acc = torch.where(row_ovf, torch.zeros_like(row_acc), row_acc + dz_i64)
         row_ovf_flags[b] = row_ovf
         ovf_any = ovf_any | row_ovf
         if row_acc is not None:
-            if per_row_fault_containment:
-                # V9-M31 per-row fault containment: zero ONLY overflowing row, preserve all honest rows!
-                acc_i64[b : b + 1] = torch.where(row_ovf, torch.zeros_like(row_acc), row_acc)
-            else:
-                acc_i64[b : b + 1] = row_acc
+            # Always zero overflowing rows so no partial surviving sum is emitted on deferred overflow (W1-04-S03-F09)
+            acc_i64[b : b + 1] = torch.where(row_ovf, torch.zeros_like(row_acc), row_acc)
 
     if per_row_overflow_out is not None:
         per_row_overflow_out.copy_(row_ovf_flags.to(per_row_overflow_out.dtype).reshape(per_row_overflow_out.shape))
@@ -1239,22 +1361,23 @@ class PinnedAsyncSkillLRUCache:
             self._evict_skill_gpu_locked(sid)
             self._host_bank[sid] = staged
             self._host_skill_bytes[sid] = total_b
+            invalidate_sgmv_packed_cache_for_skill(sid)
         return total_b
 
     def remove_skill(self, skill_id: str) -> None:
-        """Immediately purge `skill_id` from GPU LRU, packed SGMV cache, and pinned host staging (`Hot == Cold`)."""
+        """Immediately purge `skill_id` from GPU LRU, pinned host staging, and packed SGMV cache (`Hot == Cold`)."""
         sid = str(skill_id)
         with self._lock:
             self._evict_skill_gpu_locked(sid)
             self._host_bank.pop(sid, None)
             self._host_skill_bytes.pop(sid, None)
-        evict_skill_from_sgmv_packed_cache(sid)
+            invalidate_sgmv_packed_cache_for_skill(sid)
 
     def _evict_skill_gpu_locked(self, skill_id: str) -> None:
         entry = self._gpu_lru.pop(skill_id, None)
         if entry is not None:
             self._resident_gpu_bytes = max(0, self._resident_gpu_bytes - int(entry[2]))
-        evict_skill_from_sgmv_packed_cache(skill_id)
+            invalidate_sgmv_packed_cache_for_skill(skill_id)
 
     def _evict_for_budget_locked(self, needed_bytes: int, protected: Optional[set[str]] = None) -> None:
         prot = protected or set()
@@ -1370,6 +1493,20 @@ class PinnedAsyncSkillLRUCache:
                 return None
             return gpu_mods_loaded.get(mod_key)
 
+    def snapshot_skills(
+        self,
+        skill_ids: Iterable[str],
+        mod_key: Any,
+        device: Any,
+    ) -> Dict[str, Optional[Tuple[Any, Any, bool]]]:
+        """Atomically resolve a batch-consistent snapshot of `(A_dev, B_scaled_dev, is_zero)` under `_lock`."""
+        dedup = sorted({str(s) for s in skill_ids})
+        snap: Dict[str, Optional[Tuple[Any, Any, bool]]] = {}
+        with self._lock:
+            for sid in dedup:
+                snap[sid] = self.get_module_tensors(sid, mod_key, device)
+        return snap
+
     def stats(self) -> LRUCacheStats:
         with self._lock:
             return LRUCacheStats(
@@ -1392,6 +1529,7 @@ __all__ = [
     "decode_exact_z_torch_on_device",
     "clear_sgmv_packed_cache",
     "evict_skill_from_sgmv_packed_cache",
+    "invalidate_sgmv_packed_cache_for_skill",
     "heterogeneous_sgmv_exact_z",
     "LRUCacheStats",
     "PinnedAsyncSkillLRUCache",

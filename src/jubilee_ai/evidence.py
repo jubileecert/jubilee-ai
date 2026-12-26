@@ -592,7 +592,7 @@ class EvidenceGate:
         gate_id: Optional[str] = None,
         wal_dir: Optional[Path | str] = None,
         external_anchor: Optional[ExternalAnchorBackend] = None,
-        fail_closed_on_missing_anchor: bool = False,
+        fail_closed_on_missing_anchor: Optional[bool] = None,
         _allow_existing_wal: bool = False,
     ) -> None:
         if tier not in _VALID_EVIDENCE_TIERS:
@@ -645,14 +645,19 @@ class EvidenceGate:
         self.total_draws: int = 0
         self.verdict_history: List[EProcessVerdict] = []
         self._external_anchor: Optional[ExternalAnchorBackend] = external_anchor
-        self._fail_closed_on_missing_anchor: bool = bool(fail_closed_on_missing_anchor)
+        # Fail closed by default whenever an external monotonic anchor is attached (`W2-11-S04-F05`)
+        self._fail_closed_on_missing_anchor: bool = (
+            (external_anchor is not None)
+            if fail_closed_on_missing_anchor is None
+            else bool(fail_closed_on_missing_anchor)
+        )
         self.wal: Optional[AtomicWALStore] = (
             AtomicWALStore(
                 wal_dir,
                 root_credential=self.root_credential,
                 schema_domain=self._wal_schema_domain,
                 external_anchor=external_anchor,
-                fail_closed_on_missing_anchor=fail_closed_on_missing_anchor,
+                fail_closed_on_missing_anchor=self._fail_closed_on_missing_anchor,
             )
             if wal_dir is not None
             else None
@@ -923,11 +928,17 @@ class EvidenceGate:
             and self.wal is not None
             and _canonical_dir_key(Path(wal_dir)) != _canonical_dir_key(self.wal.work_dir)
         )
-        store = (
-            AtomicWALStore(wal_dir, root_credential=self.root_credential, schema_domain=self._wal_schema_domain)
-            if wal_dir is not None
-            else self.wal
-        )
+        if wal_dir is None or (self.wal is not None and not is_external):
+            # Reuse primary WAL handle so external_anchor & fail_closed_on_missing_anchor are preserved (`W2-11-S04-F05`)
+            store = self.wal
+        else:
+            store = AtomicWALStore(
+                wal_dir,
+                root_credential=self.root_credential,
+                schema_domain=self._wal_schema_domain,
+                external_anchor=(None if is_external else self._external_anchor),
+                fail_closed_on_missing_anchor=(False if is_external else self._fail_closed_on_missing_anchor),
+            )
         if store is None:
             raise ValueError("No wal_dir configured on EvidenceGate.")
 
@@ -1092,11 +1103,16 @@ class EvidenceGate:
         expected_tier: Optional[str] = None,
         expected_gate_id: Optional[str] = None,
         external_anchor: Optional[ExternalAnchorBackend] = None,
-        fail_closed_on_missing_anchor: bool = False,
+        fail_closed_on_missing_anchor: Optional[bool] = None,
     ) -> "EvidenceGate":
         """Recover a persisted, tier- and gate_id-bound, root-HMAC-authenticated `EvidenceGate`."""
         if root_credential is None:
             raise ValueError("EvidenceGate.load requires the matching RootCredential.")
+        eff_fail_closed = (
+            (external_anchor is not None)
+            if fail_closed_on_missing_anchor is None
+            else bool(fail_closed_on_missing_anchor)
+        )
         if expected_tier is not None and expected_tier not in _VALID_EVIDENCE_TIERS:
             raise ValueError(f"Unsupported expected_tier {expected_tier!r}; expected 'fdr_elond' or 'fwer_v2'.")
         if expected_gate_id is not None:
@@ -1116,14 +1132,14 @@ class EvidenceGate:
                             root_credential=root_credential,
                             schema_domain=probe_dom,
                             external_anchor=external_anchor,
-                            fail_closed_on_missing_anchor=fail_closed_on_missing_anchor,
+                            fail_closed_on_missing_anchor=eff_fail_closed,
                         )
                         if external_anchor.read_anchor(probe_store._store_key) is not None:
                             raise ValueError(
                                 f"EXTERNAL_ANCHOR_WIPE_DETECTED: WAL directory is empty while external anchor "
                                 f"exists for tier={cand_tier!r}, gate_id={expected_gate_id!r}."
                             )
-                elif fail_closed_on_missing_anchor:
+                elif eff_fail_closed:
                     raise ValueError(
                         "EXTERNAL_ANCHOR_WIPE_UNVERIFIABLE: expected_gate_id is required when wal_dir is empty "
                         "under fail_closed_on_missing_anchor=True."
@@ -1134,7 +1150,7 @@ class EvidenceGate:
                 gate_id=expected_gate_id,
                 wal_dir=wal_dir,
                 external_anchor=external_anchor,
-                fail_closed_on_missing_anchor=fail_closed_on_missing_anchor,
+                fail_closed_on_missing_anchor=eff_fail_closed,
             )
 
         if expected_tier is not None and expected_gate_id is not None:
@@ -1164,7 +1180,7 @@ class EvidenceGate:
             root_credential=root_credential,
             schema_domain=expected_domain,
             external_anchor=external_anchor,
-            fail_closed_on_missing_anchor=fail_closed_on_missing_anchor,
+            fail_closed_on_missing_anchor=eff_fail_closed,
         )
 
         def _pre_apply(ep: int, pay: bytes) -> str:
@@ -1217,7 +1233,7 @@ class EvidenceGate:
                 gate_id=resolved_gid,
                 wal_dir=wal_dir,
                 external_anchor=external_anchor,
-                fail_closed_on_missing_anchor=fail_closed_on_missing_anchor,
+                fail_closed_on_missing_anchor=eff_fail_closed,
                 _allow_existing_wal=True,
             )
             gate.meter = meter

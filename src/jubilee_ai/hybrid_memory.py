@@ -33,7 +33,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
-from ._guards import require_utf8_str
+from ._guards import require_finite_float, require_strict_int, require_utf8_str
 from .audit_ledger import (
     CStarTwoPhaseSemilattice,
     sha256_array,
@@ -47,10 +47,20 @@ def _sha256_update_str(hasher: Any, text: str) -> None:
     hasher.update(raw)
 
 _BM25_INVISIBLE_FILLERS: Set[str] = {
-    "\u3164", "\u115f", "\u1160", "\uffa0", "\u180e", "\u2800", "\ufffc",
+    "\u034f", "\u061c", "\u115f", "\u1160", "\u17b4", "\u17b5",
+    "\u180e", "\u2800", "\u3164", "\uffa0", "\ufffc",
 }
+_MATH_PRESERVED_COMPAT: Set[str] = set(
+    "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎"
+)
+_MATH_OVERLAY_BASES: Set[str] = set("=<>∈∋⊂⊃⊆⊇∼≃≅≈≡≤≥≺≻‖∣⊢⊨→←↔⇒⇐⇔")
 _BM25_CONFUSABLES = str.maketrans(
     {
+        # Unicode hyphens & dashes -> ASCII '-' (W1-10-S07-F10)
+        "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-",
+        "\u2014": "-", "\u2015": "-", "\u2212": "-", "\ufe58": "-",
+        "\ufe63": "-", "\uff0d": "-",
+        # Cyrillic UTS #39 confusables
         "\u0430": "a", "\u0410": "A", "\u0432": "b", "\u0412": "B",
         "\u0441": "c", "\u0421": "C", "\u0501": "d", "\u0500": "D",
         "\u0435": "e", "\u0415": "E", "\u0455": "s", "\u0405": "S",
@@ -59,33 +69,145 @@ _BM25_CONFUSABLES = str.maketrans(
         "\u043d": "h", "\u041d": "H", "\u043e": "o", "\u041e": "O",
         "\u0440": "p", "\u0420": "P", "\u0442": "t", "\u0422": "T",
         "\u0443": "y", "\u0423": "Y", "\u0445": "x", "\u0425": "X",
+        "\u04bb": "h", "\u04ba": "H", "\u051b": "q", "\u051a": "Q",
+        "\u051c": "W", "\u051d": "w", "\u0474": "V", "\u0475": "v",
+        "\u04cf": "l", "\u04c0": "I", "\u04ae": "Y", "\u04af": "y",
+        "\u04e8": "O", "\u04e9": "o", "\u0492": "F", "\u0433": "r",
+        "\u0457": "i", "\u0407": "I", "\u043f": "n", "\u048c": "b",
+        # Greek UTS #39 confusables
         "\u03b1": "a", "\u0391": "A", "\u03b2": "b", "\u0392": "B",
-        "\u03b5": "e", "\u0395": "E", "\u03b9": "i", "\u0399": "I",
+        "\u03b5": "e", "\u0395": "E", "\u0396": "Z", "\u03b6": "z",
+        "\u0397": "H", "\u03b9": "i", "\u0399": "I",
         "\u03ba": "k", "\u039a": "K", "\u03bc": "m", "\u039c": "M",
-        "\u03bf": "o", "\u039f": "O", "\u03c1": "p", "\u03a1": "P",
-        "\u03c4": "t", "\u03a4": "T", "\u03c7": "x", "\u03a7": "X",
-        "\u0131": "i", "\u0251": "a", "\u0261": "g",
+        "\u039d": "N", "\u03bd": "v", "\u03bf": "o", "\u039f": "O",
+        "\u03c1": "p", "\u03a1": "P", "\u03c4": "t", "\u03a4": "T",
+        "\u03a5": "Y", "\u03c5": "u", "\u03c7": "x", "\u03a7": "X",
+        "\u03f2": "c", "\u03f9": "C", "\u03f3": "j", "\u037f": "J",
+        "\u03d2": "Y", "\u03dc": "F", "\u03fa": "M", "\u03f7": "P",
+        "\u03f4": "O",
+        # Latin extensions & Small Caps UTS #39 confusables
+        "\u0131": "i", "\u0237": "j", "\u0251": "a", "\u0261": "g",
+        "\u017f": "s", "\u2113": "l", "\u026a": "i", "\u029f": "l",
+        "\u0274": "n", "\u0280": "r", "\u028f": "y", "\u0299": "b",
+        "\u029c": "h", "\u028b": "v", "\u1d00": "a", "\u1d04": "c",
+        "\u1d05": "d", "\u1d07": "e", "\u1d0a": "j", "\u1d0b": "k",
+        "\u1d0d": "m", "\u1d0f": "o", "\u1d18": "p", "\u1d1b": "t",
+        "\u1d1c": "u", "\u1d20": "v", "\u1d21": "w", "\u1d22": "z",
+        "\ua730": "f", "\ua731": "s", "\ua7af": "q", "\ua7ab": "E",
+        "\ua7ac": "g", "\ua7ad": "h", "\ua7ae": "I", "\ua7b0": "K",
+        "\ua7b1": "T", "\ua7b2": "j", "\ua7b3": "X", "\ua7b4": "B",
+        "\ua7b5": "b", "\u2c71": "v", "\u2c7d": "V",
+        # Armenian UTS #39 confusables
+        "\u0585": "o", "\u0555": "O", "\u0570": "h", "\u054f": "S",
+        "\u054d": "U", "\u0540": "H", "\u0548": "N", "\u054a": "P",
+        "\u054c": "R", "\u0561": "a", "\u0564": "d", "\u056c": "l",
+        "\u0573": "c", "\u0575": "j", "\u0578": "n", "\u057c": "n",
+        "\u057d": "u", "\u057e": "v", "\u0580": "r", "\u0581": "g",
+        # Cherokee UTS #39 confusables
+        "\u13a0": "D", "\u13a1": "R", "\u13a2": "T", "\u13a5": "i", "\u13aa": "A",
+        "\u13b1": "G", "\u13b3": "W", "\u13b7": "M", "\u13bb": "H", "\u13c0": "G",
+        "\u13c2": "h", "\u13cb": "Z", "\u13cf": "b", "\u13d2": "R", "\u13d4": "W",
+        "\u13d9": "V", "\u13da": "S", "\u13de": "L", "\u13df": "R", "\u13e2": "P",
+        "\u13e6": "C", "\u13ee": "E", "\u13f4": "B",
+        # Lisu UTS #39 confusables (U+A4D0..U+A4F7)
+        "\ua4d0": "B", "\ua4d1": "P", "\ua4d2": "d", "\ua4d3": "D",
+        "\ua4d4": "T", "\ua4d6": "G", "\ua4d7": "K", "\ua4d9": "J",
+        "\ua4da": "C", "\ua4db": "C", "\ua4dc": "Z", "\ua4dd": "F",
+        "\ua4df": "M", "\ua4e0": "N", "\ua4e1": "L", "\ua4e2": "S",
+        "\ua4e3": "R", "\ua4e4": "R", "\ua4e6": "V", "\ua4e7": "H",
+        "\ua4ea": "W", "\ua4eb": "X", "\ua4ec": "Y", "\ua4ee": "A",
+        "\ua4f0": "E", "\ua4f2": "I", "\ua4f3": "O", "\ua4f4": "U",
+        "\ua4f6": "U", "\ua4f7": "O",
+        # Coptic UTS #39 confusables (U+2C80..U+2CEB)
+        "\u2c80": "A", "\u2c81": "a", "\u2c82": "B", "\u2c83": "b",
+        "\u2c88": "E", "\u2c89": "e", "\u2c8a": "S", "\u2c8c": "Z",
+        "\u2c8d": "z", "\u2c8e": "H", "\u2c92": "I", "\u2c93": "i",
+        "\u2c94": "K", "\u2c95": "k", "\u2c98": "M", "\u2c99": "m",
+        "\u2c9a": "N", "\u2c9b": "n", "\u2c9e": "O", "\u2c9f": "o",
+        "\u2ca2": "P", "\u2ca3": "p", "\u2ca4": "C", "\u2ca5": "c",
+        "\u2ca6": "T", "\u2ca7": "t", "\u2ca8": "Y", "\u2ca9": "u",
+        "\u2cac": "X", "\u2cad": "x", "\u2ccc": "C",
     }
 )
 
 
-def _normalize_bm25_text(text: str) -> str:
-    raw = str(text).replace("\x00", " ")
-    nfkd = unicodedata.normalize("NFKD", unicodedata.normalize("NFC", raw))
+_ASCII_UNIFIED_TRANS = str.maketrans(
+    {
+        **{cp: None for cp in range(128) if cp not in (0, 9, 10, 13) and (cp < 32 or cp == 127)},
+        0: " ",
+    }
+)
+
+
+def _normalize_unified_text(text: str) -> str:
+    """Unified selective-NFKD + NFD + UTS #39 confusable/invisible sanitizer (0-codepoint divergence).
+
+    Used identically by BOTH ``_normalize_bm25_text`` and ``_normalize_exact_identity_text``
+    (closing W1-10-S07-F04 / F05 / F10):
+      - Preserves mathematical superscript/subscript digits & signs (``10² != 102``, ``H₂O != H2O``)
+        and vulgar fractions (``½ != 1/2``).
+      - Folds compatibility styling/ligature/fullwidth/modifier-letter forms (e.g. ``𝐬𝐞𝐜𝐫𝐞𝐭``,
+        ``ﬁle``, ``ＡＢＣ``, ``sᵉcret``) and multi-step canonical-then-compat codepoints (``ϓ``).
+      - Preserves combining negation overlays ``U+0338`` / ``U+20D2`` STRICTLY immediately after
+        mathematical relation/operator symbols (so ``x≠0 != x=0`` and ``a∉B != a∈B`` while
+        ``s\u20d2ecret`` and ``s\u0338ecret`` collapse to ``secret``).
+      - Maps Unicode hyphens/dashes to ASCII ``-`` and strips invisible/control/Bidi/tag characters.
+    """
+    s = text if type(text) is str else str(text)
+    if s.isascii():
+        return s.translate(_ASCII_UNIFIED_TRANS)
+    raw = s.replace("\x00", " ")
+    nfc = unicodedata.normalize("NFC", raw)
     kept: List[str] = []
-    for ch in nfkd:
+    for ch in nfc:
         if ch in _BM25_INVISIBLE_FILLERS:
             continue
-        cat = unicodedata.category(ch)
-        if cat in ("Cf", "Mn", "Me", "Mc", "Cs", "Cn", "Co"):
+        if ch in _MATH_PRESERVED_COMPAT:
+            kept.append(ch)
             continue
-        if cat in ("Zl", "Zp") or (cat == "Zs" and ch != " "):
-            kept.append(" ")
+        decomp = unicodedata.decomposition(ch)
+        if decomp.startswith("<fraction>"):
+            kept.append(ch)
             continue
-        if cat == "Cc" and ch not in ("\n", "\r", "\t"):
-            continue
-        kept.append(ch)
+        expanded = unicodedata.normalize("NFKD", ch) if decomp else ch
+        for c2 in expanded:
+            if c2 in _BM25_INVISIBLE_FILLERS:
+                continue
+            if c2 in ("\u0338", "\u20d2"):
+                if kept and (
+                    kept[-1] in _MATH_OVERLAY_BASES
+                    or (unicodedata.category(kept[-1]) == "Sm" and kept[-1] != "\u2212")
+                ):
+                    kept.append(c2)
+                continue
+            cat = unicodedata.category(c2)
+            if cat in ("Cf", "Mn", "Me", "Mc", "Cs", "Cn", "Co"):
+                continue
+            if cat in ("Zl", "Zp") or (cat == "Zs" and c2 != " "):
+                kept.append(" ")
+                continue
+            if cat == "Cc" and c2 not in ("\n", "\r", "\t"):
+                continue
+            kept.append(c2)
     return "".join(kept).translate(_BM25_CONFUSABLES)
+
+
+def _normalize_bm25_text(text: str) -> str:
+    return _normalize_unified_text(text)
+
+
+def _normalize_exact_identity_text(text: str) -> str:
+    """Canonical selective-NFKD + NFD + confusable/invisible sanitizer for exact identity hashing.
+
+    Identical to ``_normalize_bm25_text`` across all 1,112,064 non-surrogate Unicode scalar values
+    so no text can evade ``excise_by_content_hash`` while remaining BM25-retrievable (`W1-10-S07-F04`).
+    """
+    return _normalize_unified_text(text)
+
+
+def _canonical_identity_key(text: str) -> str:
+    """Canonical case-folded, whitespace-collapsed identity key for item_id / role_key / source_id guards."""
+    return " ".join(_normalize_exact_identity_text(text).strip().split()).casefold()
 
 _BM25_STOPWORDS: Set[str] = {
     "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "has", "have",
@@ -114,6 +236,20 @@ def extract_structured_ids(text: str) -> List[str]:
             seen.add(tok)
             out.append(tok)
     return out
+
+
+def canonical_content_hash(text: str) -> str:
+    """Domain-separated SHA-256 over NFD-normalized, whitespace-collapsed lowercase text.
+
+    Used by `excise_by_content_hash()` to scrub duplicate copies of a fact across tasks or
+    tenants (catching case, whitespace, and confusable-homoglyph duplicates while keeping
+    mathematical superscripts/subscripts like ``10²`` vs ``102`` strictly distinct) and
+    preserving `Hot == Cold` (`DelSHA == 0`).
+    """
+    clean = " ".join(_normalize_exact_identity_text(require_utf8_str(text, "text", allow_empty=True)).lower().split())
+    h = hashlib.sha256(b"JUBILEE_CONTENT_HASH_V1\x00")
+    h.update(clean.encode("utf-8"))
+    return h.hexdigest()
 
 
 def tokenize_exact_bm25(text: str) -> List[str]:
@@ -414,9 +550,9 @@ class ExactBM25MemoryStore:
         ood_threshold: float = 0.0,
     ) -> None:
         self.cstar = cstar if cstar is not None else CStarTwoPhaseSemilattice()
-        self.k1 = float(k1)
-        self.b = float(b)
-        self.ood_threshold = float(ood_threshold)
+        self.k1 = require_finite_float(k1, "k1", min_value=0.0)
+        self.b = require_finite_float(b, "b", min_value=0.0, max_value=1.0)
+        self.ood_threshold = require_finite_float(ood_threshold, "ood_threshold")
         self.docs: Dict[str, str] = {}
         self.answers: Dict[str, str] = {}
         self.roles: Dict[str, str] = {}
@@ -436,26 +572,26 @@ class ExactBM25MemoryStore:
         self._cache_term_arrs: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
         self._lock = threading.RLock()
 
+    def _snapshot_state_locked(self, *, cstar_clone: Optional[CStarTwoPhaseSemilattice] = None) -> Dict[str, Any]:
+        """Deep-copied D_serve state snapshot safe from concurrent mutation during pickle (`W2-10-S05-F02`)."""
+        return {
+            "cstar": cstar_clone if cstar_clone is not None else self.cstar.project_serve_clone(),
+            "k1": self.k1,
+            "b": self.b,
+            "ood_threshold": self.ood_threshold,
+            "docs": dict(self.docs),
+            "answers": dict(self.answers),
+            "roles": dict(self.roles),
+            "_doc_tfs": {sid: Counter(tf) for sid, tf in self._doc_tfs.items()},
+            "_doc_lens": dict(self._doc_lens),
+            "_df": Counter(self._df),
+            "_total_doc_len": int(self._total_doc_len),
+        }
+
     def __getstate__(self) -> Dict[str, Any]:
         with self._lock:
             self._sync_cstar_locked()
-            st = dict(self.__dict__)
-            for ephemeral in (
-                "_lock",
-                "_postings",
-                "_role_to_sid",
-                "_synced_cstar_rev",
-                "_mut_epoch",
-                "_cache_rev",
-                "_cache_mut_epoch",
-                "_cache_sids",
-                "_cache_sid_to_idx",
-                "_cache_doc_norm",
-                "_cache_term_arrs",
-            ):
-                st.pop(ephemeral, None)
-            st["cstar"] = self.cstar.project_serve_clone()
-            return st
+            return self._snapshot_state_locked()
 
     def __setstate__(self, state: Dict[str, Any]) -> None:
         self.__dict__.update(state)
@@ -589,6 +725,10 @@ class ExactBM25MemoryStore:
             if sid in self.docs or rk in self._role_to_sid:
                 return False
             if check_cstar:
+                # Read-only precheck avoids bloating C* refused sets & thrashing epoch caches on rejected enrollments (`W2-10-S05-F12`)
+                pre_ok, _ = self.cstar.precheck_new_enrollment(sid, role_key=rk)
+                if not pre_ok:
+                    return False
                 admitted, _ = self.cstar.enroll(sid, role_key=rk)
                 if not admitted:
                     return False
@@ -614,7 +754,7 @@ class ExactBM25MemoryStore:
     def hot_excise(self, item_id: str, *, update_cstar: bool = True, _skip_sync: bool = False) -> bool:
         if type(update_cstar) is not bool:
             raise ValueError("update_cstar must be bool.")
-        sid = str(item_id)
+        sid = require_utf8_str(item_id, "item_id", allow_empty=False)
         with self._lock:
             rev_before = self.cstar.revision
             was_synced = (self._synced_cstar_rev == rev_before)
@@ -722,7 +862,7 @@ class ExactBM25MemoryStore:
         k_req = max(0, int(top_k))
         if k_req == 0:
             return []
-        thr = self.ood_threshold if ood_threshold is None else float(ood_threshold)
+        thr = self.ood_threshold if ood_threshold is None else require_finite_float(ood_threshold, "ood_threshold")
         with self._lock:
             sids, scores = self._score_vector_locked(query, require_structured_id_hit=require_structured_id_hit)
             if scores is None:
@@ -799,11 +939,9 @@ class ExactDenseMemoryStore:
         cstar: Optional[CStarTwoPhaseSemilattice] = None,
         ood_threshold: float = 0.50,
     ) -> None:
-        self.dim = int(dim)
-        if self.dim <= 0:
-            raise ValueError(f"ExactDenseMemoryStore dim must be > 0 (got {dim!r}).")
+        self.dim = require_strict_int(dim, "dim", min_value=1, max_value=65536)
         self.cstar = cstar if cstar is not None else CStarTwoPhaseSemilattice()
-        self.ood_threshold = float(ood_threshold)
+        self.ood_threshold = require_finite_float(ood_threshold, "ood_threshold")
         self.vectors: Dict[str, np.ndarray] = {}  # read-only fp16 [dim]
         self.docs: Dict[str, str] = {}
         self.answers: Dict[str, str] = {}
@@ -817,23 +955,22 @@ class ExactDenseMemoryStore:
         self._cached_unit_mat: Optional[np.ndarray] = None
         self._lock = threading.RLock()
 
+    def _snapshot_state_locked(self, *, cstar_clone: Optional[CStarTwoPhaseSemilattice] = None) -> Dict[str, Any]:
+        """Deep-copied D_serve state snapshot safe from concurrent mutation during pickle (`W2-10-S05-F02`)."""
+        return {
+            "dim": self.dim,
+            "cstar": cstar_clone if cstar_clone is not None else self.cstar.project_serve_clone(),
+            "ood_threshold": self.ood_threshold,
+            "vectors": dict(self.vectors),
+            "docs": dict(self.docs),
+            "answers": dict(self.answers),
+            "roles": dict(self.roles),
+        }
+
     def __getstate__(self) -> Dict[str, Any]:
         with self._lock:
             self._sync_cstar_locked()
-            st = dict(self.__dict__)
-            for ephemeral in (
-                "_lock",
-                "_role_to_sid",
-                "_synced_cstar_rev",
-                "_mut_epoch",
-                "_cached_rev",
-                "_cached_mut_epoch",
-                "_cached_sids",
-                "_cached_unit_mat",
-            ):
-                st.pop(ephemeral, None)
-            st["cstar"] = self.cstar.project_serve_clone()
-            return st
+            return self._snapshot_state_locked()
 
     def __setstate__(self, state: Dict[str, Any]) -> None:
         self.__dict__.update(state)
@@ -945,6 +1082,10 @@ class ExactDenseMemoryStore:
             if sid in self.vectors or rk in self._role_to_sid:
                 return False
             if check_cstar:
+                # Read-only precheck avoids bloating C* refused sets & thrashing epoch caches on rejected enrollments (`W2-10-S05-F12`)
+                pre_ok, _ = self.cstar.precheck_new_enrollment(sid, role_key=rk)
+                if not pre_ok:
+                    return False
                 admitted, _ = self.cstar.enroll(sid, role_key=rk)
                 if not admitted:
                     return False
@@ -968,7 +1109,7 @@ class ExactDenseMemoryStore:
     def hot_excise(self, item_id: str, *, update_cstar: bool = True, _skip_sync: bool = False) -> bool:
         if type(update_cstar) is not bool:
             raise ValueError("update_cstar must be bool.")
-        sid = str(item_id)
+        sid = require_utf8_str(item_id, "item_id", allow_empty=False)
         with self._lock:
             rev_before = self.cstar.revision
             was_synced = (self._synced_cstar_rev == rev_before)
@@ -1006,11 +1147,15 @@ class ExactDenseMemoryStore:
         k_req = max(0, int(top_k))
         if k_req == 0:
             return []
+        thr_opt = None if ood_threshold is None else require_finite_float(ood_threshold, "ood_threshold")
+        raw_q = np.asarray(query_embedding)
+        if raw_q.dtype.kind not in ("f", "i", "u"):
+            return []
         with self._lock:
             self._sync_cstar_locked()
             if not self.vectors:
                 return []
-            q = np.asarray(query_embedding, dtype=np.float64).reshape(-1)
+            q = np.asarray(raw_q, dtype=np.float64).reshape(-1)
             if q.shape[0] != self.dim or not np.all(np.isfinite(q)):
                 return []
             qn = float(np.linalg.norm(q))
@@ -1065,7 +1210,7 @@ class ExactDenseMemoryStore:
                         out.append((sid, sc, self.answers[sid]))
                 return out
 
-            thr = self.ood_threshold if ood_threshold is None else float(ood_threshold)
+            thr = self.ood_threshold if thr_opt is None else thr_opt
             out = []
             for idx in order[:k_req]:
                 sc = float(sims[idx])
@@ -1097,10 +1242,12 @@ class ExactDenseMemoryStore:
             txt_b = sum(len(t.encode("utf-8")) for t in self.docs.values())
             ans_b = sum(len(a.encode("utf-8")) for a in self.answers.values())
             id_b = sum(len(k.encode("utf-8")) for k in self.vectors.keys())
+            cache_b = int(self._cached_unit_mat.nbytes) if self._cached_unit_mat is not None else 0
             total_b = vec_b + txt_b + ans_b + id_b
             return {
                 "n_items": n,
                 "vector_fp16_bytes_total": vec_b,
+                "epoch_cache_bytes_total": cache_b,
                 "text_bytes_total": txt_b + ans_b + id_b,
                 "total_bytes": total_b,
                 "mean_total_bytes_per_item": round(total_b / max(n, 1), 2),
@@ -1129,22 +1276,79 @@ class TwoWorldHybridMemory:
         self.bm25 = ExactBM25MemoryStore(cstar=self.cstar, ood_threshold=bm25_ood_threshold)
         self.dense = ExactDenseMemoryStore(dim_e, cstar=self.cstar, ood_threshold=dense_ood_threshold)
         self.active_ids: Set[str] = set()
+        self._id_to_content_hash: Dict[str, str] = {}
+        self._content_hash_to_ids: Dict[str, Set[str]] = {}
+        self._tombstoned_content_hashes: Set[str] = set()
+        self._active_norm_ids: Dict[str, str] = {}
+        self._tombstoned_norm_ids: Set[str] = set()
+        self._active_norm_roles: Dict[str, str] = {}
+        self._tombstoned_norm_roles: Set[str] = set()
+        self._synced_cstar_dead: Set[str] = set()
+        self._synced_cstar_dead_roles: Set[str] = set()
         self._synced_cstar_rev: int = -1
         self._lock = threading.RLock()
 
     def __getstate__(self) -> Dict[str, Any]:
+        """Atomic deep-copied D_serve pickle projection stripping ALL D_audit tombstones (`W2-10-S05-F01`, `W2-10-S05-F02`)."""
         with self._lock:
-            self._sync_cstar_locked()
-            st = dict(self.__dict__)
-            st.pop("_lock", None)
-            st.pop("_synced_cstar_rev", None)
-            st["cstar"] = self.cstar.project_serve_clone()
-            return st
+            with self.bm25._lock:
+                with self.dense._lock:
+                    with self.cstar._lock:
+                        self._sync_cstar_locked()
+                        cstar_serve = self.cstar.project_serve_clone()
+                        bm25_clone = ExactBM25MemoryStore.__new__(ExactBM25MemoryStore)
+                        bm25_clone.__setstate__(self.bm25._snapshot_state_locked(cstar_clone=cstar_serve))
+                        dense_clone = ExactDenseMemoryStore.__new__(ExactDenseMemoryStore)
+                        dense_clone.__setstate__(self.dense._snapshot_state_locked(cstar_clone=cstar_serve))
+                        return {
+                            "cstar": cstar_serve,
+                            "bm25": bm25_clone,
+                            "dense": dense_clone,
+                            "active_ids": set(self.active_ids),
+                            "_id_to_content_hash": dict(self._id_to_content_hash),
+                            "_content_hash_to_ids": {
+                                ch: set(sids) for ch, sids in self._content_hash_to_ids.items()
+                            },
+                            "_active_norm_ids": dict(self._active_norm_ids),
+                            "_active_norm_roles": dict(self._active_norm_roles),
+                        }
 
     def __setstate__(self, state: Dict[str, Any]) -> None:
         self.__dict__.update(state)
+        if not hasattr(self, "_id_to_content_hash"):
+            self._id_to_content_hash = {}
+        if not hasattr(self, "_content_hash_to_ids"):
+            self._content_hash_to_ids = {}
+        if not hasattr(self, "_tombstoned_content_hashes"):
+            self._tombstoned_content_hashes = set()
+        if not hasattr(self, "_active_norm_ids"):
+            self._active_norm_ids = {_canonical_identity_key(sid): sid for sid in self.active_ids}
+        if not hasattr(self, "_tombstoned_norm_ids"):
+            self._tombstoned_norm_ids = set()
+        if not hasattr(self, "_active_norm_roles"):
+            self._active_norm_roles = {_canonical_identity_key(rk): rk for rk in self.bm25.roles.values()}
+        if not hasattr(self, "_tombstoned_norm_roles"):
+            self._tombstoned_norm_roles = set()
+        if not hasattr(self, "_synced_cstar_dead"):
+            self._synced_cstar_dead = set()
+        if not hasattr(self, "_synced_cstar_dead_roles"):
+            self._synced_cstar_dead_roles = set()
+        # Reconnect child views to the parent projected C* ledger (`W1-10-S03-F10`).
+        self.bm25.cstar = self.cstar
+        self.dense.cstar = self.cstar
+        self.bm25._synced_cstar_rev = -1
+        self.dense._synced_cstar_rev = -1
         self._synced_cstar_rev = -1
         self._lock = threading.RLock()
+
+    def _drop_content_hash_locked(self, sid: str) -> None:
+        ch = self._id_to_content_hash.pop(sid, None)
+        if ch is not None:
+            bucket = self._content_hash_to_ids.get(ch)
+            if bucket is not None:
+                bucket.discard(sid)
+                if not bucket:
+                    self._content_hash_to_ids.pop(ch, None)
 
     def _sync_cstar_locked(self) -> Tuple[int, Any, Dict[str, str]]:
         """Acquire both child locks and synchronize against ONE atomic C* live snapshot (`W02-A13-R2-F02/F03`, `W07-A48-R2-F07`)."""
@@ -1160,15 +1364,35 @@ class TwoWorldHybridMemory:
                 rev, live_ids, live_roles = self.cstar.snapshot_live_roles()
                 with self.cstar._lock:
                     tomb_roles = frozenset(self.cstar.tombstoned_roles)
+                    dead_all = frozenset(self.cstar.tombstoned_skills | self.cstar.graduated_skills)
+                for tsid in dead_all - self._synced_cstar_dead:
+                    self._tombstoned_norm_ids.add(_canonical_identity_key(tsid))
+                    self._synced_cstar_dead.add(tsid)
+                for trk in tomb_roles - self._synced_cstar_dead_roles:
+                    self._tombstoned_norm_roles.add(_canonical_identity_key(trk))
+                    self._synced_cstar_dead_roles.add(trk)
                 ov = (live_ids, live_roles, tomb_roles)
                 self.bm25._sync_cstar_locked(live_override=ov)
                 self.dense._sync_cstar_locked(live_override=ov)
                 self.bm25._synced_cstar_rev = rev
                 self.dense._synced_cstar_rev = rev
+                removed_sids = self.active_ids - set(live_ids)
                 self.active_ids.intersection_update(live_ids)
                 for sid in list(self.active_ids):
                     if sid not in self.bm25.docs and sid not in self.dense.vectors:
                         self.active_ids.discard(sid)
+                        removed_sids.add(sid)
+                for sid in removed_sids:
+                    nsid = _canonical_identity_key(sid)
+                    if self._active_norm_ids.get(nsid) == sid:
+                        self._active_norm_ids.pop(nsid, None)
+                self._active_norm_roles = {
+                    _canonical_identity_key(rk): rk
+                    for rk in (set(self.bm25.roles.values()) | set(self.dense.roles.values()))
+                }
+                for sid in list(self._id_to_content_hash.keys()):
+                    if sid not in self.active_ids:
+                        self._drop_content_hash_locked(sid)
                 self._synced_cstar_rev = rev
                 return rev, live_ids, live_roles
 
@@ -1180,6 +1404,7 @@ class TwoWorldHybridMemory:
         embedding: Optional[np.ndarray] = None,
         answer: Optional[str] = None,
         role_key: Optional[str] = None,
+        content_key: Optional[str] = None,
         check_cstar: bool = True,
         _allow_pre_ledger_stage: bool = False,
     ) -> bool:
@@ -1187,6 +1412,9 @@ class TwoWorldHybridMemory:
             raise ValueError("check_cstar must be bool.")
         sid = require_utf8_str(item_id, "item_id", allow_empty=False)
         rk = require_utf8_str(role_key, "role_key", allow_empty=False) if role_key is not None else f"skill_role:{sid}"
+        nsid = _canonical_identity_key(sid)
+        nrk = _canonical_identity_key(rk)
+        ch = canonical_content_hash(text if content_key is None else content_key)
         # Validate and prepare BOTH views ONCE BEFORE mutating C* (`VF-0272`, `W06-A42-F07`)!
         v16 = self.dense._prepare_unit_fp16(embedding) if embedding is not None else None
         toks = tokenize_exact_bm25(text)
@@ -1195,54 +1423,76 @@ class TwoWorldHybridMemory:
         with self._lock:
             with self.bm25._lock:
                 with self.dense._lock:
-                    self._sync_cstar_locked()
-                    if sid in self.active_ids or sid in self.bm25.docs or sid in self.dense.vectors:
-                        return False
-                    if rk in self.bm25._role_to_sid or rk in self.dense._role_to_sid:
-                        return False
-                    if check_cstar:
-                        admitted, _ = self.cstar.enroll(sid, role_key=rk)
-                        if not admitted:
+                    with self.cstar._lock:
+                        self._sync_cstar_locked()
+                        if (
+                            sid in self.active_ids
+                            or sid in self.bm25.docs
+                            or sid in self.dense.vectors
+                            or nsid in self._active_norm_ids
+                            or nsid in self._tombstoned_norm_ids
+                        ):
                             return False
-                        cstar_admitted = True
-                    else:
-                        if not _allow_pre_ledger_stage:
-                            _rev, live_ids, live_roles = self.cstar.snapshot_live_roles()
-                            if sid not in live_ids or live_roles.get(sid) != rk:
+                        if (
+                            rk in self.bm25._role_to_sid
+                            or rk in self.dense._role_to_sid
+                            or nrk in self._active_norm_roles
+                            or nrk in self._tombstoned_norm_roles
+                        ):
+                            return False
+                        if ch in self._tombstoned_content_hashes:
+                            return False
+                        if check_cstar:
+                            admitted, _ = self.cstar.enroll(sid, role_key=rk)
+                            if not admitted:
                                 return False
-                        allowed, _ = self.cstar.check_sticky_guard(sid, role_key=rk)
-                        if not allowed:
-                            return False
-                    try:
-                        # Write BM25 & Dense atomically under all 3 locks (zero double-preparation or C* desync)
-                        self.bm25.docs[sid] = str(text)
-                        self.bm25.answers[sid] = str(text if answer is None else answer)
-                        self.bm25.roles[sid] = rk
-                        self.bm25._role_to_sid[rk] = sid
-                        self.bm25._doc_tfs[sid] = tf
-                        self.bm25._doc_lens[sid] = len(toks)
-                        self.bm25._total_doc_len += len(toks)
-                        self.bm25._add_doc_postings_locked(sid, tf)
-                        if v16 is not None:
-                            self.dense.vectors[sid] = v16
-                            self.dense.docs[sid] = str(text)
-                            self.dense.answers[sid] = str(text if answer is None else answer)
-                            self.dense.roles[sid] = rk
-                            self.dense._role_to_sid[rk] = sid
-                            self.dense._invalidate_cache_locked()
-                        self.active_ids.add(sid)
-                        if cstar_admitted:
-                            cur_rev = self.cstar.revision
-                            self._synced_cstar_rev = cur_rev
-                            self.bm25._synced_cstar_rev = cur_rev
-                            self.dense._synced_cstar_rev = cur_rev
-                        return True
-                    except Exception:
-                        self.bm25.hot_excise(sid, update_cstar=False)
-                        self.dense.hot_excise(sid, update_cstar=False)
-                        self.active_ids.discard(sid)
-                        if cstar_admitted:
-                            with self.cstar._lock:
+                            cstar_admitted = True
+                        else:
+                            if not _allow_pre_ledger_stage:
+                                _rev, live_ids, live_roles = self.cstar.snapshot_live_roles()
+                                if sid not in live_ids or live_roles.get(sid) != rk:
+                                    return False
+                            allowed, _ = self.cstar.check_sticky_guard(sid, role_key=rk)
+                            if not allowed:
+                                return False
+                        try:
+                            # Write BM25 & Dense atomically under all 4 locks (`W1-10-S03-F03`)
+                            self.bm25.docs[sid] = str(text)
+                            self.bm25.answers[sid] = str(text if answer is None else answer)
+                            self.bm25.roles[sid] = rk
+                            self.bm25._role_to_sid[rk] = sid
+                            self.bm25._doc_tfs[sid] = tf
+                            self.bm25._doc_lens[sid] = len(toks)
+                            self.bm25._total_doc_len += len(toks)
+                            self.bm25._add_doc_postings_locked(sid, tf)
+                            if v16 is not None:
+                                self.dense.vectors[sid] = v16
+                                self.dense.docs[sid] = str(text)
+                                self.dense.answers[sid] = str(text if answer is None else answer)
+                                self.dense.roles[sid] = rk
+                                self.dense._role_to_sid[rk] = sid
+                                self.dense._invalidate_cache_locked()
+                            self.active_ids.add(sid)
+                            self._active_norm_ids[nsid] = sid
+                            self._active_norm_roles[nrk] = rk
+                            self._id_to_content_hash[sid] = ch
+                            self._content_hash_to_ids.setdefault(ch, set()).add(sid)
+                            if cstar_admitted:
+                                cur_rev = self.cstar.revision
+                                self._synced_cstar_rev = cur_rev
+                                self.bm25._synced_cstar_rev = cur_rev
+                                self.dense._synced_cstar_rev = cur_rev
+                            return True
+                        except Exception:
+                            self.bm25.hot_excise(sid, update_cstar=False)
+                            self.dense.hot_excise(sid, update_cstar=False)
+                            self.active_ids.discard(sid)
+                            if self._active_norm_ids.get(nsid) == sid:
+                                self._active_norm_ids.pop(nsid, None)
+                            if self._active_norm_roles.get(nrk) == rk:
+                                self._active_norm_roles.pop(nrk, None)
+                            self._drop_content_hash_locked(sid)
+                            if cstar_admitted:
                                 if sid in self.cstar.active_skills:
                                     self.cstar.active_skills.discard(sid)
                                     self.cstar.enrolled_ever.discard(sid)
@@ -1255,37 +1505,95 @@ class TwoWorldHybridMemory:
                                         if not claims:
                                             self.cstar.role_claims.pop(rk, None)
                                     self.cstar._revision += 1
-                        self._synced_cstar_rev = -1
-                        self.bm25._synced_cstar_rev = -1
-                        self.dense._synced_cstar_rev = -1
-                        raise
+                            self._synced_cstar_rev = -1
+                            self.bm25._synced_cstar_rev = -1
+                            self.dense._synced_cstar_rev = -1
+                            raise
 
     def hot_excise(self, item_id: str, *, update_cstar: bool = True) -> bool:
         if type(update_cstar) is not bool:
             raise ValueError("update_cstar must be bool.")
-        sid = str(item_id)
+        sid = require_utf8_str(item_id, "item_id", allow_empty=False)
+        nsid = _canonical_identity_key(sid)
         with self._lock:
             with self.bm25._lock:
                 with self.dense._lock:
-                    rev_before = self.cstar.revision
-                    was_synced_all = (
-                        self._synced_cstar_rev == rev_before
-                        and self.bm25._synced_cstar_rev == rev_before
-                        and self.dense._synced_cstar_rev == rev_before
-                    )
-                    if update_cstar:
-                        self.cstar.excise(sid)
-                    rb = self.bm25.hot_excise(sid, update_cstar=False, _skip_sync=True)
-                    rd = self.dense.hot_excise(sid, update_cstar=False, _skip_sync=True)
-                    self.active_ids.discard(sid)
-                    rev_after = self.cstar.revision
-                    if update_cstar and was_synced_all and rev_after == rev_before + 1:
-                        self._synced_cstar_rev = rev_after
-                        self.bm25._synced_cstar_rev = rev_after
-                        self.dense._synced_cstar_rev = rev_after
-                    else:
+                    with self.cstar._lock:
+                        rev_before = self.cstar.revision
+                        was_synced_all = (
+                            self._synced_cstar_rev == rev_before
+                            and self.bm25._synced_cstar_rev == rev_before
+                            and self.dense._synced_cstar_rev == rev_before
+                        )
+                        prev_rk = (
+                            self.bm25.roles.get(sid)
+                            or self.dense.roles.get(sid)
+                            or self.cstar.skill_roles.get(sid)
+                        )
+                        if update_cstar:
+                            self.cstar.excise(sid)
+                            self._tombstoned_norm_ids.add(nsid)
+                            self._synced_cstar_dead.add(sid)
+                            if prev_rk is not None:
+                                nrk = _canonical_identity_key(prev_rk)
+                                self._tombstoned_norm_roles.add(nrk)
+                                self._synced_cstar_dead_roles.add(prev_rk)
+                                if self._active_norm_roles.get(nrk) == prev_rk:
+                                    self._active_norm_roles.pop(nrk, None)
+                        elif prev_rk is not None:
+                            nrk = _canonical_identity_key(prev_rk)
+                            if self._active_norm_roles.get(nrk) == prev_rk:
+                                self._active_norm_roles.pop(nrk, None)
+                        rb = self.bm25.hot_excise(sid, update_cstar=False, _skip_sync=True)
+                        rd = self.dense.hot_excise(sid, update_cstar=False, _skip_sync=True)
+                        self.active_ids.discard(sid)
+                        if self._active_norm_ids.get(nsid) == sid:
+                            self._active_norm_ids.pop(nsid, None)
+                        self._drop_content_hash_locked(sid)
+                        rev_after = self.cstar.revision
+                        if update_cstar and was_synced_all and rev_after == rev_before + 1:
+                            self._synced_cstar_rev = rev_after
+                            self.bm25._synced_cstar_rev = rev_after
+                            self.dense._synced_cstar_rev = rev_after
+                        else:
+                            self._sync_cstar_locked()
+                        return bool(rb or rd)
+
+    def excise_by_content_hash(
+        self,
+        content_hash_or_text: str,
+        *,
+        is_hex_digest: bool = False,
+        update_cstar: bool = True,
+    ) -> List[str]:
+        """Atomically excise ALL surviving facts matching a canonical content hash across tasks/tenants.
+
+        Accepts either raw text (hashed via ``canonical_content_hash``) or a precomputed 64-char
+        hex digest (``is_hex_digest=True``). Records a sticky content-hash tombstone (`W1-10-S07-F04`)
+        and returns the sorted list of excised ``item_id``s while preserving strict ``Hot == Cold``
+        (``DelSHA == 0``) and Sticky ``C*`` tombstones.
+        """
+        if type(is_hex_digest) is not bool or type(update_cstar) is not bool:
+            raise ValueError("is_hex_digest and update_cstar must be bool.")
+        if is_hex_digest:
+            ch = require_utf8_str(content_hash_or_text, "content_hash_or_text", allow_empty=False).lower()
+            if len(ch) != 64 or any(c not in "0123456789abcdef" for c in ch):
+                raise ValueError("content_hash_or_text must be a 64-character lowercase hex SHA-256 digest.")
+        else:
+            ch = canonical_content_hash(content_hash_or_text)
+        with self._lock:
+            with self.bm25._lock:
+                with self.dense._lock:
+                    with self.cstar._lock:
                         self._sync_cstar_locked()
-                    return bool(rb or rd)
+                        if update_cstar:
+                            self._tombstoned_content_hashes.add(ch)
+                        targets = sorted(self._content_hash_to_ids.get(ch, ()))
+                        excised: List[str] = []
+                        for sid in targets:
+                            if self.hot_excise(sid, update_cstar=update_cstar):
+                                excised.append(sid)
+                        return excised
 
     def retrieve(
         self,
@@ -1338,7 +1646,9 @@ class TwoWorldHybridMemory:
         if k_req == 0:
             return []
         cand_k = max(k_req, int(candidate_k))
-        rk_val = float(rrf_k)
+        rk_val = require_finite_float(rrf_k, "rrf_k", min_value=0.0)
+        if bm25_ood_threshold is not None:
+            bm25_ood_threshold = require_finite_float(bm25_ood_threshold, "bm25_ood_threshold")
         with self._lock:
             with self.bm25._lock:
                 with self.dense._lock:
@@ -1418,12 +1728,25 @@ class TwoWorldHybridMemory:
             b_info = self.bm25.storage_bytes_breakdown()
             d_info = self.dense.storage_bytes_breakdown()
             tot = int(b_info["total_bytes"]) + int(d_info["vector_fp16_bytes_total"])
+            audit_tomb_b = sum(
+                len(s.encode("utf-8"))
+                for coll in (
+                    self._tombstoned_norm_ids,
+                    self._tombstoned_norm_roles,
+                    self._tombstoned_content_hashes,
+                    self._synced_cstar_dead,
+                    self._synced_cstar_dead_roles,
+                )
+                for s in coll
+            )
             n = len(self.active_ids)
             return {
                 "n_items": n,
                 "bm25": b_info,
                 "dense": d_info,
+                "audit_tombstone_bytes_total": audit_tomb_b,
                 "combined_total_bytes": tot,
+                "combined_with_audit_bytes": tot + audit_tomb_b + int(d_info.get("epoch_cache_bytes_total", 0)),
                 "combined_mean_kib_per_item": round((tot / max(n, 1)) / 1024.0, 4),
                 "gpu_vram_bytes": 0,
             }

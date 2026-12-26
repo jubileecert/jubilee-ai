@@ -42,6 +42,7 @@ def integer(x: Any, low: int, high: int) -> int:
 
 def quantize(x: Any) -> np.ndarray:
     """Exact exponent shift and ties-to-even for finite binary inputs in [-1, 1]."""
+    require(not isinstance(x, np.ma.MaskedArray), "MaskedArray forbidden in quantize")
     a = np.asarray(x)
     require(a.ndim == 1 and a.dtype.kind == "f" and a.itemsize <= 8)
     require(np.isfinite(a).all() and (np.abs(a) <= 1).all())
@@ -481,12 +482,17 @@ class ContinualTTTSession:
         epoch0_seed: int = 20260200,
         cstar: Optional[CStarTwoPhaseSemilattice] = None,
         retain_audit_events: bool = True,
+        check_cstar: bool = True,
+        update_cstar: bool = True,
     ) -> None:
         self.d_model = integer(d_model, 1, 65536)
         self.d_key = integer(d_key, 1, min(128, self.d_model))
         self.d_val = integer(d_val, 1, min(128, self.d_model))
         self.forest = Forest(self.d_key, self.d_val, capacity=capacity)
         self.cstar = cstar if cstar is not None else CStarTwoPhaseSemilattice()
+        require(type(check_cstar) is bool and type(update_cstar) is bool, "check_cstar and update_cstar must be bool")
+        self.check_cstar: bool = check_cstar
+        self.update_cstar: bool = update_cstar
 
         # Immutable bytes-backed Epoch-0 sign-canonical QR sketches (`W05-A29-R2-F05`)
         rng = np.random.default_rng(integer(epoch0_seed, 0, (1 << 62) - 1))
@@ -501,6 +507,7 @@ class ContinualTTTSession:
         # Set `retain_audit_events=False` for strict `O(s log T)` memory-minimal span erasure.
         self._retain_audit_events = bool(retain_audit_events)
         self._span_ranges: Dict[str, List[Tuple[int, int]]] = {}
+        self._span_roles: Dict[str, str] = {}
         self._audit_events: List[Optional[Tuple[List[int], List[int], int]]] = []
         self._erased_positions: set[int] = set()
         self._tombstoned_skill_digests: set[str] = set()
@@ -516,24 +523,16 @@ class ContinualTTTSession:
     def _tombstone_role_digest(role_key: str) -> str:
         return hashlib.sha256(b"JUBILEE-TTT-TOMB-ROLE:" + role_key.encode("utf-8")).hexdigest()
 
-    def _is_span_tombstoned_locked(self, span_id: str, role_key: str) -> bool:
-        return (
-            span_id in self.cstar.tombstoned_skills
-            or span_id in self.cstar.graduated_skills
-            or span_id in self.cstar.sticky_refused_skills
-            or role_key in self.cstar.tombstoned_roles
-            or self._tombstone_skill_digest(span_id) in self._tombstoned_skill_digests
-            or self._tombstone_role_digest(role_key) in self._tombstoned_role_digests
-        )
-
     def __getstate__(self) -> Dict[str, Any]:
         with self._lock:
+            # Forbid serializing/cloning a fenced session (`W2-09-S06-F07`)
+            self._assert_not_fenced()
             self._sync_cstar_locked()
             st = dict(self.__dict__)
             st.pop("_lock", None)
             # Strip ALL plaintext excised/tombstoned/graduated/refused keys & roles from serialized
             # pickle state so excised span IDs (e.g. b'victim') NEVER appear in pickle.dumps(),
-            # while preserving sticky re-enrollment rejection via SHA-256 digests.
+            # while preserving sticky re-enrollment rejection via SHA-256 digests (`v10.3.2`).
             skill_digests = set(self._tombstoned_skill_digests)
             role_digests = set(self._tombstoned_role_digests)
             cstar_clean = CStarTwoPhaseSemilattice()
@@ -562,6 +561,12 @@ class ContinualTTTSession:
 
     def __setstate__(self, state: Dict[str, Any]) -> None:
         self.__dict__.update(state)
+        if not hasattr(self, "check_cstar"):
+            self.check_cstar = True
+        if not hasattr(self, "update_cstar"):
+            self.update_cstar = True
+        if not hasattr(self, "_span_roles"):
+            self._span_roles = {}
         if not hasattr(self, "_tombstoned_skill_digests"):
             self._tombstoned_skill_digests = set()
         if not hasattr(self, "_tombstoned_role_digests"):
@@ -572,16 +577,21 @@ class ContinualTTTSession:
         if self._fenced_reason is not None:
             raise RuntimeError(f"TTT_SERVING_FENCED: {self._fenced_reason}")
 
+    def _cstar_dead_snapshot_locked(self) -> Tuple[set[str], set[str]]:
+        with self.cstar._lock:
+            dead_skills = set(
+                self.cstar.tombstoned_skills | self.cstar.graduated_skills | self.cstar.sticky_refused_skills
+            )
+            dead_roles = set(self.cstar.tombstoned_roles)
+        return dead_skills, dead_roles
+
     def _sync_cstar_locked(self) -> None:
         """Synchronize against external excisions/tombstones/graduations on a shared C* authority (`VF-0070`)."""
-        dead_skills = (
-            self.cstar.tombstoned_skills | self.cstar.graduated_skills | self.cstar.sticky_refused_skills
-        )
-        dead_roles = self.cstar.tombstoned_roles
+        dead_skills, dead_roles = self._cstar_dead_snapshot_locked()
         stale_spans = [
             sid
             for sid in list(self._span_ranges.keys())
-            if sid in dead_skills or f"ttt_span:{sid}" in dead_roles
+            if sid in dead_skills or self._span_roles.get(sid, f"ttt_span:{sid}") in dead_roles
         ]
         for sid in stale_spans:
             spans = list(self._span_ranges.get(sid, []))
@@ -594,8 +604,10 @@ class ContinualTTTSession:
                                 self._audit_events[pos] = None
                             self._erased_positions.add(pos)
             self._span_ranges.pop(sid, None)
+            self._span_roles.pop(sid, None)
 
     def _project_and_quantize(self, vec: np.ndarray, proj: np.ndarray) -> np.ndarray:
+        require(not isinstance(vec, np.ma.MaskedArray), "MaskedArray forbidden in d_model vector")
         raw = np.asarray(vec)
         # Reject datetime64('NaT'), bool, str, object before casting to float64 (`VF-0045`).
         require(raw.dtype.kind in ("f", "i", "u"), f"bad d_model vector dtype {raw.dtype}")
@@ -612,6 +624,52 @@ class ContinualTTTSession:
         sketched = np.clip(unit_a @ proj, -1.0, 1.0)
         return quantize(sketched)
 
+    def _resolve_span_cstar_locked(
+        self,
+        span_id: str,
+        *,
+        role_key: Optional[str],
+        eff_check_cstar: bool,
+        eff_update_cstar: bool,
+    ) -> Tuple[bool, str, bool]:
+        """Validate span eligibility under `self.cstar._lock` WITHOUT mutating C*; returns `(allowed, resolved_rk, need_enroll)`."""
+        rk_explicit = role_key
+        if rk_explicit is not None:
+            require(isinstance(rk_explicit, str) and bool(rk_explicit.strip()), "nonempty role_key required")
+        default_rk = f"ttt_span:{span_id}"
+        if not eff_check_cstar:
+            return True, (rk_explicit or default_rk), False
+        if (
+            span_id in self.cstar.tombstoned_skills
+            or span_id in self.cstar.graduated_skills
+            or span_id in self.cstar.sticky_refused_skills
+            or self._tombstone_skill_digest(span_id) in self._tombstoned_skill_digests
+        ):
+            return False, default_rk, False
+        if span_id in self.cstar.active_skills:
+            existing_rk = self.cstar.skill_roles.get(span_id)
+            if rk_explicit is not None:
+                if existing_rk != rk_explicit or rk_explicit in self.cstar.tombstoned_roles:
+                    return False, rk_explicit, False
+                return True, rk_explicit, False
+            if not eff_update_cstar:
+                # Passive-sync mode (`W2-11-S03-F06`): honor the ledger-owned role without stealing or mutating C*
+                resolved_rk = existing_rk or default_rk
+                if resolved_rk in self.cstar.tombstoned_roles:
+                    return False, resolved_rk, False
+                return True, resolved_rk, False
+            if existing_rk != default_rk or default_rk in self.cstar.tombstoned_roles:
+                # Active-mutating default mode preserves W05-A29-R2-F04 non-TTT role isolation
+                return False, default_rk, False
+            return True, default_rk, False
+        rk = rk_explicit or default_rk
+        if rk in self.cstar.tombstoned_roles or self._tombstone_role_digest(rk) in self._tombstoned_role_digests:
+            return False, rk, False
+        allowed, _ = self.cstar.check_sticky_guard(span_id, role_key=rk)
+        if not allowed:
+            return False, rk, False
+        return True, rk, eff_update_cstar
+
     def ingest_step(
         self,
         h_key: np.ndarray,
@@ -619,43 +677,51 @@ class ContinualTTTSession:
         *,
         span_id: Optional[str] = None,
         safety_veto: int = 0,
+        role_key: Optional[str] = None,
+        check_cstar: Optional[bool] = None,
+        update_cstar: Optional[bool] = None,
     ) -> bool:
         """Append one streaming token/step update atomically; returns False if `span_id` is tombstoned in `C*`."""
         # Validate ALL inputs BEFORE mutating C* or forest (`VF-0046`).
         v_flag = integer(safety_veto, 0, 1)
         if span_id is not None:
             require(isinstance(span_id, str) and bool(span_id.strip()), "nonempty span_id required")
+        eff_check = self.check_cstar if check_cstar is None else bool(check_cstar)
+        eff_update = self.update_cstar if update_cstar is None else bool(update_cstar)
         qk = self._project_and_quantize(h_key, self.proj_k).tolist()
         qv = self._project_and_quantize(h_val, self.proj_v).tolist()
         with self._lock:
             self._assert_not_fenced()
             self._sync_cstar_locked()
             require(self.forest.n < self.forest.limit, "ContinualTTTSession forest capacity exhausted")
-            if span_id is not None:
-                rk = f"ttt_span:{span_id}"
-                if self._is_span_tombstoned_locked(span_id, rk):
-                    return False
-                if span_id not in self.cstar.active_skills:
-                    allowed, _ = self.cstar.check_sticky_guard(span_id, role_key=rk)
+            with self.cstar._lock:
+                resolved_rk = f"ttt_span:{span_id}" if span_id is not None else ""
+                need_enroll = False
+                if span_id is not None:
+                    allowed, resolved_rk, need_enroll = self._resolve_span_cstar_locked(
+                        span_id,
+                        role_key=role_key,
+                        eff_check_cstar=eff_check,
+                        eff_update_cstar=eff_update,
+                    )
                     if not allowed:
                         return False
-                    ok, _ = self.cstar.enroll(span_id, role_key=rk)
-                    if not ok:
-                        return False
-                elif self.cstar.skill_roles.get(span_id) != rk:
-                    # Reject stealing a span_id bound to ANY non-TTT role including default `skill_role:` (`W05-A29-R2-F04`)
-                    return False
-            pos = self.forest.n
-            self.forest.append((qk, qv, v_flag))
-            if self._retain_audit_events:
-                self._audit_events.append((qk, qv, v_flag))
-            if span_id is not None:
-                ranges = self._span_ranges.setdefault(span_id, [])
-                if ranges and ranges[-1][1] == pos:
-                    ranges[-1] = (ranges[-1][0], pos + 1)
-                else:
-                    ranges.append((pos, pos + 1))
-            return True
+                pos = self.forest.n
+                self.forest.append((qk, qv, v_flag))
+                if self._retain_audit_events:
+                    self._audit_events.append((qk, qv, v_flag))
+                if span_id is not None:
+                    if need_enroll:
+                        ok, _ = self.cstar.enroll(span_id, role_key=resolved_rk)
+                        if not ok:
+                            raise RuntimeError(f"Unexpected C* enroll rejection for verified span {span_id!r}")
+                    self._span_roles[span_id] = resolved_rk
+                    ranges = self._span_ranges.setdefault(span_id, [])
+                    if ranges and ranges[-1][1] == pos:
+                        ranges[-1] = (ranges[-1][0], pos + 1)
+                    else:
+                        ranges.append((pos, pos + 1))
+                return True
 
     def ingest_batch(
         self,
@@ -664,10 +730,19 @@ class ContinualTTTSession:
         *,
         span_id: Optional[str] = None,
         safety_vetoes: Optional[Sequence[int]] = None,
+        role_key: Optional[str] = None,
+        check_cstar: Optional[bool] = None,
+        update_cstar: Optional[bool] = None,
     ) -> int:
         """Atomically validate and ingest a `[T_chunk, d_model]` batch; returns admitted token count."""
         if span_id is not None:
             require(isinstance(span_id, str) and bool(span_id.strip()), "nonempty span_id required")
+        require(
+            not isinstance(H_keys, np.ma.MaskedArray) and not isinstance(H_vals, np.ma.MaskedArray),
+            "MaskedArray forbidden in ingest_batch",
+        )
+        eff_check = self.check_cstar if check_cstar is None else bool(check_cstar)
+        eff_update = self.update_cstar if update_cstar is None else bool(update_cstar)
         raw_hk = np.asarray(H_keys)
         raw_hv = np.asarray(H_vals)
         require(raw_hk.dtype.kind in ("f", "i", "u") and raw_hv.dtype.kind in ("f", "i", "u"), "bad batch dtype")
@@ -691,54 +766,80 @@ class ContinualTTTSession:
             require(self.forest.n + len(pre_events) <= self.forest.limit, "batch exceeds ContinualTTTSession capacity")
             if not pre_events:
                 return 0
-            if span_id is not None:
-                rk = f"ttt_span:{span_id}"
-                if self._is_span_tombstoned_locked(span_id, rk):
-                    return 0
-                if span_id not in self.cstar.active_skills:
-                    ok, _ = self.cstar.enroll(span_id, role_key=rk)
-                    if not ok:
+            # Hold self.cstar._lock across eligibility check + forest append + deferred C* enroll (`W2-09-S06-F07`, `W2-11-S03-F06`)
+            with self.cstar._lock:
+                resolved_rk = f"ttt_span:{span_id}" if span_id is not None else ""
+                need_enroll = False
+                if span_id is not None:
+                    allowed, resolved_rk, need_enroll = self._resolve_span_cstar_locked(
+                        span_id,
+                        role_key=role_key,
+                        eff_check_cstar=eff_check,
+                        eff_update_cstar=eff_update,
+                    )
+                    if not allowed:
                         return 0
-                elif self.cstar.skill_roles.get(span_id) != rk:
-                    return 0
-            # Snapshot forest & audit state so an interrupted batch leaves ZERO live orphan prefix (`W05-A29-R2-F03`)!
-            orig_summary = self.forest.summary
-            orig_packs = list(self.forest.packs)
-            orig_n = self.forest.n
-            orig_merges = self.forest.append_merges
-            orig_audit_len = len(self._audit_events)
-            start_pos = self.forest.n
-            try:
-                for qk, qv, v_flag in pre_events:
-                    self.forest.append((qk, qv, v_flag))
+                # Snapshot forest & audit state so an interrupted batch leaves ZERO live orphan prefix & ZERO C* orphan (`W05-A29-R2-F03`, `W2-09-S06-F07`)!
+                orig_summary = self.forest.summary
+                orig_packs = list(self.forest.packs)
+                orig_n = self.forest.n
+                orig_merges = self.forest.append_merges
+                orig_audit_len = len(self._audit_events)
+                start_pos = self.forest.n
+                try:
+                    for qk, qv, v_flag in pre_events:
+                        self.forest.append((qk, qv, v_flag))
+                        if self._retain_audit_events:
+                            self._audit_events.append((qk, qv, v_flag))
+                except Exception:
+                    self.forest.summary = orig_summary
+                    self.forest.packs = orig_packs
+                    self.forest.n = orig_n
+                    self.forest.append_merges = orig_merges
                     if self._retain_audit_events:
-                        self._audit_events.append((qk, qv, v_flag))
-            except Exception:
-                self.forest.summary = orig_summary
-                self.forest.packs = orig_packs
-                self.forest.n = orig_n
-                self.forest.append_merges = orig_merges
-                if self._retain_audit_events:
-                    del self._audit_events[orig_audit_len:]
-                raise
-            end_pos = self.forest.n
-            if span_id is not None:
-                ranges = self._span_ranges.setdefault(span_id, [])
-                if ranges and ranges[-1][1] == start_pos:
-                    ranges[-1] = (ranges[-1][0], end_pos)
-                else:
-                    ranges.append((start_pos, end_pos))
-            return len(pre_events)
+                        del self._audit_events[orig_audit_len:]
+                    raise
+                end_pos = self.forest.n
+                if span_id is not None:
+                    if need_enroll:
+                        ok, _ = self.cstar.enroll(span_id, role_key=resolved_rk)
+                        if not ok:
+                            self.forest.summary = orig_summary
+                            self.forest.packs = orig_packs
+                            self.forest.n = orig_n
+                            self.forest.append_merges = orig_merges
+                            if self._retain_audit_events:
+                                del self._audit_events[orig_audit_len:]
+                            return 0
+                    self._span_roles[span_id] = resolved_rk
+                    ranges = self._span_ranges.setdefault(span_id, [])
+                    if ranges and ranges[-1][1] == start_pos:
+                        ranges[-1] = (ranges[-1][0], end_pos)
+                    else:
+                        ranges.append((start_pos, end_pos))
+                return len(pre_events)
 
-    def excise_span(self, span_id: str) -> int:
-        """Tombstone `span_id` in sticky `C*` and excise all its token spans in `O(s log T)` (`VF-0176`)."""
+    def excise_span(self, span_id: str, *, update_cstar: Optional[bool] = None) -> int:
+        """Tombstone `span_id` in sticky `C*` (when `update_cstar=True`) and excise all its token spans in `O(s log T)` (`VF-0176`)."""
         require(isinstance(span_id, str) and bool(span_id.strip()), "nonempty span_id required")
+        eff_update = self.update_cstar if update_cstar is None else bool(update_cstar)
         with self._lock:
             prev_fence = self._fenced_reason
-            self.cstar.excise(span_id)
+            if eff_update:
+                self.cstar.excise(span_id)
             spans = list(self._span_ranges.get(span_id, []))
             if not spans:
                 self._span_ranges.pop(span_id, None)
+                self._span_roles.pop(span_id, None)
+                # Re-evaluate serving fence even when spans is already empty so prior fence clears cleanly (`W2-09-S06-F07`)
+                dead_skills, dead_roles = self._cstar_dead_snapshot_locked()
+                remaining_dead = [
+                    sid
+                    for sid in self._span_ranges
+                    if sid in dead_skills or self._span_roles.get(sid, f"ttt_span:{sid}") in dead_roles
+                ]
+                if not remaining_dead:
+                    self._fenced_reason = None
                 return 0
             # Keep pending receipt in `_span_ranges` and fence serving until `forest.erase` succeeds (`VF-0176`)!
             self._fenced_reason = prev_fence or f"EXCISE_IN_PROGRESS:{span_id}"
@@ -751,17 +852,13 @@ class ContinualTTTSession:
                                 self._audit_events[pos] = None
                             self._erased_positions.add(pos)
                 self._span_ranges.pop(span_id, None)
+                self._span_roles.pop(span_id, None)
                 # Never lift the serving fence while ANY previously failed tombstoned span stays un-erased (`B02-F18`)!
-                dead_skills = (
-                    self.cstar.tombstoned_skills
-                    | self.cstar.graduated_skills
-                    | self.cstar.sticky_refused_skills
-                )
-                dead_roles = self.cstar.tombstoned_roles
+                dead_skills, dead_roles = self._cstar_dead_snapshot_locked()
                 remaining_dead = [
                     sid
                     for sid in self._span_ranges
-                    if sid in dead_skills or f"ttt_span:{sid}" in dead_roles
+                    if sid in dead_skills or self._span_roles.get(sid, f"ttt_span:{sid}") in dead_roles
                 ]
                 if remaining_dead:
                     self._fenced_reason = prev_fence or f"EXCISE_PENDING_DEAD_SPANS:{','.join(sorted(remaining_dead))}"

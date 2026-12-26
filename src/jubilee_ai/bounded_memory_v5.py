@@ -63,66 +63,84 @@ class OneByteSleepGuard:
         self._e = int(radius_e)
         self._step = int(grid_step)
         self._d = int(domain_d)
+        # Compute prototype count in O(1) BEFORE allocating self._protos (`W2-10-S05-F07`)!
+        n_p = 0 if self._e >= self._d else ((self._d - 1 - self._e) // self._step) + 1
+        _require(
+            n_p <= 255,
+            f"Prototype grid yields {n_p} > 255 prototypes (> 255 states); cannot pack injectively into 1 byte.",
+        )
         # Canonical prototypes p_j = j * step + radius_e inside [0, domain_d)
         self._protos = [p for p in range(self._e, self._d, self._step)]
         self._max_span = (2 * self._e) // self._step
         # Total nonempty feasible interval states over prototypes:
         # for each i0 in [0..P-1], span in [0..min(max_span, P - 1 - i0)]
         self._state_offsets: List[int] = []
+        self._code_to_interval: List[Optional[Tuple[int, int]]] = [None] * 256
         total_states = 0
-        n_p = len(self._protos)
         for i0 in range(n_p):
             self._state_offsets.append(total_states)
             max_sp_here = min(self._max_span, n_p - 1 - i0)
-            total_states += max_sp_here + 1
+            for sp in range(max_sp_here + 1):
+                if total_states < 255:
+                    self._code_to_interval[total_states] = (i0, i0 + sp)
+                total_states += 1
         _require(
             total_states <= 255,
             f"Prototype grid yields {total_states} > 255 nonempty states; cannot pack injectively into 1 byte.",
         )
-        self._lo: List[Optional[int]] = [None] * self._m
-        self._hi: List[Optional[int]] = [None] * self._m
-        self._arena = bytearray([self.UNOBSERVED_BYTE] * self._m)
+        # Strictly 1 byte per context: ZERO redundant _lo/_hi Python lists (`W2-10-S05-F07`)!
+        self._arena = bytearray(b"\xff") * self._m
 
-    def _feasible_prototypes(self, lo: int, hi: int) -> List[int]:
-        return [p for p in self._protos if lo <= p <= hi]
-
-    def _encode_byte(self, lo: Optional[int], hi: Optional[int]) -> int:
-        if lo is None or hi is None:
-            return self.UNOBSERVED_BYTE
-        feas = [idx for idx, p in enumerate(self._protos) if lo <= p <= hi]
-        if not feas:
-            return self.UNOBSERVED_BYTE
-        i0, i1 = feas[0], feas[-1]
-        span = i1 - i0
-        code = self._state_offsets[i0] + span
-        _require(0 <= code < 255, "encoded state exceeds 1-byte ceiling")
-        return code
+    def _threshold_interval(self, threshold: int) -> Optional[Tuple[int, int]]:
+        """Return contiguous feasible prototype index range `(i0, i1)` for `threshold` in O(1)."""
+        n_p = len(self._protos)
+        if n_p == 0:
+            return None
+        lo = threshold - self._e
+        hi = threshold + self._e
+        # Find smallest j >= 0 with e + j * step >= lo, and largest j < n_p with e + j * step <= hi
+        i0 = 0 if lo <= self._e else _ceil_div(lo - self._e, self._step)
+        if hi < self._e:
+            return None
+        i1 = min(n_p - 1, (hi - self._e) // self._step)
+        if i0 > i1 or i0 >= n_p:
+            return None
+        return (i0, i1)
 
     def observe(self, ctx: int, threshold: int) -> bool:
         """Accept `threshold` into context `ctx` iff a certified prototype within `radius_e` remains."""
         require_strict_int(ctx, "ctx", min_value=0, max_value=self._m - 1)
         require_strict_int(threshold, "threshold", min_value=0, max_value=self._d - 1)
-        new_lo = threshold - self._e
-        new_hi = threshold + self._e
-        cur_lo = self._lo[ctx]
-        cur_hi = self._hi[ctx]
-        cand_lo = new_lo if cur_lo is None else max(cur_lo, new_lo)
-        cand_hi = new_hi if cur_hi is None else min(cur_hi, new_hi)
-        if not self._feasible_prototypes(cand_lo, cand_hi):
-            return False  # Unchanged on refusal!
-        self._lo[ctx] = cand_lo
-        self._hi[ctx] = cand_hi
-        self._arena[ctx] = self._encode_byte(cand_lo, cand_hi)
+        new_iv = self._threshold_interval(threshold)
+        if new_iv is None:
+            return False
+        cur_code = self._arena[ctx]
+        if cur_code == self.UNOBSERVED_BYTE:
+            cand_i0, cand_i1 = new_iv
+        else:
+            cur_iv = self._code_to_interval[cur_code]
+            if cur_iv is None:
+                return False
+            cand_i0 = max(cur_iv[0], new_iv[0])
+            cand_i1 = min(cur_iv[1], new_iv[1])
+            if cand_i0 > cand_i1:
+                return False  # Unchanged on refusal!
+        code = self._state_offsets[cand_i0] + (cand_i1 - cand_i0)
+        _require(0 <= code < 255, "encoded state exceeds 1-byte ceiling")
+        self._arena[ctx] = code
         return True
 
     def prototype(self, ctx: int) -> Optional[int]:
         """Return canonical midpoint prototype for context `ctx` (deterministic across orders)."""
         require_strict_int(ctx, "ctx", min_value=0, max_value=self._m - 1)
-        lo, hi = self._lo[ctx], self._hi[ctx]
-        if lo is None or hi is None:
+        code = self._arena[ctx]
+        if code == self.UNOBSERVED_BYTE:
             return None
-        feas = self._feasible_prototypes(lo, hi)
-        return feas[len(feas) // 2] if feas else None
+        iv = self._code_to_interval[code]
+        if iv is None:
+            return None
+        i0, i1 = iv
+        return self._protos[i0 + (i1 - i0 + 1) // 2]
 
     def packed_bytes(self) -> bytes:
         return bytes(self._arena)
@@ -218,10 +236,15 @@ class EliasFanoZone1Vault:
         return True
 
     def excise(self, record_id: int) -> bool:
-        """Sticky excision (`C*` tombstone) with strict universe bounds and bounded tombstone DoS cap."""
+        """Sticky excision (`C*` tombstone) enforcing `max_tombstones` cap for BOTH live and never-inserted IDs (`W2-10-S05-F04`)."""
         rid = require_strict_int(record_id, "record_id", min_value=0, max_value=self._u - 1)
         was_live = rid in self._live
         if was_live:
+            if rid > self._tombstone_watermark and rid not in self._excised:
+                _require(
+                    len(self._excised) < self._max_tombstones,
+                    f"Tombstone capacity ({self._max_tombstones}) reached; compact watermark before further excisions.",
+                )
             self._live.remove(rid)
             if rid > self._tombstone_watermark:
                 self._excised.add(rid)
@@ -381,7 +404,9 @@ class DeletableCountSketchZone2:
         items = sorted(self._cell_of_task.items())
         h.update(struct.pack("<Q", len(items)))
         for tid, cid in items:
-            tb = str(tid).encode("ascii")
+            # Binary big-int framing avoids Python's 4,300-digit decimal str() DoS cap (`W2-10-S05-F14`)
+            blen = max(1, (tid.bit_length() + 8) // 8)
+            tb = tid.to_bytes(blen, "big", signed=True)
             h.update(struct.pack("<IQ", len(tb), cid))
             h.update(tb)
         return h.hexdigest()
@@ -415,9 +440,14 @@ class AnchoredMerkleArchive:
 
     Hardened against CVE-2012-2459 & `W01-A05`/`W07-A47` findings:
       - Power-of-two `.pad`-padded Merkle tree (`depth(K) = 0` if `K <= 1` else `(K - 1).bit_length()`),
-        NEVER duplicating odd trailing leaves or internal nodes.
+        NEVER duplicating odd trailing leaves or internal nodes. For positive counts (`count >= 1`),
+        the tree strictly refines Lean `V5M23AnchoredMerkleArchive`; for the empty archive (`count == 0`,
+        where no valid leaf index exists), Python preserves the deployed empty-archive sentinel
+        `_MERKLE_EMPTY_ROOT = H("EMPTY_Z3")` for backward compatibility with historical empty commitments
+        (whereas Lean M23 reduces depth 0 at count 0 to the pad-leaf constructor; `W1-11-S03-F08`).
       - Position-bound leaf hash: `H(0x00 || le64(index) || payload)`.
-      - Header-committed tip hash: `H(0x02 || len(store_id) || store_id || le64(epoch) || le64(count) || tree_root)`.
+      - Header-committed tip hash (deployed wire layout; `W1-11-S03-F07`):
+        `H(0x02 || le32(len(store_id_utf8)) || le64(epoch) || le64(count) || store_id_utf8 || tree_root)`.
       - Strict `verify_opening()` validating `bytes` payload, `bool` directions, 32-byte siblings,
         exact proof depth, decoded `0 <= index < count`, and optional external Wall-F3 witness!
       - Optional `external_anchor` (`ExternalMonotonicAnchor` / `ExternalAnchorBackend`) integration
@@ -451,6 +481,9 @@ class AnchoredMerkleArchive:
 
     @staticmethod
     def _tip_hash(store_id: str, epoch: int, count: int, tree_root: bytes) -> bytes:
+        """Deployed little-endian tip commitment:
+        `SHA-256(0x02 || u32_le(len(store_id_utf8)) || u64_le(epoch) || u64_le(count) || store_id_utf8 || tree_root)`.
+        """
         sb = store_id.encode("utf-8")
         return hashlib.sha256(
             b"\x02" + struct.pack("<IQQ", len(sb), epoch, count) + sb + tree_root
@@ -463,6 +496,8 @@ class AnchoredMerkleArchive:
         return len(self._leaves) - 1
 
     def _build_levels(self) -> List[List[bytes]]:
+        """Build Merkle levels. Positive-count trees (`k >= 1`) strictly match Lean `V5M23`;
+        empty archives (`k == 0`) retain the deployed `_MERKLE_EMPTY_ROOT` sentinel (`H("EMPTY_Z3")`)."""
         k = len(self._leaves)
         if k == 0:
             return [[_MERKLE_EMPTY_ROOT]]
@@ -548,6 +583,24 @@ class AnchoredMerkleArchive:
             target_root = self._witness_root
             target_epoch = self._witness_epoch if expected_epoch is None else expected_epoch
             target_count = self._witness_count if expected_count is None else expected_count
+            # Consult live ExternalMonotonicAnchor whenever attached (`W2-07-S05-F03`) to defeat rolled-back local witness cache!
+            if self._external_anchor is not None:
+                try:
+                    ext = self._external_anchor.read_anchor(self._store_id)
+                except Exception:
+                    return False
+                if ext is None:
+                    return False
+                if not isinstance(ext, (tuple, list)) or len(ext) != 3:
+                    return False
+                _ext_snap, ext_comm, ext_tip = ext
+                if (
+                    type(ext_comm) is not int
+                    or ext_comm != target_epoch
+                    or type(ext_tip) is not str
+                    or not hmac.compare_digest(target_root.hex(), ext_tip.lower())
+                ):
+                    return False
         else:
             if not isinstance(expected_root, bytes) or len(expected_root) != 32:
                 return False

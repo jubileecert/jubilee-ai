@@ -19,6 +19,8 @@ Directly mirrors the formally verified Lean 4.36.0 theorems in:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import sys
+import threading
 from typing import List, Optional, Sequence, Tuple
 
 from ._guards import require_strict_int
@@ -27,6 +29,26 @@ from ._guards import require_strict_int
 def _require(ok: bool, msg: str) -> None:
     if not ok:
         raise ValueError(msg)
+
+
+def _require_exact_int(value: object, name: str, *, min_value: Optional[int] = None) -> int:
+    """Strict exact-int guard rejecting custom `int` subclasses, `bool`, `np.bool_`, and `Enum` (`W2-06-S06-F06`)."""
+    if type(value) is int:
+        out = value
+    else:
+        np_mod = sys.modules.get("numpy")
+        if (
+            np_mod is not None
+            and isinstance(value, np_mod.integer)
+            and not isinstance(value, np_mod.bool_)
+            and type(value).__module__ == "numpy"
+        ):
+            out = int(value)
+        else:
+            raise ValueError(f"{name} must be an exact int (got {type(value).__name__}: {value!r}).")
+    if min_value is not None and out < min_value:
+        raise ValueError(f"{name} must be >= {min_value} (got {out}).")
+    return out
 
 
 # ============================================================================
@@ -174,12 +196,16 @@ class PassivityTankRequirements:
 
 def compute_passivity_tank_requirements(net_deltas: Sequence[int]) -> PassivityTankRequirements:
     """Compute exact minimum starting balance (max prefix debit) & capacity (max contiguous debit)."""
+    if isinstance(net_deltas, (bytes, bytearray, memoryview, str, dict, set, frozenset)):
+        raise ValueError(
+            f"net_deltas must be an ordered sequence of exact ints, got {type(net_deltas).__name__}."
+        )
     prefix = 0
     max_prefix_debit = 0
     cur_debit = 0
     max_contig_debit = 0
     for i, d in enumerate(net_deltas):
-        val = require_strict_int(d, f"net_deltas[{i}]")
+        val = _require_exact_int(d, f"net_deltas[{i}]")
         prefix += val
         if -prefix > max_prefix_debit:
             max_prefix_debit = -prefix
@@ -196,30 +222,33 @@ class NonRefundablePassivityTank:
     """Clipping passivity tank forbidding energy-laundering refunds on skill excision (`V4-M14`)."""
 
     def __init__(self, capacity: int, initial_balance: int) -> None:
-        cap = require_strict_int(capacity, "capacity", min_value=0)
-        ib = require_strict_int(initial_balance, "initial_balance", min_value=0)
+        cap = _require_exact_int(capacity, "capacity", min_value=0)
+        ib = _require_exact_int(initial_balance, "initial_balance", min_value=0)
         _require(0 <= ib <= cap, "invalid tank capacity/initial_balance")
         self.capacity = cap
         self.balance = ib
         self.total_metered_supply = ib
         self.total_excision_events = 0
+        self._lock = threading.Lock()
 
     def step(self, delta_energy: int) -> bool:
         """Apply signed energy delta (`< 0` draw, `> 0` deposit clipped at `capacity`). Fails closed if underflow."""
-        de = require_strict_int(delta_energy, "delta_energy")
-        nxt = self.balance + de
-        if nxt < 0:
-            return False
-        if de > 0:
-            self.total_metered_supply += de
-        self.balance = min(self.capacity, nxt)
-        return True
+        de = _require_exact_int(delta_energy, "delta_energy")
+        with self._lock:
+            nxt = self.balance + de
+            if nxt < 0:
+                return False
+            if de > 0:
+                self.total_metered_supply += de
+            self.balance = min(self.capacity, nxt)
+            return True
 
     def on_skill_excision(self, excised_skill_id: int) -> int:
         """Physical passivity law: skill excision grants ZERO energy refund (prevents free-energy cycles)."""
-        require_strict_int(excised_skill_id, "excised_skill_id")
-        self.total_excision_events += 1
-        return self.balance
+        _require_exact_int(excised_skill_id, "excised_skill_id")
+        with self._lock:
+            self.total_excision_events += 1
+            return self.balance
 
 
 # ============================================================================

@@ -14,10 +14,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
 from enum import IntEnum
+from fractions import Fraction
 import math
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+
+from ._guards import require_finite_array, require_finite_float, require_strict_int
 
 
 def _require(cond: bool, msg: str) -> None:
@@ -38,16 +41,22 @@ def resolve_authority_tier(tiers: Sequence[AuthorityTier]) -> AuthorityTier:
     """Commutative, associative authority lattice join with `SAFETY` absorbing."""
     best = AuthorityTier.FROZEN_PRIOR
     for t in tiers:
+        if not isinstance(t, AuthorityTier):
+            raise ValueError(f"Expected AuthorityTier member, got {type(t).__name__}: {t!r}.")
         if int(t) > int(best):
-            best = AuthorityTier(int(t))
+            best = t
     return best
 
 
 def _softmax_f64(logits: np.ndarray) -> np.ndarray:
     z = np.asarray(logits, dtype=np.float64)
     m = float(np.max(z))
-    e = np.exp(z - m)
-    return e / float(np.sum(e))
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        diff = z - m
+        # When min(z) is -1e308 and max(z) is +1e308, diff overflows to -inf -> exp(-inf) == 0.0 cleanly!
+        e = np.exp(diff)
+        s = float(np.sum(e))
+    return e / s
 
 
 def _kl_div_f64(q: np.ndarray, p: np.ndarray) -> float:
@@ -84,21 +93,76 @@ def solve_multiclass_water_filling_override(
       - Minimum squared energy `||d*||_2^2 = tau^2 + sum_{i != c} (a_i - tau)_+^2`
       - Reduces to `(m + gamma)^2 / 2` when exactly one rival is active!
     """
-    z = np.asarray(base_logits, dtype=np.float64)
-    _require(z.ndim == 1 and z.size >= 2, "base_logits must be 1D with >= 2 classes.")
-    _require(bool(np.all(np.isfinite(z))), "base_logits must be finite.")
-    c = int(target_class)
-    _require(0 <= c < z.size, "target_class out of bounds.")
-    _require(math.isfinite(margin_gamma) and margin_gamma >= 0.0, "margin_gamma must be >= 0.")
+    z = require_finite_array(base_logits, "base_logits", ndim=1, dtype=np.float64)
+    _require(z.size >= 2, "base_logits must be 1D with >= 2 classes.")
+    c = require_strict_int(target_class, "target_class", min_value=0, max_value=int(z.size) - 1)
+    mg = require_finite_float(margin_gamma, "margin_gamma", min_value=0.0)
 
     rivals = [i for i in range(z.size) if i != c]
-    a_vals = np.array([float(z[i] - z[c] + margin_gamma) for i in rivals], dtype=np.float64)
+    with np.errstate(over="ignore", invalid="ignore"):
+        a_vals = np.array([float(z[i]) - float(z[c]) + mg for i in rivals], dtype=np.float64)
+    use_exact = (not bool(np.all(np.isfinite(a_vals)))) or (float(np.max(np.abs(z))) > 1e150)
+
+    if use_exact:
+        zc_q = Fraction(float(z[c]))
+        mg_q = Fraction(mg)
+        a_q = [Fraction(float(z[i])) - zc_q + mg_q for i in rivals]
+        pos_idx = [idx for idx in range(len(rivals)) if a_q[idx] > 0]
+        if not pos_idx:
+            delta = np.zeros_like(z)
+            return WaterFillingOverrideSolution(
+                target_class=c,
+                margin_gamma=mg,
+                water_level_tau=0.0,
+                delta=delta,
+                min_energy_sq=0.0,
+                active_rivals=(),
+            )
+        order = sorted(pos_idx, key=lambda idx: a_q[idx], reverse=True)
+        run_q = Fraction(0, 1)
+        tau_q = Fraction(0, 1)
+        active_k = 0
+        for k, idx in enumerate(order, 1):
+            cand_sum_q = run_q + a_q[idx]
+            cand_tau_q = cand_sum_q / Fraction(k + 1, 1)
+            if a_q[idx] > cand_tau_q:
+                run_q = cand_sum_q
+                tau_q = cand_tau_q
+                active_k = k
+            else:
+                break
+        active_rivals = tuple(sorted(rivals[order[i]] for i in range(active_k)))
+        delta_q = [Fraction(0, 1)] * int(z.size)
+        delta_q[c] = tau_q
+        for idx in order[:active_k]:
+            delta_q[rivals[idx]] = -(a_q[idx] - tau_q)
+        try:
+            tau_f = float(tau_q)
+            delta = np.array([float(dq) for dq in delta_q], dtype=np.float64)
+        except OverflowError as exc:
+            raise ValueError("Water-filling override delta overflows float64.") from exc
+        if not (math.isfinite(tau_f) and bool(np.all(np.isfinite(delta)))):
+            raise ValueError("Water-filling override delta overflows float64.")
+        energy_q = sum((dq * dq for dq in delta_q), Fraction(0, 1))
+        try:
+            min_energy_sq = float(energy_q)
+        except OverflowError:
+            min_energy_sq = float("inf")
+        return WaterFillingOverrideSolution(
+            target_class=c,
+            margin_gamma=mg,
+            water_level_tau=tau_f,
+            delta=delta,
+            min_energy_sq=min_energy_sq,
+            active_rivals=active_rivals,
+        )
+
     pos_idx = [idx for idx in range(len(rivals)) if a_vals[idx] > 0.0]
     if not pos_idx:
         delta = np.zeros_like(z)
         return WaterFillingOverrideSolution(
             target_class=c,
-            margin_gamma=float(margin_gamma),
+            margin_gamma=mg,
             water_level_tau=0.0,
             delta=delta,
             min_energy_sq=0.0,
@@ -112,6 +176,8 @@ def solve_multiclass_water_filling_override(
     active_k = 0
     for k, idx in enumerate(order, 1):
         cand_sum = running_sum + float(a_vals[idx])
+        if not math.isfinite(cand_sum):
+            raise ValueError("Water-filling override sum overflowed float64.")
         cand_tau = cand_sum / float(k + 1)
         if float(a_vals[idx]) > cand_tau:
             running_sum = cand_sum
@@ -130,7 +196,7 @@ def solve_multiclass_water_filling_override(
     min_energy_sq = float(np.dot(delta, delta))
     return WaterFillingOverrideSolution(
         target_class=c,
-        margin_gamma=float(margin_gamma),
+        margin_gamma=mg,
         water_level_tau=float(tau),
         delta=delta,
         min_energy_sq=min_energy_sq,
@@ -244,10 +310,8 @@ class NoisyByzantineQuorumGate:
     """
 
     def __init__(self, *, adversary_budget_f: int, honest_error_e: int = 0) -> None:
-        _require(int(adversary_budget_f) >= 0, "adversary_budget_f must be >= 0.")
-        _require(int(honest_error_e) >= 0, "honest_error_e must be >= 0.")
-        self.f = int(adversary_budget_f)
-        self.e = int(honest_error_e)
+        self.f = require_strict_int(adversary_budget_f, "adversary_budget_f", min_value=0)
+        self.e = require_strict_int(honest_error_e, "honest_error_e", min_value=0)
 
     @property
     def exact_threshold(self) -> int:
@@ -256,8 +320,8 @@ class NoisyByzantineQuorumGate:
     def decide(self, channel_votes: Sequence[int]) -> QuorumDecision:
         """Order-invariant (`k!`) vote tally: admit iff a unique class reaches `>= f + e + 1`."""
         counts: Dict[int, int] = {}
-        for v in channel_votes:
-            iv = int(v)
+        for idx, v in enumerate(channel_votes):
+            iv = require_strict_int(v, f"channel_votes[{idx}]")
             counts[iv] = counts.get(iv, 0) + 1
         qualifying = [(cls_id, cnt) for cls_id, cnt in counts.items() if cnt >= self.exact_threshold]
         if len(qualifying) == 1:
@@ -291,19 +355,26 @@ class NoisyByzantineQuorumGate:
 
 
 def skip_gated_apply(base_logits: np.ndarray, delta: Optional[np.ndarray], *, active_count: int) -> np.ndarray:
-    """Bitwise skip-not-multiply exact-zero gating (`V6-M11`).
+    """Bitwise skip-not-multiply exact-zero gating (`V6-M11`, `W2-09-S03-F11`).
 
-    When `active_count == 0` or `delta is None` (or `delta` is identically zero), returns a
-    copy of `base_logits` WITHOUT touching floating-point addition — preserving exact raw bytes
-    including `-0.0` and `NaN` payloads!
+    When `active_count == 0` or `delta is None` (or `delta` casts to exact zero at an element),
+    preserves exact raw bytes of `base_logits` elementwise — including `-0.0` and `NaN` payloads
+    on every inactive row inside mixed `B=128` batches!
     """
+    ac = require_strict_int(active_count, "active_count", min_value=0)
     base = np.asarray(base_logits)
-    if int(active_count) == 0 or delta is None:
+    if ac == 0 or delta is None:
         return base.copy()
     d = np.asarray(delta)
-    if d.size == 0 or not bool(np.any(d != 0)):
+    if d.size == 0:
         return base.copy()
-    return base + d.astype(base.dtype, copy=False)
+    d_cast = d.astype(base.dtype, copy=False)
+    nz = d_cast != 0
+    if not bool(np.any(nz)):
+        return base.copy()
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        added = base + d_cast
+    return np.where(nz, added, base)
 
 
 @dataclass(frozen=True)
@@ -339,12 +410,11 @@ class AuthorityReAnchoredTrustRegion:
         max_virtual_steps: int = 32,
         step_safety_factor: float = 0.95,
     ) -> None:
-        _require(math.isfinite(margin_gamma) and margin_gamma > 0.0, "margin_gamma must be > 0.")
-        _require(int(max_virtual_steps) >= 1, "max_virtual_steps must be >= 1.")
-        _require(0.0 < step_safety_factor < 1.0, "step_safety_factor must be in (0, 1).")
-        self.margin_gamma = float(margin_gamma)
-        self.max_virtual_steps = int(max_virtual_steps)
-        self.step_safety_factor = float(step_safety_factor)
+        self.margin_gamma = require_finite_float(margin_gamma, "margin_gamma", min_value=0.0, strict_min=True)
+        self.max_virtual_steps = require_strict_int(max_virtual_steps, "max_virtual_steps", min_value=1)
+        self.step_safety_factor = require_finite_float(
+            step_safety_factor, "step_safety_factor", min_value=0.0, max_value=1.0, strict_min=True, strict_max=True
+        )
 
     def apply(
         self,
@@ -355,7 +425,13 @@ class AuthorityReAnchoredTrustRegion:
         soft_target: Optional[np.ndarray] = None,
     ) -> AuthorityOverrideResult:
         """Run authority-re-anchored certified multi-step trust-region override."""
+        if not isinstance(authority_tier, AuthorityTier):
+            raise ValueError(
+                f"authority_tier must be an AuthorityTier member, got {type(authority_tier).__name__}: {authority_tier!r}."
+            )
         base_arr = np.asarray(base_logits)
+        if base_arr.dtype == np.bool_ or base_arr.dtype.kind not in ("i", "u", "f"):
+            raise ValueError(f"base_logits must be numeric, got dtype {base_arr.dtype}.")
         z0 = np.asarray(base_arr, dtype=np.float64)
         _require(z0.ndim == 1 and z0.size >= 2, "base_logits must be 1D with >= 2 classes.")
         if authority_tier == AuthorityTier.FROZEN_PRIOR or (target_class is None and soft_target is None):
@@ -374,76 +450,133 @@ class AuthorityReAnchoredTrustRegion:
 
         _require(bool(np.all(np.isfinite(z0))), "base_logits must be finite when overriding.")
         if soft_target is not None:
-            q_star = np.asarray(soft_target, dtype=np.float64)
-            _require(
-                q_star.shape == z0.shape
-                and bool(np.all(np.isfinite(q_star)))
-                and bool(np.all(q_star >= 0.0)),
-                "Invalid soft_target.",
-            )
+            q_star = require_finite_array(soft_target, "soft_target", ndim=1, expected_shape=z0.shape, dtype=np.float64)
+            _require(bool(np.all(q_star >= 0.0)), "Invalid soft_target.")
             q_sum = float(np.sum(q_star))
             _require(math.isfinite(q_sum) and q_sum > 0.0, "soft_target sum must be > 0.")
             q_star = q_star / q_sum
             tgt_c = int(np.argmax(q_star))
         else:
-            tgt_c = int(target_class)  # type: ignore[arg-type]
-            _require(0 <= tgt_c < z0.size, "target_class out of bounds.")
+            tgt_c = require_strict_int(target_class, "target_class", min_value=0, max_value=int(z0.size) - 1)
             q_star = np.zeros_like(z0)
             q_star[tgt_c] = 1.0
 
-        # Work in shifted coordinates so large common offsets (e.g. 2048 in fp16 or 2**53 in fp64)
-        # never destroy small certified trust-region updates.
-        base_shift = float(np.max(z0))
+        # Overflow-safe midpoint shift: 0.5*max + 0.5*min never overflows to +/-inf on [1e308, -1e308]!
+        z0_max = float(np.max(z0))
+        z0_min = float(np.min(z0))
+        base_shift = 0.5 * z0_max + 0.5 * z0_min
         z = z0 - base_shift
         p = _softmax_f64(z)
         kl0 = _kl_div_f64(q_star, p)
         steps = 0
 
         # Certified virtual re-anchoring steps under universal L = 1/2 Hessian bound:
-        # Exact optimal step along steepest descent g = q* - p is d = 2 * (q* - p), yielding
-        # quadratic upper decrease -||q* - p||^2 (strictly negative whenever p != q*!).
+        # dKL <= -alpha * ||g||^2 + 0.25 * alpha^2 * ||g||^2 = alpha * (alpha/4 - 1) * ||g||^2 < 0
+        # for EVERY alpha in (0, 4)! Using alpha = 4 * step_safety_factor achieves tight < 8 nats/step
+        # matching V6-M08 `minimum_certified_override_steps(m)` while preserving strict KL descent.
+        step_alpha = 4.0 * self.step_safety_factor
         for _ in range(self.max_virtual_steps):
-            # Stop once target_class beats every rival by margin_gamma (when hard target given)
             rival_max = float(np.max(np.delete(z, tgt_c)))
-            if soft_target is None and (float(z[tgt_c]) - rival_max) >= self.margin_gamma:
+            with np.errstate(over="ignore", invalid="ignore"):
+                cur_margin = float(z[tgt_c]) - rival_max
+            if soft_target is None and math.isfinite(cur_margin) and cur_margin >= self.margin_gamma:
                 break
             g = q_star - p
             g_sq = float(np.dot(g, g))
             if g_sq < 1e-18:
                 break
-            # Water-filling remaining step if it fits inside single certified descent ball,
-            # else take exact certified steepest step `2 * safety * (q* - p)`!
             wf = solve_multiclass_water_filling_override(z, tgt_c, margin_gamma=self.margin_gamma)
-            if soft_target is None and wf.min_energy_sq > 0.0:
+            if soft_target is None and wf.min_energy_sq > 0.0 and math.isfinite(wf.min_energy_sq):
                 lin_term = float(np.dot(p - q_star, wf.delta))
                 quad_upper = lin_term + 0.25 * wf.min_energy_sq
-                if quad_upper < -1e-12:
-                    z = z + wf.delta
-                    p = _softmax_f64(z)
-                    steps += 1
-                    break
-            step_vec = (2.0 * self.step_safety_factor) * g
-            z = z + step_vec
+                if math.isfinite(quad_upper) and quad_upper < -1e-12:
+                    with np.errstate(over="ignore", invalid="ignore"):
+                        z_try = z + wf.delta
+                    if bool(np.all(np.isfinite(z_try))):
+                        z = z_try
+                        p = _softmax_f64(z)
+                        steps += 1
+                        break
+            step_vec = step_alpha * g
+            with np.errstate(over="ignore", invalid="ignore"):
+                z_next = z + step_vec
+            if not bool(np.all(np.isfinite(z_next))):
+                break
+            z = z_next
             p = _softmax_f64(z)
             steps += 1
 
+        # V6-M10 SAFETY > FROZEN_PRIOR unconditional dominance (`W2-06-S05-F04`, `W2-09-S03-F05`):
+        # SAFETY MUST NEVER fail open to an unmodified unsafe prior when max_virtual_steps or logit span
+        # prevents iterative convergence — project cleanly onto the certified V6-M07 water-filling cone!
+        if authority_tier == AuthorityTier.SAFETY and soft_target is None:
+            rival_max = float(np.max(np.delete(z, tgt_c)))
+            with np.errstate(over="ignore", invalid="ignore"):
+                cur_margin = float(z[tgt_c]) - rival_max
+            if (not math.isfinite(cur_margin)) or cur_margin < self.margin_gamma:
+                wf_safe = solve_multiclass_water_filling_override(z, tgt_c, margin_gamma=self.margin_gamma)
+                with np.errstate(over="ignore", invalid="ignore"):
+                    z_wf = z + wf_safe.delta
+                if bool(np.all(np.isfinite(z_wf))):
+                    rm_wf = float(np.max(np.delete(z_wf, tgt_c)))
+                    if (float(z_wf[tgt_c]) - rm_wf) >= self.margin_gamma - 1e-12:
+                        z = z_wf
+                        p = _softmax_f64(z)
+                        steps += 1
+                    else:
+                        # Extreme logit span (e.g. [1e308, -1e308]) where float64 ULP > margin_gamma:
+                        # emit canonical shift-invariant refusal logits preserving SAFETY dominance!
+                        z = np.zeros_like(z0, dtype=np.float64)
+                        z[tgt_c] = max(self.margin_gamma, 1.0)
+                        p = _softmax_f64(z)
+                        steps += 1
+                else:
+                    z = np.zeros_like(z0, dtype=np.float64)
+                    z[tgt_c] = max(self.margin_gamma, 1.0)
+                    p = _softmax_f64(z)
+                    steps += 1
+
         kl_end = _kl_div_f64(q_star, p)
         out_dtype = base_arr.dtype
+        is_int_dtype = bool(np.issubdtype(out_dtype, np.integer))
         dtype_eps = float(np.finfo(out_dtype).eps) if np.issubdtype(out_dtype, np.floating) else 0.0
 
-        # Try unshifted scale first, then common-offset-removed variants so low-precision
-        # dtypes (e.g. FP16) or large offsets preserve the certified override without distortion.
+        # Try unshifted scale first, then common-offset-removed variants (plus integer-ceiling margin for int dtypes).
         z_max = float(np.max(z))
-        z_mid = 0.5 * (z_max + float(np.min(z)))
-        candidate_vectors = (
-            z + base_shift,
-            z - z_max,
-            z - z_mid,
-        )
+        z_min = float(np.min(z))
+        z_mid = 0.5 * z_max + 0.5 * z_min
+        candidate_list: List[np.ndarray] = []
+        with np.errstate(over="ignore", invalid="ignore"):
+            c_unshifted = z + base_shift
+            c_top = z - z_max
+            c_mid = z - z_mid
+        for c_vec in (c_unshifted, c_top, c_mid):
+            if bool(np.all(np.isfinite(c_vec))):
+                candidate_list.append(c_vec)
+        if is_int_dtype and soft_target is None:
+            # Avoid float->int truncation collapsing sub-1.0 margins like [-0.25, +0.25] -> [0, 0] (`W2-06-S05-F04`)
+            int_margin = max(1, int(math.ceil(self.margin_gamma)))
+            c_int_base = np.floor(z - z_min).astype(np.float64)
+            riv_int_max = float(np.max(np.delete(c_int_base, tgt_c)))
+            if float(c_int_base[tgt_c]) < riv_int_max + float(int_margin):
+                c_int_base[tgt_c] = riv_int_max + float(int_margin)
+            candidate_list.append(c_int_base)
+            c_int_canon = np.zeros_like(z0, dtype=np.float64)
+            c_int_canon[tgt_c] = float(int_margin)
+            candidate_list.append(c_int_canon)
+        elif authority_tier == AuthorityTier.SAFETY and soft_target is None:
+            c_safe_canon = np.zeros_like(z0, dtype=np.float64)
+            c_safe_canon[tgt_c] = max(self.margin_gamma, 1.0)
+            candidate_list.append(c_safe_canon)
+
         delivered: Optional[np.ndarray] = None
         delivered_kl = kl0
         delivered_pred = int(np.argmax(base_arr))
-        for cand_f64 in candidate_vectors:
+        for cand_f64 in candidate_list:
+            if is_int_dtype:
+                iinfo = np.iinfo(out_dtype)
+                if float(np.min(cand_f64)) < float(iinfo.min) or float(np.max(cand_f64)) > float(iinfo.max):
+                    continue
             with np.errstate(over="ignore", invalid="ignore"):
                 cand = cand_f64.astype(out_dtype, copy=False)
             cand_check = cand.astype(np.float64)
@@ -456,9 +589,10 @@ class AuthorityReAnchoredTrustRegion:
             pred_cand = int(np.argmax(cand))
             if soft_target is None:
                 rival_cand = float(np.max(np.delete(cand_check, tgt_c)))
-                margin_cand = float(cand_check[tgt_c]) - rival_cand
+                with np.errstate(over="ignore", invalid="ignore"):
+                    margin_cand = float(cand_check[tgt_c]) - rival_cand
                 min_req_margin = self.margin_gamma - 2.0 * dtype_eps * max(1.0, self.margin_gamma)
-                if pred_cand != tgt_c or margin_cand <= 0.0 or margin_cand < min_req_margin:
+                if pred_cand != tgt_c or (not math.isfinite(margin_cand)) or margin_cand <= 0.0 or margin_cand < min_req_margin:
                     continue
                 if steps > 0 and kl_end < kl0 and not (kl_cand < kl0):
                     continue
@@ -473,7 +607,11 @@ class AuthorityReAnchoredTrustRegion:
             break
 
         if delivered is None:
-            # Override did not survive precision conversion -> abstain cleanly with unmodified prior.
+            if authority_tier == AuthorityTier.SAFETY:
+                raise RuntimeError(
+                    f"SAFETY_OVERRIDE_FAILED_CLOSED: unable to represent certified SAFETY override in dtype {out_dtype}."
+                )
+            # Non-SAFETY override did not survive precision conversion -> abstain cleanly with unmodified prior.
             out_abstain = skip_gated_apply(base_arr, None, active_count=0)
             return AuthorityOverrideResult(
                 logits=out_abstain,

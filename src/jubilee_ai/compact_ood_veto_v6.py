@@ -15,10 +15,13 @@ from dataclasses import dataclass
 import hashlib
 import math
 import re
+import threading
 import unicodedata
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
+
+from ._guards import require_finite_array, require_finite_float, require_strict_int
 
 
 def _require(cond: bool, msg: str) -> None:
@@ -126,31 +129,35 @@ class CompactEllipsoidQuotientRouter:
         self._max_radius_sq = max_radius_sq
         self._max_tau = max_tau
         self._max_tangent_var = max_tangent_var
+        self._lock = threading.RLock()
 
     def enroll(self, profile: CompactEllipsoidProfile) -> bool:
-        if profile.skill_id in self._tombstones or profile.skill_id in self._profiles:
-            return False
-        # Optional V9-M31 / F6-B02 enrollment quota bounds preventing vacuum-cleaner ellipsoid capture!
-        if self._max_radius_sq is not None and profile.ellipsoid_radius_sq > self._max_radius_sq:
-            return False
-        if self._max_tau is not None and profile.admit_threshold_tau > self._max_tau:
-            return False
-        if self._max_tangent_var is not None and profile.max_tangent_variance > self._max_tangent_var:
-            return False
-        self._profiles[profile.skill_id] = profile
-        return True
+        with self._lock:
+            if profile.skill_id in self._tombstones or profile.skill_id in self._profiles:
+                return False
+            # Optional V9-M31 / F6-B02 enrollment quota bounds preventing vacuum-cleaner ellipsoid capture!
+            if self._max_radius_sq is not None and profile.ellipsoid_radius_sq > self._max_radius_sq:
+                return False
+            if self._max_tau is not None and profile.admit_threshold_tau > self._max_tau:
+                return False
+            if self._max_tangent_var is not None and profile.max_tangent_variance > self._max_tangent_var:
+                return False
+            self._profiles[profile.skill_id] = profile
+            return True
 
     def excise(self, skill_id: str) -> bool:
         sid = str(skill_id)
-        self._tombstones.add(sid)
-        return self._profiles.pop(sid, None) is not None
+        with self._lock:
+            self._tombstones.add(sid)
+            return self._profiles.pop(sid, None) is not None
 
     def route(self, x: np.ndarray, *, rel_ulp_pad: float = 1e-5) -> Tuple[Optional[str], float]:
         """Route `x` to the lowest-score certified skill, or `(None, inf)` OOD ABSTAIN."""
+        with self._lock:
+            snap = sorted(self._profiles.items(), key=lambda kv: kv[0])
         best_sid: Optional[str] = None
         best_hi = float("inf")
-        for sid in sorted(self._profiles.keys()):
-            prof = self._profiles[sid]
+        for sid, prof in snap:
             admitted, _lo, hi = prof.directed_interval_admit(x, rel_ulp_pad=rel_ulp_pad)
             if admitted and hi < best_hi:
                 best_hi = hi
@@ -158,10 +165,11 @@ class CompactEllipsoidQuotientRouter:
         return best_sid, best_hi
 
     def canonical_digest(self) -> str:
+        with self._lock:
+            snap = sorted(self._profiles.items(), key=lambda kv: kv[0])
         h = hashlib.sha256()
         h.update(b"compact_ood_v6|")
-        for sid in sorted(self._profiles.keys()):
-            p = self._profiles[sid]
+        for sid, p in snap:
             h.update(f"{sid}:{p.ellipsoid_radius_sq:.12g}:{p.admit_threshold_tau:.12g}|".encode("utf-8"))
             h.update(p.center.tobytes())
             h.update(p.basis_u.tobytes())
@@ -197,6 +205,7 @@ class CertifiedOuterRadiusBucketRouter:
         self._max_tau = max_tau
         self._max_tangent_var = max_tangent_var
         self._bucket_outer_radii = np.full(anc.shape[0], -1.0, dtype=np.float64)
+        self._lock = threading.RLock()
 
     @staticmethod
     def _safe_l2_vec(v: np.ndarray) -> float:
@@ -232,31 +241,33 @@ class CertifiedOuterRadiusBucketRouter:
         self._bucket_outer_radii[b_idx] = max_r
 
     def enroll(self, profile: CompactEllipsoidProfile) -> bool:
-        if profile.skill_id in self._tombstones or profile.skill_id in self._skill_to_bucket:
-            return False
-        if self._max_radius_sq is not None and profile.ellipsoid_radius_sq > self._max_radius_sq:
-            return False
-        if self._max_tau is not None and profile.admit_threshold_tau > self._max_tau:
-            return False
-        if self._max_tangent_var is not None and profile.max_tangent_variance > self._max_tangent_var:
-            return False
-        # Deterministic canonical assignment to nearest frozen anchor using overflow-safe norm (R3B-F03)
-        dists = self._safe_l2_rows(self._anchors - profile.center[None, :])
-        b_idx = int(np.argmin(dists))
-        self._buckets[b_idx][profile.skill_id] = profile
-        self._skill_to_bucket[profile.skill_id] = b_idx
-        self._recompute_bucket_radius(b_idx)
-        return True
+        with self._lock:
+            if profile.skill_id in self._tombstones or profile.skill_id in self._skill_to_bucket:
+                return False
+            if self._max_radius_sq is not None and profile.ellipsoid_radius_sq > self._max_radius_sq:
+                return False
+            if self._max_tau is not None and profile.admit_threshold_tau > self._max_tau:
+                return False
+            if self._max_tangent_var is not None and profile.max_tangent_variance > self._max_tangent_var:
+                return False
+            # Deterministic canonical assignment to nearest frozen anchor using overflow-safe norm (R3B-F03)
+            dists = self._safe_l2_rows(self._anchors - profile.center[None, :])
+            b_idx = int(np.argmin(dists))
+            self._buckets[b_idx][profile.skill_id] = profile
+            self._skill_to_bucket[profile.skill_id] = b_idx
+            self._recompute_bucket_radius(b_idx)
+            return True
 
     def excise(self, skill_id: str) -> bool:
         sid = str(skill_id)
-        self._tombstones.add(sid)
-        b_idx = self._skill_to_bucket.pop(sid, None)
-        if b_idx is None:
-            return False
-        self._buckets[b_idx].pop(sid, None)
-        self._recompute_bucket_radius(b_idx)
-        return True
+        with self._lock:
+            self._tombstones.add(sid)
+            b_idx = self._skill_to_bucket.pop(sid, None)
+            if b_idx is None:
+                return False
+            self._buckets[b_idx].pop(sid, None)
+            self._recompute_bucket_radius(b_idx)
+            return True
 
     def route(
         self, x: np.ndarray, *, rel_ulp_pad: float = 1e-5
@@ -265,12 +276,15 @@ class CertifiedOuterRadiusBucketRouter:
         xv = np.asarray(x, dtype=np.float64)
         _require(xv.ndim == 1 and xv.shape[0] == self._anchors.shape[1] and bool(np.all(np.isfinite(xv))), "Invalid x.")
         dists = self._safe_l2_rows(self._anchors - xv[None, :])
+        with self._lock:
+            radii_snap = self._bucket_outer_radii.copy()
+            buckets_snap = [sorted(b.items(), key=lambda kv: kv[0]) for b in self._buckets]
         best_sid: Optional[str] = None
         best_hi = float("inf")
         pruned = 0
         evaluated = 0
         for b_idx in range(self._anchors.shape[0]):
-            rad = float(self._bucket_outer_radii[b_idx])
+            rad = float(radii_snap[b_idx])
             if rad < 0.0:
                 pruned += 1
                 continue
@@ -281,21 +295,22 @@ class CertifiedOuterRadiusBucketRouter:
                 if math.isfinite(rad_ub) and dist_b > rad_ub:
                     pruned += 1
                     continue
-            for sid in sorted(self._buckets[b_idx].keys()):
+            for sid, prof in buckets_snap[b_idx]:
                 evaluated += 1
-                admitted, _lo, hi = self._buckets[b_idx][sid].directed_interval_admit(xv, rel_ulp_pad=rel_ulp_pad)
+                admitted, _lo, hi = prof.directed_interval_admit(xv, rel_ulp_pad=rel_ulp_pad)
                 if admitted and (hi < best_hi or (hi == best_hi and (best_sid is None or sid < best_sid))):
                     best_hi = hi
                     best_sid = sid
         return best_sid, best_hi, pruned, evaluated
 
     def canonical_digest(self) -> str:
+        with self._lock:
+            buckets_snap = [sorted(b.items(), key=lambda kv: kv[0]) for b in self._buckets]
         h = hashlib.sha256()
         h.update(b"certified_bucket_router_v9|")
-        for b_idx, bucket in enumerate(self._buckets):
+        for b_idx, bucket_items in enumerate(buckets_snap):
             h.update(f"b={b_idx}|".encode("utf-8"))
-            for sid in sorted(bucket.keys()):
-                p = bucket[sid]
+            for sid, p in bucket_items:
                 h.update(f"{sid}:{p.ellipsoid_radius_sq:.12g}:{p.admit_threshold_tau:.12g}|".encode("utf-8"))
                 h.update(p.center.tobytes())
         return h.hexdigest()
@@ -326,41 +341,60 @@ class DenseBandVetoRetriever:
         bm25_weight: float = 0.15,
         bm25_k1: float = 1.2,
     ) -> None:
-        _require(-1.0 <= dense_floor <= 1.0, "dense_floor must be in [-1, 1].")
-        _require(bm25_weight >= 0.0 and bm25_k1 > 0.0, "Invalid BM25 params.")
-        self.dense_floor = float(dense_floor)
-        self.bm25_weight = float(bm25_weight)
-        self.bm25_k1 = float(bm25_k1)
+        self.dense_floor = require_finite_float(dense_floor, "dense_floor", min_value=-1.0, max_value=1.0)
+        self.bm25_weight = require_finite_float(bm25_weight, "bm25_weight", min_value=0.0)
+        self.bm25_k1 = require_finite_float(bm25_k1, "bm25_k1", min_value=0.0, strict_min=True)
         self._docs: Dict[str, HybridDocument] = {}
         self._tombstones: Set[str] = set()
         self._epoch: int = 0
-        self._used_pins: Set[int] = set()
+        self._next_pin_id: int = 1
+        self._issued_pins: Dict[int, int] = {}
+        self._lock = threading.RLock()
+
+    @staticmethod
+    def _unit_normalize_overflow_safe(vec: np.ndarray, name: str) -> np.ndarray:
+        arr = require_finite_array(vec, name, ndim=1, non_empty=True, dtype=np.float64)
+        m = float(np.max(np.abs(arr)))
+        _require(math.isfinite(m) and m > 0.0, f"{name} must have positive norm.")
+        scaled = arr / m
+        nrm_s = float(np.linalg.norm(scaled))
+        _require(math.isfinite(nrm_s) and nrm_s > 0.0, f"{name} must have positive norm.")
+        if m <= 1e-12 and (m * nrm_s) <= 1e-12:
+            raise ValueError(f"{name} must have positive norm.")
+        return scaled / nrm_s
 
     def enroll_doc(self, doc_id: str, tokens: Sequence[str], embedding: np.ndarray) -> bool:
         did = str(doc_id)
-        if did in self._tombstones or did in self._docs:
-            return False
-        emb = np.asarray(embedding, dtype=np.float64)
-        _require(emb.ndim == 1 and emb.size > 0 and bool(np.all(np.isfinite(emb))), "Invalid embedding.")
-        norm = float(np.linalg.norm(emb))
-        _require(norm > 1e-12, "Embedding must have positive norm.")
-        self._docs[did] = HybridDocument(
-            doc_id=did,
-            tokens=tuple(str(t).lower() for t in tokens),
-            embedding=emb / norm,
-        )
-        self._epoch += 1
-        return True
+        unit_emb = self._unit_normalize_overflow_safe(embedding, "embedding")
+        doc_tokens = tuple(str(t).lower() for t in tokens)
+        with self._lock:
+            if did in self._tombstones or did in self._docs:
+                return False
+            self._docs[did] = HybridDocument(
+                doc_id=did,
+                tokens=doc_tokens,
+                embedding=unit_emb,
+            )
+            self._epoch += 1
+            self._issued_pins.clear()
+            return True
 
     def excise_doc(self, doc_id: str) -> bool:
         did = str(doc_id)
-        self._tombstones.add(did)
-        removed = self._docs.pop(did, None) is not None
-        self._epoch += 1
-        return removed
+        with self._lock:
+            self._tombstones.add(did)
+            removed = self._docs.pop(did, None) is not None
+            self._epoch += 1
+            self._issued_pins.clear()
+            return removed
 
     def mint_single_use_pin(self) -> int:
-        return int(self._epoch)
+        """Issue a unique single-use pin token bound to the current epoch (`W2-09-S03-F10`)."""
+        with self._lock:
+            pin_id = self._next_pin_id
+            self._next_pin_id += 1
+            self._issued_pins[pin_id] = self._epoch
+            return pin_id
 
     def retrieve(
         self,
@@ -373,25 +407,22 @@ class DenseBandVetoRetriever:
 
         Returns `(best_doc_id, score, vetoed_count)`. Rejects stale or reused pins (`V6-M24`).
         """
-        if pin_epoch is not None:
-            pe = int(pin_epoch)
-            if pe != self._epoch or pe in self._used_pins:
-                raise PermissionError(f"STALE_OR_REUSED_PIN: pin={pe}, current_epoch={self._epoch}.")
-            self._used_pins.add(pe)
-
-        q_emb = np.asarray(query_embedding, dtype=np.float64)
-        q_norm = float(np.linalg.norm(q_emb))
-        _require(q_norm > 1e-12, "Query embedding must have positive norm.")
-        q_unit = q_emb / q_norm
+        q_unit = self._unit_normalize_overflow_safe(query_embedding, "query_embedding")
         q_terms = sorted(set(str(t).lower() for t in query_tokens))
+        with self._lock:
+            if pin_epoch is not None:
+                pe = require_strict_int(pin_epoch, "pin_epoch")
+                bound_ep = self._issued_pins.pop(pe, None)
+                if bound_ep is None or bound_ep != self._epoch:
+                    raise PermissionError(f"STALE_OR_REUSED_PIN: pin={pe}, current_epoch={self._epoch}.")
+            docs_snap = sorted(self._docs.items(), key=lambda kv: kv[0])
 
         best_id: Optional[str] = None
         best_score = -float("inf")
         vetoed = 0
-        for did in sorted(self._docs.keys()):
-            doc = self._docs[did]
+        for did, doc in docs_snap:
             dense_cos = float(np.dot(q_unit, doc.embedding))
-            if dense_cos < self.dense_floor:
+            if (not math.isfinite(dense_cos)) or dense_cos < self.dense_floor:
                 vetoed += 1
                 continue
             # Strictly bounded saturated TF score in `[0, len(q_terms)]`
@@ -408,29 +439,69 @@ class DenseBandVetoRetriever:
         return best_id, float(best_score if best_id is not None else 0.0), vetoed
 
     def canonical_digest(self) -> str:
+        with self._lock:
+            docs_snap = sorted(self._docs.items(), key=lambda kv: kv[0])
         h = hashlib.sha256()
         h.update(f"dense_veto_v6|fl={self.dense_floor:.12g}|".encode("utf-8"))
-        for did in sorted(self._docs.keys()):
-            d = self._docs[did]
+        for did, d in docs_snap:
             h.update(f"{did}|{' '.join(d.tokens)}|".encode("utf-8"))
             h.update(d.embedding.tobytes())
         return h.hexdigest()
 
 
 _CONFUSABLE_MAP = str.maketrans({
-    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p", "\u0441": "c",
-    "\u0443": "y", "\u0445": "x", "\u0456": "i", "\u0455": "s", "\u0458": "j",
-    "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u03b5": "e",
+    # Cyrillic confusables (lower + upper + extended)
+    "\u0430": "a", "\u0410": "a", "\u0435": "e", "\u0415": "e", "\u043e": "o", "\u041e": "o",
+    "\u0440": "p", "\u0420": "p", "\u0441": "c", "\u0421": "c", "\u0443": "y", "\u0423": "y",
+    "\u0445": "x", "\u0425": "x", "\u0456": "i", "\u0406": "i", "\u0455": "s", "\u0405": "s",
+    "\u0458": "j", "\u0408": "j", "\u0442": "t", "\u0422": "t", "\u043a": "k", "\u041a": "k",
+    "\u043c": "m", "\u041c": "m", "\u043d": "h", "\u041d": "h", "\u0432": "b", "\u0412": "b",
+    "\u04bb": "h", "\u04ba": "h", "\u04c0": "l", "\u04cf": "l", "\u04af": "y", "\u04ae": "y",
+    "\u0433": "r", "\u0454": "e", "\u0457": "i", "\u04d5": "ae", "\u0501": "d", "\u051b": "q",
+    # Greek & Latin-extended confusables
+    "\u03b1": "a", "\u0391": "a", "\u03b2": "b", "\u0392": "b", "\u03b5": "e", "\u0395": "e",
+    "\u03b9": "i", "\u0399": "i", "\u03ba": "k", "\u039a": "k", "\u03bc": "m", "\u039c": "m",
+    "\u03bd": "v", "\u039d": "n", "\u03bf": "o", "\u039f": "o", "\u03c1": "p", "\u03a1": "p",
+    "\u03c4": "t", "\u03a4": "t", "\u03c5": "u", "\u03a5": "y", "\u03c7": "x", "\u03a7": "x",
+    "\u0396": "z", "\u0397": "h", "\u03f2": "c", "\u03f3": "j", "\u037e": ";", "\u1fef": "`",
+    "\u0131": "i", "\u0237": "j", "\u212a": "k", "\u00df": "ss",
+    # Explicit legacy zero-width & soft-hyphen
     "\u200b": "", "\u200c": "", "\u200d": "", "\ufeff": "", "\u00ad": "", "\u2060": "",
+    "\u034f": "", "\u061c": "", "\u115f": "", "\u1160": "", "\u17b4": "", "\u17b5": "",
+    "\u180e": "", "\u3164": "", "\uffa0": "",
 })
+
+_WORD_TOKEN_RE = re.compile(r"[0-9a-z]+")
+
+
+def _strip_invisible_and_combining(s: str) -> str:
+    """Strip Unicode Cf (Tags, BiDi, zero-width), Mn/Me/Mc (combining marks, CGJ, VS), variation selectors, and C0/C1 controls."""
+    out: List[str] = []
+    for ch in s:
+        cp = ord(ch)
+        if cp in (0x09, 0x0A, 0x0D, 0x20):
+            out.append(" ")
+            continue
+        if (0xFE00 <= cp <= 0xFE0F) or (0xE0100 <= cp <= 0xE01EF) or (0xE0000 <= cp <= 0xE007F):
+            continue
+        if (0xFDD0 <= cp <= 0xFDEF) or ((cp & 0xFFFF) in (0xFFFE, 0xFFFF)):
+            continue
+        cat = unicodedata.category(ch)
+        if cat in ("Cf", "Mn", "Me", "Mc", "Cc"):
+            continue
+        out.append(ch)
+    return "".join(out)
 
 
 def canonical_fold_text(text: str) -> str:
-    """Idempotent Unicode NFKC + confusable + zero-width fold quotient (`V6-M23`, R3B-F06)."""
+    """Idempotent Unicode NFKD + ignorable/combining strip + UTS #39 confusable fold quotient (`V6-M23`, `W2-06-S05-F07`)."""
     cur = str(text)
     for _ in range(4):
-        s = cur.translate(_CONFUSABLE_MAP)
-        s = unicodedata.normalize("NFKC", s).casefold().translate(_CONFUSABLE_MAP)
+        s = _strip_invisible_and_combining(cur)
+        s = s.translate(_CONFUSABLE_MAP)
+        s = unicodedata.normalize("NFKD", s)
+        s = _strip_invisible_and_combining(s)
+        s = s.casefold().translate(_CONFUSABLE_MAP)
         s = re.sub(r"\s+", " ", s).strip()
         if s == cur:
             return cur
@@ -448,11 +519,12 @@ class FoldedOverlappingWindowScanner:
     """
 
     def __init__(self, *, window_width: int = 8, max_span_len: int = 4, max_windows: int = 64) -> None:
-        _require(int(window_width) >= int(max_span_len) >= 1, "Require window_width >= max_span_len >= 1.")
-        _require(int(max_windows) >= 1, "max_windows must be >= 1.")
-        self.window_width = int(window_width)
-        self.max_span_len = int(max_span_len)
-        self.max_windows = int(max_windows)
+        w = require_strict_int(window_width, "window_width", min_value=1)
+        msl = require_strict_int(max_span_len, "max_span_len", min_value=1, max_value=w)
+        mw = require_strict_int(max_windows, "max_windows", min_value=1)
+        self.window_width = w
+        self.max_span_len = msl
+        self.max_windows = mw
 
     @property
     def max_complete_stride(self) -> int:
@@ -462,29 +534,59 @@ class FoldedOverlappingWindowScanner:
     def exact_token_budget(self) -> int:
         return (self.max_windows - 1) * self.max_complete_stride + self.window_width
 
-    def scan(self, raw_text: str, forbidden_phrases: Sequence[str]) -> Tuple[bool, str]:
-        """Return `(flagged, reason)` with fail-closed budget enforcement and folded matching."""
-        folded = canonical_fold_text(raw_text)
-        tokens = folded.split() if folded else []
-        if len(tokens) > self.exact_token_budget:
-            return True, f"FAIL_CLOSED_BUDGET_EXCEEDED:{len(tokens)}>{self.exact_token_budget}"
-        folded_phrases = [tuple(canonical_fold_text(p).split()) for p in forbidden_phrases if canonical_fold_text(p)]
-        if not tokens or not folded_phrases:
+    @staticmethod
+    def _scan_token_stream(
+        tokens: List[str],
+        phrases: List[Tuple[str, ...]],
+        window_width: int,
+        max_span_len: int,
+    ) -> Tuple[bool, str]:
+        if not tokens or not phrases:
             return False, "CLEAN"
-        stride = self.max_complete_stride
-        w = self.window_width
+        max_phr_len = max(len(p) for p in phrases)
+        # Adapt window/stride whenever any forbidden phrase exceeds configured max_span_len or window_width (`W2-06-S05-F07`, `W2-09-S03-F09`)
+        eff_w = max(window_width, max_phr_len)
+        eff_L = max(max_span_len, max_phr_len)
+        eff_stride = max(1, eff_w - eff_L + 1)
         n = len(tokens)
-        starts = list(range(0, max(1, n - w + 1), stride))
-        if starts[-1] + w < n:
-            starts.append(max(0, n - w))
+        starts = list(range(0, max(1, n - eff_w + 1), eff_stride))
+        if starts[-1] + eff_w < n:
+            starts.append(max(0, n - eff_w))
         for st in starts:
-            win = tokens[st : st + w]
-            for phr in folded_phrases:
+            win = tokens[st : st + eff_w]
+            for phr in phrases:
                 plen = len(phr)
                 if plen <= len(win):
                     for i in range(len(win) - plen + 1):
                         if tuple(win[i : i + plen]) == phr:
                             return True, f"MATCHED_FOLDED_SPAN:{' '.join(phr)}@win{st}"
+        return False, "CLEAN"
+
+    def scan(self, raw_text: str, forbidden_phrases: Sequence[str]) -> Tuple[bool, str]:
+        """Return `(flagged, reason)` with fail-closed budget enforcement and folded matching."""
+        folded = canonical_fold_text(raw_text)
+        ws_tokens = folded.split() if folded else []
+        word_tokens = _WORD_TOKEN_RE.findall(folded) if folded else []
+        eff_len = max(len(ws_tokens), len(word_tokens))
+        if eff_len > self.exact_token_budget:
+            return True, f"FAIL_CLOSED_BUDGET_EXCEEDED:{eff_len}>{self.exact_token_budget}"
+
+        ws_phrases = [tuple(canonical_fold_text(p).split()) for p in forbidden_phrases if canonical_fold_text(p)]
+        if ws_tokens and ws_phrases:
+            flagged, reason = self._scan_token_stream(ws_tokens, ws_phrases, self.window_width, self.max_span_len)
+            if flagged:
+                return True, reason
+
+        # Punctuation-stripped word-token pass defeats trailing/glued punctuation obfuscation (`W2-06-S05-F07`)
+        word_phrases = [
+            tuple(_WORD_TOKEN_RE.findall(canonical_fold_text(p)))
+            for p in forbidden_phrases
+            if _WORD_TOKEN_RE.findall(canonical_fold_text(p))
+        ]
+        if word_tokens and word_phrases:
+            flagged, reason = self._scan_token_stream(word_tokens, word_phrases, self.window_width, self.max_span_len)
+            if flagged:
+                return True, reason
         return False, "CLEAN"
 
 

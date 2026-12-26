@@ -826,7 +826,7 @@ def verify_dual_tree_deletion_proof(
     proof: Union[SpliceDualTreeProof, bytes],
     *,
     public_key: bytes,
-    expected_domain_tag: Optional[bytes] = None,
+    expected_domain_tag: Optional[bytes] = SPLICE_DUAL_TREE_DOMAIN_TAG,
     expected_config_digest: Optional[bytes] = None,
     expected_seq: Optional[int] = None,
     expected_old_live_root: Optional[bytes] = None,
@@ -940,9 +940,11 @@ def verify_dual_tree_deletion_proof(
 # Optional Freestanding C99 Native SPLICE Engine (`csrc/jubilee_splice.c`)
 # ---------------------------------------------------------------------------
 
+import atexit as _atexit
 import ctypes as _ctypes
 import os as _os
 from pathlib import Path as _Path
+import secrets as _secrets
 import shutil as _shutil
 import stat as _stat
 import subprocess as _subprocess
@@ -953,7 +955,19 @@ import numpy as _np
 
 _NATIVE_SPLICE_LOCK = _threading.Lock()
 _NATIVE_SPLICE_CACHE: dict[str, Optional[_ctypes.CDLL]] = {}
+_NATIVE_SPLICE_TEMPDIRS: list[str] = []
 _SPLICE_NONE_U32 = 0xFFFFFFFF
+
+
+def _cleanup_native_splice_tempdirs() -> None:
+    for td in list(_NATIVE_SPLICE_TEMPDIRS):
+        try:
+            _shutil.rmtree(td, ignore_errors=True)
+        except OSError:
+            pass
+
+
+_atexit.register(_cleanup_native_splice_tempdirs)
 
 
 def _is_reparse_or_symlink(path: _Path) -> bool:
@@ -997,30 +1011,8 @@ def _prepare_private_native_cache_dir(explicit_dir: Optional[_Path] = None) -> _
         _validate_private_native_dir(cand)
         return cand
 
-    if _os.name == "nt":
-        local_app = _os.environ.get("LOCALAPPDATA", "").strip()
-        base = (_Path(local_app) / "jubilee_ai" / "native_cache") if local_app else None
-    else:
-        xdg = _os.environ.get("XDG_CACHE_HOME", "").strip()
-        root_cache = _Path(xdg) if xdg else (_Path.home() / ".cache")
-        base = root_cache / "jubilee_ai" / "native_cache"
-
-    if base is not None:
-        try:
-            parent = base.parent
-            if not parent.exists() and not _is_reparse_or_symlink(parent):
-                parent.mkdir(parents=True, exist_ok=True)
-            if not _is_reparse_or_symlink(parent):
-                if not base.exists() and not _is_reparse_or_symlink(base):
-                    _os.mkdir(base, 0o700)
-                    if _os.name != "nt":
-                        _os.chmod(base, 0o700)
-                _validate_private_native_dir(base)
-                return base
-        except OSError:
-            pass
-
     fallback = _Path(_tempfile.mkdtemp(prefix="jubilee_ai_native_"))
+    _NATIVE_SPLICE_TEMPDIRS.append(str(fallback))
     if _os.name != "nt":
         _os.chmod(fallback, 0o700)
     _validate_private_native_dir(fallback)
@@ -1061,102 +1053,78 @@ def _verify_native_lib_digest(
         return False
 
 
-def _compile_and_verify_native_shared_lib(
-    c_src: _Path,
-    stem: str,
-    cc_candidates: Sequence[str],
-    extra_flag_sets: Sequence[Sequence[str]],
-    *,
-    cache_dir: Optional[_Path] = None,
-) -> Optional[_Path]:
-    """Atomically compile ``c_src`` into a private ``0o700`` cache dir and verify SHA-256 before load."""
-    suffix = ".dll" if _os.name == "nt" else ".so"
-    src_sha256 = sha256(c_src.read_bytes()).hexdigest()
-    src_short = src_sha256[:16]
-    out_dir = _prepare_private_native_cache_dir(cache_dir)
-    lib_path = out_dir / f"{stem}_{src_short}{suffix}"
-    digest_path = out_dir / f"{stem}_{src_short}{suffix}.sha256"
+def _load_verified_splice_cdll(lib_path: _Path, expected_size: int, expected_sha256: str) -> Optional[_ctypes.CDLL]:
+    """Load a freshly compiled SPLICE binary using the loom_v1 pinned-handle protocol (`W1-10-S07-F07`).
 
-    if _verify_native_lib_digest(lib_path, digest_path, src_sha256):
-        return lib_path
-
-    # If a pre-existing file failed verification (corrupt, tampered, or untrusted perms),
-    # isolate fresh compilation in a dedicated private directory when explicit_dir is None.
-    if (lib_path.exists() or _is_reparse_or_symlink(lib_path)) and cache_dir is None:
-        try:
-            if not _is_reparse_or_symlink(lib_path):
-                lib_path.unlink(missing_ok=True)
-            if not _is_reparse_or_symlink(digest_path):
-                digest_path.unlink(missing_ok=True)
-        except OSError:
-            out_dir = _Path(_tempfile.mkdtemp(prefix=f"{stem}_priv_"))
-            if _os.name != "nt":
-                _os.chmod(out_dir, 0o700)
-            _validate_private_native_dir(out_dir)
-            lib_path = out_dir / f"{stem}_{src_short}{suffix}"
-            digest_path = out_dir / f"{stem}_{src_short}{suffix}.sha256"
-
-    fd, tmp_name = _tempfile.mkstemp(prefix=f"{stem}_{src_short}_", suffix=suffix, dir=str(out_dir))
-    _os.close(fd)
-    tmp_path = _Path(tmp_name)
-    compiled = False
+    Rejects symlinks, NTFS reparse points/junctions, hardlinks (`st_nlink > 1`), and concurrent
+    modifications (holding `FILE_SHARE_READ` on Windows or `O_NOFOLLOW` fd on POSIX across `CDLL`).
+    """
+    path = lib_path.absolute()
     try:
-        for cc in cc_candidates:
-            for extra_flags in extra_flag_sets:
-                cmd = [cc, "-std=c99", "-O3", *extra_flags, "-shared"]
-                if _os.name != "nt":
-                    cmd.append("-fPIC")
-                cmd.extend([str(c_src), "-o", str(tmp_path)])
-                try:
-                    proc = _subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
-                except OSError:
-                    continue
-                if proc.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 0:
-                    compiled = True
-                    break
-            if compiled:
-                break
-
-        if not compiled:
-            tmp_path.unlink(missing_ok=True)
+        if path.resolve(strict=True) != path:
             return None
-
-        if _os.name != "nt":
-            _os.chmod(tmp_path, 0o600)
-        bin_sha256 = sha256(tmp_path.read_bytes()).hexdigest()
-
-        final_lib = lib_path
-        final_digest = digest_path
-        try:
-            _os.replace(str(tmp_path), str(final_lib))
-        except OSError:
-            final_lib = tmp_path
-            final_digest = out_dir / f"{tmp_path.name}.sha256"
-
-        dfd, dtmp_name = _tempfile.mkstemp(prefix=f"{stem}_{src_short}_", suffix=".sha256", dir=str(out_dir))
-        try:
-            _os.write(dfd, f"v1:{src_sha256}:{bin_sha256}\n".encode("utf-8"))
-        finally:
-            _os.close(dfd)
-        dtmp_path = _Path(dtmp_name)
-        if _os.name != "nt":
-            _os.chmod(dtmp_path, 0o600)
-        _os.replace(str(dtmp_path), str(final_digest))
-
-        if not _verify_native_lib_digest(final_lib, final_digest, src_sha256):
+        st = _os.lstat(str(path))
+        if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
             return None
-        return final_lib
+        if _os.name == "nt" and bool(getattr(st, "st_file_attributes", 0) & 0x0400):
+            return None
     except OSError:
-        tmp_path.unlink(missing_ok=True)
+        return None
+
+    if _os.name == "nt":
+        import _winapi
+        import msvcrt
+
+        try:
+            # FILE_SHARE_READ only: blocks concurrent write-race TOCTOU until LoadLibrary maps the image.
+            handle = _winapi.CreateFile(
+                str(path), _winapi.GENERIC_READ, 1, 0, _winapi.OPEN_EXISTING, 128, 0
+            )
+            with _os.fdopen(msvcrt.open_osfhandle(handle, _os.O_RDONLY | _os.O_BINARY), "rb") as stream:
+                fst = _os.fstat(stream.fileno())
+                if not _stat.S_ISREG(fst.st_mode) or fst.st_nlink > 1:
+                    return None
+                data = stream.read(expected_size + 1)
+                if len(data) != expected_size or not hmac.compare_digest(sha256(data).hexdigest(), expected_sha256):
+                    return None
+                return _ctypes.CDLL(str(path))
+        except OSError:
+            return None
+
+    flags = _os.O_RDONLY | getattr(_os, "O_NOFOLLOW", 0)
+    try:
+        fd = _os.open(str(path), flags)
+        try:
+            fst = _os.fstat(fd)
+            if not _stat.S_ISREG(fst.st_mode) or fst.st_nlink > 1:
+                return None
+            chunks: list[bytes] = []
+            remaining = expected_size + 1
+            while remaining > 0:
+                chunk = _os.read(fd, remaining)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            data = b"".join(chunks)
+            if len(data) != expected_size or not hmac.compare_digest(sha256(data).hexdigest(), expected_sha256):
+                return None
+            proc_fd = _Path(f"/proc/self/fd/{fd}")
+            target = str(proc_fd) if proc_fd.exists() else str(path)
+            return _ctypes.CDLL(target)
+        finally:
+            _os.close(fd)
+    except OSError:
         return None
 
 
 def load_native_splice_lib(compiler: Optional[str] = None) -> Optional[_ctypes.CDLL]:
-    """Optionally compile and cache freestanding C99 ``csrc/jubilee_splice.c``.
+    """Optionally compile and load freestanding C99 ``csrc/jubilee_splice.c`` in a private directory.
 
-    Produces 100% bit-identical roots and proof bytes to pure-Python ``splice_radix.py``
-    using a private per-user ``0o700`` cache and SHA-256 binary verification before ``CDLL``.
-    Returns ``None`` cleanly when no C99 compiler is found.
+    NEVER trusts unauthenticated pre-existing binaries or sibling ``.sha256`` sidecar files in
+    shared ``%TEMP%`` (`W1-10-S07-F07`). Compiles into a fresh private process-owned directory
+    and loads with strict ``resolve(strict=True)`` + ``FILE_SHARE_READ`` / ``O_NOFOLLOW`` SHA-256
+    pinning, failing closed to ``None`` (pure-Python ``splice_radix``) on any anomaly.
     """
     cache_key = compiler or "__auto__"
     with _NATIVE_SPLICE_LOCK:
@@ -1164,13 +1132,26 @@ def load_native_splice_lib(compiler: Optional[str] = None) -> Optional[_ctypes.C
             return _NATIVE_SPLICE_CACHE[cache_key]
 
         c_src = _Path(__file__).resolve().parent / "csrc" / "jubilee_splice.c"
-        if not c_src.is_file():
+        try:
+            if not c_src.is_file() or c_src.resolve(strict=True) != c_src.absolute():
+                _NATIVE_SPLICE_CACHE[cache_key] = None
+                return None
+            st_src = _os.lstat(str(c_src))
+            if _stat.S_ISLNK(st_src.st_mode) or not _stat.S_ISREG(st_src.st_mode):
+                _NATIVE_SPLICE_CACHE[cache_key] = None
+                return None
+            src_bytes = c_src.read_bytes()
+        except OSError:
             _NATIVE_SPLICE_CACHE[cache_key] = None
             return None
 
         cc_candidates: list[str] = []
         if compiler:
-            cc_candidates.append(compiler)
+            resolved_cc = _shutil.which(compiler)
+            if resolved_cc:
+                cc_candidates.append(resolved_cc)
+            elif _Path(compiler).is_file():
+                cc_candidates.append(compiler)
         else:
             for name in ("clang", "gcc", "cc"):
                 found = _shutil.which(name)
@@ -1188,18 +1169,54 @@ def load_native_splice_lib(compiler: Optional[str] = None) -> Optional[_ctypes.C
             _NATIVE_SPLICE_CACHE[cache_key] = None
             return None
 
-        lib_path = _compile_and_verify_native_shared_lib(
-            c_src,
-            "jubilee_splice",
-            cc_candidates,
-            (["-march=native", "-fopenmp"], ["-march=native"], []),
-        )
-        if lib_path is None:
+        suffix = ".dll" if _os.name == "nt" else ".so"
+        src_hash = sha256(src_bytes).hexdigest()[:16]
+        try:
+            priv_dir = _Path(_tempfile.mkdtemp(prefix="jubilee_splice_priv_")).resolve(strict=True)
+            _NATIVE_SPLICE_TEMPDIRS.append(str(priv_dir))
+            if _os.name != "nt":
+                _os.chmod(str(priv_dir), 0o700)
+        except OSError:
+            _NATIVE_SPLICE_CACHE[cache_key] = None
+            return None
+
+        lib_path = priv_dir / f"jubilee_splice_{src_hash}_{_secrets.token_hex(8)}{suffix}"
+        compiled = False
+        expected_size = 0
+        expected_sha = ""
+        for cc in cc_candidates:
+            for extra_flags in (["-march=native", "-fopenmp"], ["-march=native"], []):
+                cmd = [cc, "-std=c99", "-O3", *extra_flags, "-shared"]
+                if _os.name != "nt":
+                    cmd.append("-fPIC")
+                cmd.extend([str(c_src), "-o", str(lib_path)])
+                try:
+                    proc = _subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+                except OSError:
+                    continue
+                if proc.returncode == 0 and lib_path.is_file():
+                    try:
+                        bin_bytes = lib_path.read_bytes()
+                        if len(bin_bytes) > 0:
+                            expected_size = len(bin_bytes)
+                            expected_sha = sha256(bin_bytes).hexdigest()
+                            compiled = True
+                            break
+                    except OSError:
+                        continue
+            if compiled:
+                break
+
+        if not compiled:
+            _NATIVE_SPLICE_CACHE[cache_key] = None
+            return None
+
+        lib = _load_verified_splice_cdll(lib_path, expected_size, expected_sha)
+        if lib is None:
             _NATIVE_SPLICE_CACHE[cache_key] = None
             return None
 
         try:
-            lib = _ctypes.CDLL(str(lib_path))
             p = _ctypes.c_void_p
             u32 = _ctypes.c_uint32
             lib.splice_c_node_bytes.argtypes = []
@@ -1222,6 +1239,8 @@ def load_native_splice_lib(compiler: Optional[str] = None) -> Optional[_ctypes.C
             lib.splice_c_insert_one.restype = _ctypes.c_int
             lib.splice_c_delete_batch.argtypes = [p, p, p, u32, p, p]
             lib.splice_c_delete_batch.restype = _ctypes.c_int
+            lib.splice_c_compact.argtypes = [p, u32, p, u32, p, p]
+            lib.splice_c_compact.restype = _ctypes.c_int
             lib.splice_c_sha256.argtypes = [p, u32, p]
             lib.splice_c_sha256.restype = _ctypes.c_int
             lib.splice_c_tree_config.argtypes = [p, _ctypes.c_uint8, p]
@@ -1258,11 +1277,16 @@ class NativeSpliceTree:
             raise ValueError("capacity_nodes must be int >= 16")
         self._lib = lib
         self._node_bytes = int(lib.splice_c_node_bytes())
+        if self._node_bytes <= 0 or (self._node_bytes % 8) != 0:
+            raise RuntimeError(f"unexpected SpliceNode size: {self._node_bytes}")
+        self._initial_cap = capacity_nodes
         self._cap = capacity_nodes
-        self._arena = _np.empty(self._cap * self._node_bytes, dtype=_np.uint8)
+        self._arena = _np.zeros((self._cap * self._node_bytes) // 8, dtype=_np.uint64)
+        if (int(self._arena.ctypes.data) % 8) != 0:
+            raise RuntimeError("NativeSpliceTree arena is not 8-byte aligned")
         self._used = 0
         self._root = _SPLICE_NONE_U32
-        self._proof_buf = _np.empty(_MAX_PROOF_BYTES, dtype=_np.uint8)
+        self._lock = _threading.RLock()
 
     @classmethod
     def from_kv_arrays(
@@ -1306,37 +1330,82 @@ class NativeSpliceTree:
         if self._used + min_free <= self._cap:
             return
         new_cap = max(self._cap * 2, self._used + min_free + 64)
-        new_arena = _np.empty(new_cap * self._node_bytes, dtype=_np.uint8)
-        new_arena[: self._used * self._node_bytes] = self._arena[: self._used * self._node_bytes]
+        words_per_node = self._node_bytes // 8
+        new_arena = _np.zeros(new_cap * words_per_node, dtype=_np.uint64)
+        if (int(new_arena.ctypes.data) % 8) != 0:
+            raise RuntimeError("NativeSpliceTree grown arena is not 8-byte aligned")
+        new_arena[: self._used * words_per_node] = self._arena[: self._used * words_per_node]
+        self._arena.fill(0)
         self._arena = new_arena
         self._cap = new_cap
 
+    def _maybe_compact_locked(self) -> None:
+        """Reclaim zeroed dead arena slots under churn (`W2-09-S04-F04`)."""
+        words_per_node = self._node_bytes // 8
+        if self._root == _SPLICE_NONE_U32:
+            if self._used > 0:
+                self._arena.fill(0)
+                self._used = 0
+            target_cap = max(64, self._initial_cap)
+            if self._cap > max(256, 2 * target_cap):
+                self._arena = _np.zeros(target_cap * words_per_node, dtype=_np.uint64)
+                self._cap = target_cap
+            return
+        live_cnt = int(self._lib.splice_c_count(self._arena.ctypes.data, self._root))
+        if self._used <= max(64, 4 * live_cnt):
+            return
+        new_cap = max(64, 4 * live_cnt)
+        new_arena = _np.zeros(new_cap * words_per_node, dtype=_np.uint64)
+        if (int(new_arena.ctypes.data) % 8) != 0:
+            raise RuntimeError("NativeSpliceTree compacted arena is not 8-byte aligned")
+        new_used_c = _ctypes.c_uint32(0)
+        new_root_c = _ctypes.c_uint32(_SPLICE_NONE_U32)
+        rc = self._lib.splice_c_compact(
+            self._arena.ctypes.data,
+            self._root,
+            new_arena.ctypes.data,
+            new_cap,
+            _ctypes.byref(new_used_c),
+            _ctypes.byref(new_root_c),
+        )
+        if rc != 0:
+            raise RuntimeError(f"splice_c_compact failed with rc={rc}")
+        self._arena.fill(0)
+        self._arena = new_arena
+        self._cap = new_cap
+        self._used = int(new_used_c.value)
+        self._root = int(new_root_c.value)
+
     @property
     def count(self) -> int:
-        return int(self._lib.splice_c_count(self._arena.ctypes.data, self._root))
+        with self._lock:
+            return int(self._lib.splice_c_count(self._arena.ctypes.data, self._root))
 
     def root(self, cfg: bytes) -> bytes:
         cfg_b = _require_digest32(cfg, "cfg")
         out = _np.empty(32, dtype=_np.uint8)
-        rc = self._lib.splice_c_root(self._arena.ctypes.data, self._root, cfg_b, out.ctypes.data)
+        with self._lock:
+            rc = self._lib.splice_c_root(self._arena.ctypes.data, self._root, cfg_b, out.ctypes.data)
         if rc != 0:
             raise RuntimeError(f"splice_c_root failed with rc={rc}")
         return out.tobytes()
 
     def prove(self, key: Union[int, bytes]) -> bytes:
         kb = splice_key_bytes(key) if type(key) is int else _require_digest32(key, "key")
+        proof_buf = _np.empty(_MAX_PROOF_BYTES, dtype=_np.uint8)
         out_len = _ctypes.c_uint32(0)
-        rc = self._lib.splice_c_prove(
-            self._arena.ctypes.data,
-            self._root,
-            kb,
-            self._proof_buf.ctypes.data,
-            _MAX_PROOF_BYTES,
-            _ctypes.byref(out_len),
-        )
+        with self._lock:
+            rc = self._lib.splice_c_prove(
+                self._arena.ctypes.data,
+                self._root,
+                kb,
+                proof_buf.ctypes.data,
+                _MAX_PROOF_BYTES,
+                _ctypes.byref(out_len),
+            )
         if rc != 0:
             raise RuntimeError(f"splice_c_prove failed with rc={rc}")
-        return self._proof_buf[: int(out_len.value)].tobytes()
+        return proof_buf[: int(out_len.value)].tobytes()
 
     def verify(
         self,
@@ -1348,50 +1417,58 @@ class NativeSpliceTree:
         *,
         deleted_root: Optional[bytes] = None,
     ) -> bool:
-        cfg_b = _require_digest32(cfg, "cfg")
-        exp_b = _require_digest32(expected, "expected")
-        kb = splice_key_bytes(key) if type(key) is int else _require_digest32(key, "key")
-        vb = None if value is None else _require_digest32(value, "value")
-        db = None if deleted_root is None else _require_digest32(deleted_root, "deleted_root")
-        if type(proof) is not bytes or len(proof) > _MAX_PROOF_BYTES:
+        try:
+            cfg_b = _require_digest32(cfg, "cfg")
+            exp_b = _require_digest32(expected, "expected")
+            kb = splice_key_bytes(key) if type(key) is int else _require_digest32(key, "key")
+            vb = None if value is None else _require_digest32(value, "value")
+            db = None if deleted_root is None else _require_digest32(deleted_root, "deleted_root")
+        except (ValueError, TypeError, OverflowError):
+            return False
+        if type(proof) is not bytes:
             return False
         res = self._lib.splice_c_verify(cfg_b, exp_b, kb, vb, proof, len(proof), db)
         return res == 1
 
     def insert_one(self, key: Union[int, bytes], value: bytes) -> bool:
+        """Insert ``(key, value)`` if ``key`` is absent (insert-if-absent; returns ``False`` without overwriting if present)."""
         kb = splice_key_bytes(key) if type(key) is int else _require_digest32(key, "key")
         vb = _require_digest32(value, "value")
-        self._grow_if_needed(4)
-        used_c = _ctypes.c_uint32(self._used)
-        root_c = _ctypes.c_uint32(self._root)
-        rc = self._lib.splice_c_insert_one(
-            self._arena.ctypes.data,
-            _ctypes.byref(used_c),
-            self._cap,
-            _ctypes.byref(root_c),
-            kb,
-            vb,
-        )
-        if rc < 0:
-            raise RuntimeError(f"splice_c_insert_one failed with rc={rc}")
-        self._used = int(used_c.value)
-        self._root = int(root_c.value)
-        return rc == 1
+        with self._lock:
+            self._grow_if_needed(4)
+            used_c = _ctypes.c_uint32(self._used)
+            root_c = _ctypes.c_uint32(self._root)
+            rc = self._lib.splice_c_insert_one(
+                self._arena.ctypes.data,
+                _ctypes.byref(used_c),
+                self._cap,
+                _ctypes.byref(root_c),
+                kb,
+                vb,
+            )
+            if rc < 0:
+                raise RuntimeError(f"splice_c_insert_one failed with rc={rc}")
+            self._used = int(used_c.value)
+            self._root = int(root_c.value)
+            return rc == 1
 
     def delete_one(self, key: Union[int, bytes]) -> Optional[bytes]:
         kb = splice_key_bytes(key) if type(key) is int else _require_digest32(key, "key")
         out_val = _np.empty(32, dtype=_np.uint8)
-        root_c = _ctypes.c_uint32(self._root)
-        rc = self._lib.splice_c_delete_one(
-            self._arena.ctypes.data,
-            _ctypes.byref(root_c),
-            kb,
-            out_val.ctypes.data,
-        )
-        if rc < 0:
-            raise RuntimeError(f"splice_c_delete_one failed with rc={rc}")
-        self._root = int(root_c.value)
-        return out_val.tobytes() if rc == 1 else None
+        with self._lock:
+            root_c = _ctypes.c_uint32(self._root)
+            rc = self._lib.splice_c_delete_one(
+                self._arena.ctypes.data,
+                _ctypes.byref(root_c),
+                kb,
+                out_val.ctypes.data,
+            )
+            if rc < 0:
+                raise RuntimeError(f"splice_c_delete_one failed with rc={rc}")
+            self._root = int(root_c.value)
+            if rc == 1:
+                self._maybe_compact_locked()
+            return out_val.tobytes() if rc == 1 else None
 
     def delete_batch(self, keys32: _np.ndarray) -> int:
         k_arr = _np.ascontiguousarray(keys32, dtype=_np.uint8)
@@ -1401,20 +1478,24 @@ class NativeSpliceTree:
         if n == 0:
             return 0
         order = _np.empty(n, dtype=_np.uint32)
-        root_c = _ctypes.c_uint32(self._root)
-        del_c = _ctypes.c_uint64(0)
-        rc = self._lib.splice_c_delete_batch(
-            self._arena.ctypes.data,
-            _ctypes.byref(root_c),
-            k_arr.ctypes.data,
-            n,
-            order.ctypes.data,
-            _ctypes.byref(del_c),
-        )
-        if rc != 0:
-            raise RuntimeError(f"splice_c_delete_batch failed with rc={rc}")
-        self._root = int(root_c.value)
-        return int(del_c.value)
+        with self._lock:
+            root_c = _ctypes.c_uint32(self._root)
+            del_c = _ctypes.c_uint64(0)
+            rc = self._lib.splice_c_delete_batch(
+                self._arena.ctypes.data,
+                _ctypes.byref(root_c),
+                k_arr.ctypes.data,
+                n,
+                order.ctypes.data,
+                _ctypes.byref(del_c),
+            )
+            if rc != 0:
+                raise RuntimeError(f"splice_c_delete_batch failed with rc={rc}")
+            self._root = int(root_c.value)
+            deleted_n = int(del_c.value)
+            if deleted_n > 0:
+                self._maybe_compact_locked()
+            return deleted_n
 
 
 def build_dual_tree_deletion_proof_native(
@@ -1437,7 +1518,7 @@ def build_dual_tree_deletion_proof_native(
     kb = _require_digest32(key_bytes32, "key_bytes32")
     blk = _require_digest32(blocked_value, "blocked_value")
     if type(domain_tag) is not bytes or not (1 <= len(domain_tag) <= _MAX_DOMAIN_TAG_BYTES):
-        raise ValueError("domain_tag must be non-empty bytes within maximum domain tag length")
+        raise ValueError("domain_tag must be 1..128 bytes")
     if type(seed32) is not bytes or len(seed32) != 32:
         raise ValueError("seed32 must be 32 raw bytes")
     derived_pub = ed25519_public_key(seed32)
@@ -1450,81 +1531,89 @@ def build_dual_tree_deletion_proof_native(
 
     cfg_live = splice_tree_config(cfg_d, b"L")
     cfg_dead = splice_tree_config(cfg_d, b"D")
-    old_live_root = live_tree.root(cfg_live)
-    old_dead_root = dead_tree.root(cfg_dead)
+    first_lock, second_lock = (
+        (live_tree._lock, dead_tree._lock)
+        if id(live_tree) <= id(dead_tree)
+        else (dead_tree._lock, live_tree._lock)
+    )
+    with first_lock, second_lock:
+        old_live_root = live_tree.root(cfg_live)
+        old_dead_root = dead_tree.root(cfg_dead)
 
-    # Atomic fail-closed preflight: verify presence in live_tree and absence from dead_tree
-    # BEFORE mutating either native arena.
-    live_proof = live_tree.prove(kb)
-    if live_tree.verify(cfg_live, old_live_root, kb, None, live_proof):
-        raise ValueError("key_bytes32 is absent from live_tree")
-    dead_pre_proof = dead_tree.prove(kb)
-    if not dead_tree.verify(cfg_dead, old_dead_root, kb, None, dead_pre_proof):
-        raise ValueError("key_bytes32 is already tombstoned in dead_tree")
-
-    val_hash = live_tree.delete_one(kb)
-    if val_hash is None:
-        raise ValueError("key_bytes32 is absent from live_tree")
-    try:
-        if not dead_tree.insert_one(kb, blk):
+        # Atomic pre-validation BEFORE mutating either native arena:
+        live_proof = live_tree.prove(kb)
+        if len(live_proof) < 72 or live_proof[8:40] != kb:
+            raise ValueError("key_bytes32 is absent from live_tree")
+        dead_pre_proof = dead_tree.prove(kb)
+        if len(dead_pre_proof) >= 72 and dead_pre_proof[8:40] == kb:
             raise ValueError("key_bytes32 is already tombstoned in dead_tree")
-    except Exception:
-        live_tree.insert_one(kb, val_hash)
-        raise
 
-    new_live_root = live_tree.root(cfg_live)
-    new_dead_root = dead_tree.root(cfg_dead)
-    dead_proof = dead_tree.prove(kb)
-
-    header = _dual_tree_signing_header(
-        domain_tag=domain_tag,
-        config_digest=cfg_d,
-        seq=seq_i,
-        old_live_root=old_live_root,
-        new_live_root=new_live_root,
-        old_dead_root=old_dead_root,
-        new_dead_root=new_dead_root,
-        key_hash=kb,
-        value_hash=val_hash,
-    )
-    sig = ed25519_sign(seed32, header)
-    env = SpliceDualTreeProof(
-        domain_tag=domain_tag,
-        config_digest=cfg_d,
-        seq=seq_i,
-        old_live_root=old_live_root,
-        new_live_root=new_live_root,
-        old_dead_root=old_dead_root,
-        new_dead_root=new_dead_root,
-        key_hash=kb,
-        value_hash=val_hash,
-        live_proof=live_proof,
-        dead_proof=dead_proof,
-        signature=sig,
-    )
-    if not verify_dual_tree_deletion_proof(
-        env,
-        public_key=pub,
-        expected_domain_tag=domain_tag,
-        expected_config_digest=cfg_d,
-        expected_seq=seq_i,
-        expected_old_live_root=old_live_root,
-        expected_new_live_root=new_live_root,
-        expected_old_dead_root=old_dead_root,
-        expected_new_dead_root=new_dead_root,
-        expected_key_int=int.from_bytes(kb, "big"),
-        expected_value_hash=val_hash,
-        blocked_value=blk,
-    ):
-        raise ValueError("native SpliceDualTreeProof failed self-verification")
-    return env
+        val_hash = live_tree.delete_one(kb)
+        if val_hash is None:
+            raise ValueError("key_bytes32 is absent from live_tree")
+        inserted_dead = False
+        try:
+            inserted_dead = dead_tree.insert_one(kb, blk)
+            if not inserted_dead:
+                raise ValueError("key_bytes32 is already tombstoned in dead_tree")
+            new_live_root = live_tree.root(cfg_live)
+            new_dead_root = dead_tree.root(cfg_dead)
+            dead_proof = dead_tree.prove(kb)
+            header = _dual_tree_signing_header(
+                domain_tag=domain_tag,
+                config_digest=cfg_d,
+                seq=seq_i,
+                old_live_root=old_live_root,
+                new_live_root=new_live_root,
+                old_dead_root=old_dead_root,
+                new_dead_root=new_dead_root,
+                key_hash=kb,
+                value_hash=val_hash,
+            )
+            sig = ed25519_sign(seed32, header)
+            env = SpliceDualTreeProof(
+                domain_tag=domain_tag,
+                config_digest=cfg_d,
+                seq=seq_i,
+                old_live_root=old_live_root,
+                new_live_root=new_live_root,
+                old_dead_root=old_dead_root,
+                new_dead_root=new_dead_root,
+                key_hash=kb,
+                value_hash=val_hash,
+                live_proof=live_proof,
+                dead_proof=dead_proof,
+                signature=sig,
+            )
+            if not verify_dual_tree_deletion_proof(
+                env,
+                public_key=pub,
+                expected_domain_tag=domain_tag,
+                expected_config_digest=cfg_d,
+                expected_seq=seq_i,
+                expected_old_live_root=old_live_root,
+                expected_new_live_root=new_live_root,
+                expected_old_dead_root=old_dead_root,
+                expected_new_dead_root=new_dead_root,
+                expected_key_int=int.from_bytes(kb, "big"),
+                expected_value_hash=val_hash,
+                blocked_value=blk,
+            ):
+                raise ValueError("native SpliceDualTreeProof failed self-verification")
+            return env
+        except BaseException:
+            # Atomic dual-tree rollback: undo BOTH dead_tree insertion and live_tree deletion (W1-10-S01-F03)
+            if inserted_dead:
+                dead_tree.delete_one(kb)
+            live_tree.insert_one(kb, val_hash)
+            raise
 
 
 def verify_dual_tree_deletion_proof_native(
     proof: Union[SpliceDualTreeProof, bytes],
     *,
     public_key: bytes,
-    expected_domain_tag: Optional[bytes] = None,
+    expected_domain_tag: Optional[bytes] = SPLICE_DUAL_TREE_DOMAIN_TAG,
     expected_config_digest: Optional[bytes] = None,
     expected_seq: Optional[int] = None,
     expected_old_live_root: Optional[bytes] = None,

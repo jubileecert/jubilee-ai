@@ -16,7 +16,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Dict, List, Tuple
+from enum import Enum
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -69,6 +70,10 @@ def lattice(word: int, f: int) -> int:
 def rne(z: int, f: int, all_negative_zero: bool = False) -> int:
     """Single exact IEEE-754 Round-to-Nearest-Even from least-subnormal integer lattice."""
     _format(f)
+    if type(z) is not int:
+        raise ValueError(f"z must be a strict int, got {type(z).__name__}")
+    if type(all_negative_zero) is not bool:
+        raise ValueError(f"all_negative_zero must be a literal bool, got {type(all_negative_zero).__name__}")
     a = abs(z)
     shift = min(253, max(0, a.bit_length() - 1 - f))
     q, rem = divmod(a, 1 << shift)
@@ -81,6 +86,10 @@ def rne(z: int, f: int, all_negative_zero: bool = False) -> int:
 
 
 def exact_window_cert(center: int, radius: int, f: int) -> bool:
+    if type(center) is not int:
+        raise ValueError(f"center must be a strict int, got {type(center).__name__}")
+    if type(radius) is not int:
+        raise ValueError(f"radius must be a strict int, got {type(radius).__name__}")
     if radius < 0:
         raise ValueError("negative radius")
     return rne(center - radius, f) == rne(center + radius, f)
@@ -405,6 +414,8 @@ def exact_block_bill_bytes(
 
 def _snapshot_strict_fp32_leaf(raw: Any, context: str) -> np.ndarray:
     """Validate strict binary32 leaf WITHOUT silent narrowing and return an owned C-contiguous copy (`W06-A39-R2-F01`)."""
+    if isinstance(raw, np.ma.MaskedArray):
+        raise ValueError(f"{context} forbids MaskedArray inputs.")
     if isinstance(raw, np.ndarray):
         if raw.dtype != np.float32:
             raise ValueError(f"{context} requires strict float32 leaves (got {raw.dtype}; silent narrowing forbidden).")
@@ -444,6 +455,8 @@ def mw_e5_reduce_np(
         raise ValueError("lanes must be 1 or 2")
     if type(constant_bandwidth) is not bool:
         raise ValueError("constant_bandwidth must be a literal bool")
+    if isinstance(shards, np.ma.MaskedArray):
+        raise ValueError("mw_e5_reduce_np forbids MaskedArray inputs.")
     if isinstance(shards, np.ndarray):
         if shards.dtype != np.float32 or shards.ndim < 2:
             raise ValueError("mw_e5_reduce_np expects float32 array of shape [K, ...]")
@@ -668,7 +681,35 @@ def mw_e5_reduce_torch(
         raise ValueError("lanes must be 1 or 2")
     if type(constant_bandwidth) is not bool:
         raise ValueError("constant_bandwidth must be a literal bool")
-    x = torch.stack(list(shards), dim=0) if not isinstance(shards, torch.Tensor) else shards
+    if isinstance(shards, torch.Tensor):
+        x = shards
+    else:
+        if isinstance(shards, (str, bytes, bytearray, memoryview)):
+            raise ValueError("mw_e5_reduce_torch expects a tensor or sequence of float32 tensors.")
+        snaps: list[Any] = []
+        exp_shape: Any = None
+        exp_dev: Any = None
+        for idx_s, s in enumerate(shards):
+            if len(snaps) >= KMAX:
+                raise ValueError(f"MW-E5 requires 1 <= K <= {KMAX}, got >{KMAX} leaves")
+            if not isinstance(s, torch.Tensor) or s.dtype != torch.float32:
+                got_t = getattr(s, "dtype", type(s).__name__)
+                raise ValueError(
+                    f"mw_e5_reduce_torch requires strict torch.float32 leaf tensors (leaf {idx_s} got {got_t}; "
+                    f"mixed-dtype promotion forbidden)."
+                )
+            if exp_shape is None:
+                exp_shape = tuple(s.shape)
+                exp_dev = s.device
+            elif tuple(s.shape) != exp_shape:
+                raise ValueError(f"mw_e5_reduce_torch leaf {idx_s} shape {tuple(s.shape)} != {exp_shape}")
+            elif s.device != exp_dev:
+                raise ValueError(f"mw_e5_reduce_torch leaf {idx_s} device {s.device} != {exp_dev}")
+            # Clone each leaf immediately to prevent recycled-buffer generator aliasing.
+            snaps.append(s.detach().clone().contiguous())
+        if not snaps:
+            raise ValueError(f"MW-E5 requires 1 <= K <= {KMAX}, got K=0")
+        x = torch.stack(snaps, dim=0)
     if x.dtype != torch.float32 or x.ndim < 2:
         raise ValueError("mw_e5_reduce_torch expects float32 tensor of shape [K, ...]")
     k = int(x.shape[0])
@@ -1004,11 +1045,13 @@ def mw_e5_single_int64_frontier_reduce(
     def _reject_bools_deep(obj: Any) -> None:
         if isinstance(obj, (str, bytes, bytearray, memoryview)):
             raise ValueError(f"Shards must be numeric, not {type(obj).__name__}.")
-        if isinstance(obj, (bool, np.bool_)):
-            raise ValueError("Shards must be numeric, not boolean.")
+        if isinstance(obj, np.ma.MaskedArray):
+            raise ValueError("Shards must not be a MaskedArray.")
+        if isinstance(obj, (bool, np.bool_, Enum)):
+            raise ValueError(f"Shards must be numeric, not {type(obj).__name__}.")
         if isinstance(obj, np.ndarray):
-            if obj.dtype == np.bool_:
-                raise ValueError("Shards must be numeric, not boolean.")
+            if obj.dtype == np.bool_ or obj.dtype.kind not in ("f", "i", "u", "O"):
+                raise ValueError(f"Shards must have real numeric dtype, got {obj.dtype}.")
             if obj.dtype == object:
                 for it in obj.flat:
                     _reject_bools_deep(it)
@@ -1019,8 +1062,8 @@ def mw_e5_single_int64_frontier_reduce(
 
     _reject_bools_deep(shards)
     raw_arr = np.asarray(shards)
-    if raw_arr.dtype == np.bool_:
-        raise ValueError("Shards must be numeric, not boolean.")
+    if raw_arr.dtype == np.bool_ or raw_arr.dtype.kind not in ("f", "i", "u"):
+        raise ValueError(f"Shards must have real numeric dtype (float/int/uint), got {raw_arr.dtype}.")
     arr = np.asarray(raw_arr, dtype=np.float64)
     if arr.ndim < 2 or arr.shape[0] < 2 or arr.shape[0] > 65536:
         raise ValueError(f"Expected shards shape (world, ...) with 2 <= world <= 65536, got {arr.shape}.")

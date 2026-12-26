@@ -11,15 +11,17 @@ Pure-NumPy, zero-assert (`python -O -B` safe) runtime corresponding to:
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from fractions import Fraction
 import hashlib
 import math
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+import threading
+from typing import Deque, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
-from ._guards import require_finite_float, require_strict_int
+from ._guards import require_finite_array, require_finite_float, require_strict_int, require_utf8_str
 
 
 def _require(cond: bool, msg: str) -> None:
@@ -203,19 +205,48 @@ class ContinuousDelayedCBFShield:
         self.tank_capacity = require_finite_float(tank_capacity, "tank_capacity", min_value=0.0)
         self.tank_energy: float = float(self.tank_capacity)
         self._last_frame_epoch: int = -1
+        self._lock = threading.RLock()
+        k_delay = max(1, int(math.ceil(self.delay_tau_max / self.dt))) if self.delay_tau_max > 0.0 else 0
+        self._inflight_cmds: Deque[Fraction] = deque(maxlen=max(1, k_delay))
+        self._inflight_len: int = k_delay
 
     def record_impact_reset(self, impact_energy_debit: float) -> float:
         """Coupled multi-DoF hybrid impact debit (`V6-M36`): strictly monotonic non-refundable tank."""
         debit_f = require_finite_float(impact_energy_debit, "impact_energy_debit")
         debit_exact = max(Fraction(0), Fraction(debit_f))
-        tank_exact = Fraction(require_finite_float(self.tank_energy, "tank_energy", min_value=0.0))
-        rem_exact = max(Fraction(0), tank_exact - debit_exact)
-        self.tank_energy = max(0.0, _fraction_to_float_down(rem_exact))
-        return self.tank_energy
+        with self._lock:
+            tank_exact = Fraction(require_finite_float(self.tank_energy, "tank_energy", min_value=0.0))
+            rem_exact = max(Fraction(0), tank_exact - debit_exact)
+            self.tank_energy = max(0.0, _fraction_to_float_down(rem_exact))
+            return self.tank_energy
 
     def on_skill_excise(self) -> float:
         """Non-refundable passivity invariant (`M49 x M14` + `V6-M36`): skill deletion NEVER refunds tank!"""
-        return self.tank_energy
+        with self._lock:
+            return self.tank_energy
+
+    @staticmethod
+    def _two_stage_delayed_peak(
+        fq: Fraction,
+        fv: Fraction,
+        a_inflight: Fraction,
+        ftau: Fraction,
+        a_cand: Fraction,
+        fdt: Fraction,
+        fa_net: Fraction,
+    ) -> Fraction:
+        """Exact two-stage peak over in-flight [0, tau] at a_inflight, then [tau, tau+dt] at a_cand, then braking -fa_net."""
+        if ftau <= 0:
+            return _exact_signed_peak_fraction(fq, fv, a_cand, fdt, fa_net)
+        q1 = fq + fv * ftau + Fraction(1, 2) * a_inflight * ftau * ftau
+        v1 = fv + a_inflight * ftau
+        peak1 = fq if fq >= q1 else q1
+        if a_inflight < 0 and fv > 0 and v1 < 0:
+            ip1 = fq - (fv * fv) / (2 * a_inflight)
+            if ip1 > peak1:
+                peak1 = ip1
+        peak2 = _exact_signed_peak_fraction(q1, v1, a_cand, fdt, fa_net)
+        return peak1 if peak1 >= peak2 else peak2
 
     def _select_backup_command(
         self,
@@ -223,18 +254,20 @@ class ContinuousDelayedCBFShield:
         fv: Fraction,
         fh: Fraction,
         fdt: Fraction,
-        ft_h: Fraction,
+        ftau: Fraction,
         fd: Fraction,
         fa_b: Fraction,
         fa_net: Fraction,
         ftank: Fraction,
+        a_inf_pos: Fraction,
+        a_inf_neg: Fraction,
     ) -> Tuple[float, Fraction, Fraction, Fraction]:
-        """Select a feasible held backup command satisfying two-wall safety and tank passivity."""
+        """Select a feasible held backup command satisfying two-wall delayed safety and tank passivity."""
         ab_float = self.brake_decel_a_b
 
-        def _backup_margins(fu: Fraction, horizon: Fraction) -> Tuple[Fraction, Fraction]:
-            mp = fh - _exact_signed_peak_fraction(fq, fv, fu + fd, horizon, fa_net)
-            mn = fh - _exact_signed_peak_fraction(-fq, -fv, -fu + fd, horizon, fa_net)
+        def _backup_margins(fu: Fraction, tau_stage: Fraction) -> Tuple[Fraction, Fraction]:
+            mp = fh - self._two_stage_delayed_peak(fq, fv, a_inf_pos, tau_stage, fu + fd, fdt, fa_net)
+            mn = fh - self._two_stage_delayed_peak(-fq, -fv, a_inf_neg, tau_stage, -fu + fd, fdt, fa_net)
             return mp, mn
 
         def _to_clamped_float(fu: Fraction) -> float:
@@ -287,22 +320,22 @@ class ContinuousDelayedCBFShield:
                     hi = mid
             u_tank_hi = lo
 
-        horizons = (ft_h, fdt) if ft_h != fdt else (ft_h,)
-        for horizon in horizons:
+        tau_stages = (ftau, Fraction(0)) if ftau > 0 else (Fraction(0),)
+        for tau_stage in tau_stages:
             for cand in candidates:
                 u_fl = _to_clamped_float(cand)
                 fu = Fraction(u_fl)
                 work = _worst_case_positive_work_fraction(fv, fu, fdt, fd)
                 if work <= ftank:
-                    mp, mn = _backup_margins(fu, horizon)
+                    mp, mn = _backup_margins(fu, tau_stage)
                     if mp >= 0 and mn >= 0:
-                        mp_f, mn_f = _backup_margins(fu, ft_h)
+                        mp_f, mn_f = _backup_margins(fu, ftau)
                         return u_fl, mp_f, mn_f, work
 
             # Bisection for exact feasible two-wall interval [u_safe_lo, u_safe_hi] within [u_tank_lo, u_tank_hi]
             # m_pos(u) is non-increasing in u; m_neg(u) is non-decreasing in u.
-            mp_lo, mn_lo = _backup_margins(u_tank_lo, horizon)
-            mp_hi, mn_hi = _backup_margins(u_tank_hi, horizon)
+            mp_lo, mn_lo = _backup_margins(u_tank_lo, tau_stage)
+            mp_hi, mn_hi = _backup_margins(u_tank_hi, tau_stage)
             if mp_lo >= 0 and mn_hi >= 0:
                 if mn_lo >= 0:
                     safe_lo = u_tank_lo
@@ -310,7 +343,7 @@ class ContinuousDelayedCBFShield:
                     lo, hi = u_tank_lo, u_tank_hi
                     for _ in range(64):
                         mid = (lo + hi) / 2
-                        if _backup_margins(mid, horizon)[1] >= 0:
+                        if _backup_margins(mid, tau_stage)[1] >= 0:
                             hi = mid
                         else:
                             lo = mid
@@ -321,7 +354,7 @@ class ContinuousDelayedCBFShield:
                     lo, hi = u_tank_lo, u_tank_hi
                     for _ in range(64):
                         mid = (lo + hi) / 2
-                        if _backup_margins(mid, horizon)[0] >= 0:
+                        if _backup_margins(mid, tau_stage)[0] >= 0:
                             lo = mid
                         else:
                             hi = mid
@@ -333,9 +366,9 @@ class ContinuousDelayedCBFShield:
                         fu = Fraction(u_fl)
                         work = _worst_case_positive_work_fraction(fv, fu, fdt, fd)
                         if work <= ftank:
-                            mp, mn = _backup_margins(fu, horizon)
+                            mp, mn = _backup_margins(fu, tau_stage)
                             if mp >= 0 and mn >= 0:
-                                mp_f, mn_f = _backup_margins(fu, ft_h)
+                                mp_f, mn_f = _backup_margins(fu, ftau)
                                 return u_fl, mp_f, mn_f, work
 
         # Fallback for already-unrecoverable exterior states: maximize min(m_pos, m_neg) within tank budget
@@ -348,14 +381,14 @@ class ContinuousDelayedCBFShield:
             work = _worst_case_positive_work_fraction(fv, fu, fdt, fd)
             if work > ftank:
                 continue
-            mp_f, mn_f = _backup_margins(fu, ft_h)
+            mp_f, mn_f = _backup_margins(fu, ftau)
             mm = mp_f if mp_f <= mn_f else mn_f
             if best_min_margin is None or mm > best_min_margin:
                 best_min_margin = mm
                 best_choice = (u_fl, mp_f, mn_f, work)
         if best_choice is not None:
             return best_choice
-        mp_0, mn_0 = _backup_margins(Fraction(0), ft_h)
+        mp_0, mn_0 = _backup_margins(Fraction(0), ftau)
         return 0.0, mp_0, mn_0, Fraction(0)
 
     def filter_command(
@@ -366,101 +399,159 @@ class ContinuousDelayedCBFShield:
         *,
         frame_epoch: int,
     ) -> ShieldStepOutput:
-        """Accept nominal command iff continuous-time delayed invariance holds and frame is fresh."""
-        # Validate all observations, command, and epoch BEFORE mutating latch or tank state!
+        """Accept nominal command iff continuous-time delayed invariance holds (including in-flight commands) and frame is fresh."""
+        # Validate all observations, command, and epoch BEFORE acquiring lock / mutating latch or tank state!
         q_f = require_finite_float(position_q, "position_q")
         v_f = require_finite_float(velocity_v, "velocity_v")
         u_nom_f = require_finite_float(nominal_accel, "nominal_accel")
         ep_i = require_strict_int(frame_epoch, "frame_epoch")
-        ftank = Fraction(require_finite_float(self.tank_energy, "tank_energy", min_value=0.0))
 
-        # Q20 stale-frame fail-closed latch (`V6-M32`)
-        stale = ep_i <= self._last_frame_epoch
-        if not stale:
-            self._last_frame_epoch = ep_i
+        with self._lock:
+            ftank = Fraction(require_finite_float(self.tank_energy, "tank_energy", min_value=0.0))
 
-        u_cand = max(-self.max_accel_u, min(self.max_accel_u, u_nom_f))
-        fq, fv, fh = Fraction(q_f), Fraction(v_f), Fraction(self.wall_h)
-        fdt, ftau, fd = Fraction(self.dt), Fraction(self.delay_tau_max), Fraction(self.disturbance_d)
-        fa_b = Fraction(self.brake_decel_a_b)
-        fa_net = fa_b - fd
-        ft_h = fdt + ftau
-        fu_cand = Fraction(u_cand)
+            # Q20 stale-frame fail-closed latch (`V6-M32`)
+            stale = ep_i <= self._last_frame_epoch
+            if not stale:
+                self._last_frame_epoch = ep_i
 
-        # Exact one-step forward worst-case margins if we execute u_cand over dt + delay_tau_max
-        aw_pos = max(Fraction(0), fu_cand + fd)
-        aw_neg = max(Fraction(0), -fu_cand + fd)
-        m_pos_nom = fh - _exact_signed_peak_fraction(fq, fv, aw_pos, ft_h, fa_net)
-        m_neg_nom = fh - _exact_signed_peak_fraction(-fq, -fv, aw_neg, ft_h, fa_net)
+            u_cand = max(-self.max_accel_u, min(self.max_accel_u, u_nom_f))
+            fq, fv, fh = Fraction(q_f), Fraction(v_f), Fraction(self.wall_h)
+            fdt, ftau, fd = Fraction(self.dt), Fraction(self.delay_tau_max), Fraction(self.disturbance_d)
+            fa_b = Fraction(self.brake_decel_a_b)
+            fa_net = fa_b - fd
+            fu_cand = Fraction(u_cand)
+            fu_max = Fraction(self.max_accel_u)
 
-        # Exact integrated worst-case positive work over [0, dt] (zero slack!)
-        work_nom = _worst_case_positive_work_fraction(fv, fu_cand, fdt, fd)
-        tank_ok = work_nom <= ftank
+            # Worst-case in-flight acceleration over [0, delay_tau_max] accounting for delayed prior commands (`W2-09-S06-F01`)
+            if self._inflight_len > 0:
+                max_inf_pos = max([fu_max] + list(self._inflight_cmds))
+                max_inf_neg = max([fu_max] + [-c for c in self._inflight_cmds])
+            else:
+                max_inf_pos = fu_max
+                max_inf_neg = fu_max
+            a_inf_pos = max_inf_pos + fd
+            a_inf_neg = max_inf_neg + fd
 
-        if (not stale) and (abs(fq) <= fh) and (m_pos_nom >= 0) and (m_neg_nom >= 0) and tank_ok:
-            rem_exact = max(Fraction(0), ftank - work_nom)
+            # Two-stage delayed safety check: [0, tau] under in-flight worst case, [tau, tau+dt] under u_cand, then brake -fa_net
+            m_pos_nom = fh - self._two_stage_delayed_peak(fq, fv, a_inf_pos, ftau, fu_cand + fd, fdt, fa_net)
+            m_neg_nom = fh - self._two_stage_delayed_peak(-fq, -fv, a_inf_neg, ftau, -fu_cand + fd, fdt, fa_net)
+
+            # Exact integrated worst-case positive work over [0, dt] (zero slack!)
+            work_nom = _worst_case_positive_work_fraction(fv, fu_cand, fdt, fd)
+            tank_ok = work_nom <= ftank
+
+            if (not stale) and (abs(fq) <= fh) and (m_pos_nom >= 0) and (m_neg_nom >= 0) and tank_ok:
+                rem_exact = max(Fraction(0), ftank - work_nom)
+                self.tank_energy = max(0.0, _fraction_to_float_down(rem_exact))
+                if self._inflight_len > 0:
+                    self._inflight_cmds.append(fu_cand)
+                return ShieldStepOutput(
+                    applied_accel=u_cand,
+                    braking_override=False,
+                    stale_frame_latched=False,
+                    predicted_margin_pos=_fraction_to_float_down(m_pos_nom),
+                    predicted_margin_neg=_fraction_to_float_down(m_neg_nom),
+                    tank_energy_remaining=self.tank_energy,
+                )
+
+            # Engage safe two-wall backup command verified over the full delayed arc and tank budget!
+            u_brake, mp_b, mn_b, work_b = self._select_backup_command(
+                fq, fv, fh, fdt, ftau, fd, fa_b, fa_net, ftank, a_inf_pos, a_inf_neg
+            )
+            rem_exact = max(Fraction(0), ftank - work_b)
             self.tank_energy = max(0.0, _fraction_to_float_down(rem_exact))
+            if self._inflight_len > 0:
+                self._inflight_cmds.append(Fraction(u_brake))
             return ShieldStepOutput(
-                applied_accel=u_cand,
-                braking_override=False,
-                stale_frame_latched=False,
-                predicted_margin_pos=_fraction_to_float_down(m_pos_nom),
-                predicted_margin_neg=_fraction_to_float_down(m_neg_nom),
+                applied_accel=u_brake,
+                braking_override=True,
+                stale_frame_latched=stale,
+                predicted_margin_pos=_fraction_to_float_down(mp_b),
+                predicted_margin_neg=_fraction_to_float_down(mn_b),
                 tank_energy_remaining=self.tank_energy,
             )
 
-        # Engage safe two-wall backup command verified over the full held arc and tank budget!
-        u_brake, mp_b, mn_b, work_b = self._select_backup_command(
-            fq, fv, fh, fdt, ft_h, fd, fa_b, fa_net, ftank
-        )
-        rem_exact = max(Fraction(0), ftank - work_b)
-        self.tank_energy = max(0.0, _fraction_to_float_down(rem_exact))
-        return ShieldStepOutput(
-            applied_accel=u_brake,
-            braking_override=True,
-            stale_frame_latched=stale,
-            predicted_margin_pos=_fraction_to_float_down(mp_b),
-            predicted_margin_neg=_fraction_to_float_down(mn_b),
-            tank_energy_remaining=self.tank_energy,
-        )
+
+def _logaddexp_safe(a: float, b: float) -> float:
+    if a == -math.inf:
+        return b
+    if b == -math.inf:
+        return a
+    if a >= b:
+        return a + math.log1p(math.exp(b - a))
+    return b + math.log1p(math.exp(a - b))
 
 
 class VilleEProcessThiefAlarm:
     """Anytime-valid Ville e-process cumulative drift detector (`V6-M33`, Proverbs 6:11 "Thief Alarm").
 
     Proved in `V6M33VilleEDetectorThiefAlarm.lean`:
-      - For any nonnegative test supermartingale `M_n` starting at `M_0 = 1`,
-        `P(exists n <= N, M_n >= 1 / alpha) <= alpha` holds at EVERY stopping time!
-      - Detects gradual `0.10 sigma` drift with `100%` power where memoryless alarms miss `> 92%`.
+      - Uses an exact O(1)-state changepoint mixture test supermartingale `M_n = A_n + R_n`
+        with prior weights `w_0 = 1/2`, `w_k = 1 / (2 k (k+1))` (`sum w_k = 1`, `E[M_n] <= 1`
+        at EVERY stopping time), so `P(exists n <= N, M_n >= 1 / alpha) <= alpha` holds
+        unconditionally while staying immune to negative-outlier blinding / float64 absorption
+        (`W2-09-S06-F10`).
     """
 
     def __init__(self, *, alpha: float = 0.01, drift_lambda: float = 0.15, noise_sigma: float = 1.0) -> None:
         self.alpha = require_finite_float(alpha, "alpha", min_value=0.0, max_value=1.0, strict_min=True, strict_max=True)
         self.drift_lambda = require_finite_float(drift_lambda, "drift_lambda", min_value=0.0, strict_min=True)
         self.noise_sigma = require_finite_float(noise_sigma, "noise_sigma", min_value=0.0, strict_min=True)
+        self._lam_q = Fraction(self.drift_lambda)
+        self._half_var_q = Fraction(1, 2) * (self._lam_q * self._lam_q) * (Fraction(self.noise_sigma) ** 2)
         self.log_wealth: float = 0.0
+        self._log_active: float = -math.inf
         self.steps: int = 0
         self.triggered: bool = False
         self.trigger_step: Optional[int] = None
         self._log_threshold = -math.log(self.alpha)
+        self._lock = threading.RLock()
 
     def reset(self) -> None:
-        self.log_wealth = 0.0
-        self.steps = 0
-        self.triggered = False
-        self.trigger_step = None
+        with self._lock:
+            self.log_wealth = 0.0
+            self._log_active = -math.inf
+            self.steps = 0
+            self.triggered = False
+            self.trigger_step = None
 
     def update(self, residual: float) -> Tuple[bool, float]:
-        """Update exact sub-Gaussian e-process wealth `log M_n += lam * x - 0.5 * lam^2 * sigma^2`."""
+        """Update anytime-valid mixture Ville test supermartingale; fail closed on non-finite increment."""
         x = require_finite_float(residual, "residual")
-        self.steps += 1
-        inc = self.drift_lambda * x - 0.5 * (self.drift_lambda ** 2) * (self.noise_sigma ** 2)
-        # Pure multiplicative Ville test supermartingale (no reset floor) preserves E[M_n] <= 1!
-        self.log_wealth = self.log_wealth + inc
-        if (not self.triggered) and self.log_wealth >= self._log_threshold:
-            self.triggered = True
-            self.trigger_step = self.steps
-        return self.triggered, float(self.log_wealth)
+        inc_q = self._lam_q * Fraction(x) - self._half_var_q
+        try:
+            inc = float(inc_q)
+        except OverflowError as exc:
+            raise ValueError(f"Residual {x!r} overflows e-process log-wealth increment.") from exc
+        if not math.isfinite(inc):
+            raise ValueError(f"Residual {x!r} produced non-finite e-process log-wealth increment.")
+        with self._lock:
+            n = self.steps + 1
+            w_prev = 0.5 if n == 1 else 0.5 / (float(n - 1) * float(n))
+            log_pool = _logaddexp_safe(self._log_active, math.log(w_prev))
+            new_log_active = log_pool + inc
+            if not math.isfinite(new_log_active):
+                if new_log_active > 0.0:
+                    # Positive overflow strictly exceeds any finite log_threshold -> trigger cleanly!
+                    self.steps = n
+                    self._log_active = math.inf
+                    self.log_wealth = math.inf
+                    if not self.triggered:
+                        self.triggered = True
+                        self.trigger_step = n
+                    return self.triggered, float(self.log_wealth)
+                raise ValueError(f"Residual {x!r} drove e-process state non-finite.")
+            log_r_tail = math.log(0.5 / float(n))
+            new_log_wealth = _logaddexp_safe(new_log_active, log_r_tail)
+            if not math.isfinite(new_log_wealth):
+                raise ValueError("e-process log-wealth became non-finite.")
+            self.steps = n
+            self._log_active = new_log_active
+            self.log_wealth = new_log_wealth
+            if (not self.triggered) and self.log_wealth >= self._log_threshold:
+                self.triggered = True
+                self.trigger_step = self.steps
+            return self.triggered, float(self.log_wealth)
 
 
 @dataclass(frozen=True)
@@ -496,6 +587,7 @@ class TwoSidedDictionarySleepEngine:
         self.cores: Dict[str, np.ndarray] = {}
         self.accepted_sleeps: int = 0
         self.current_dl_bits: int = 0
+        self._lock = threading.RLock()
 
     def _invalidate_compressed_state(self) -> None:
         self.dictionary_u = None
@@ -503,34 +595,43 @@ class TwoSidedDictionarySleepEngine:
         self.cores.clear()
 
     def enroll_task_matrix(self, task_id: str, weight_delta: np.ndarray) -> bool:
-        tid = str(task_id)
-        if tid in self._tombstones or tid in self._tasks:
-            return False
-        w = np.asarray(weight_delta, dtype=np.float64)
-        _require(w.ndim == 2 and w.size > 0 and bool(np.all(np.isfinite(w))), "Invalid weight_delta.")
-        if self._tasks:
-            ref_shape = next(iter(self._tasks.values())).shape
-            _require(w.shape == ref_shape, "All task matrices must share shape.")
-        self._tasks[tid] = w.copy()
-        self._invalidate_compressed_state()
-        self.current_dl_bits = self.raw_description_length_bits()
-        return True
+        tid = require_utf8_str(task_id, "task_id", allow_empty=False)
+        w = require_finite_array(
+            weight_delta,
+            "weight_delta",
+            ndim=2,
+            non_empty=True,
+            dtype=np.float64,
+            normalize_signed_zero=True,
+        )
+        with self._lock:
+            if tid in self._tombstones or tid in self._tasks:
+                return False
+            if self._tasks:
+                ref_shape = next(iter(self._tasks.values())).shape
+                _require(w.shape == ref_shape, "All task matrices must share shape.")
+            self._tasks[tid] = w.copy()
+            self._invalidate_compressed_state()
+            self.current_dl_bits = self.raw_description_length_bits()
+            return True
 
     def excise_task(self, task_id: str) -> bool:
         """Exact `Hot == Cold` (`DelSHA == 0`) revocation invalidating compressed cache cleanly."""
-        tid = str(task_id)
-        self._tombstones.add(tid)
-        removed = self._tasks.pop(tid, None) is not None
-        if removed:
-            self._invalidate_compressed_state()
-        self.current_dl_bits = self.raw_description_length_bits()
-        return removed
+        tid = require_utf8_str(task_id, "task_id", allow_empty=False)
+        with self._lock:
+            self._tombstones.add(tid)
+            removed = self._tasks.pop(tid, None) is not None
+            if removed or (tid in self.cores):
+                self._invalidate_compressed_state()
+                self.current_dl_bits = self.raw_description_length_bits()
+            return removed
 
     def raw_description_length_bits(self) -> int:
-        if not self._tasks:
-            return 0
-        d_out, d_in = next(iter(self._tasks.values())).shape
-        return int(len(self._tasks) * d_out * d_in * self.bits_per_entry)
+        with self._lock:
+            if not self._tasks:
+                return 0
+            d_out, d_in = next(iter(self._tasks.values())).shape
+            return int(len(self._tasks) * d_out * d_in * self.bits_per_entry)
 
     def attempt_sleep_commit(
         self,
@@ -544,99 +645,136 @@ class TwoSidedDictionarySleepEngine:
                 f"consent_verified must be a strict bool (got {type(consent_verified).__name__}: {consent_verified!r})."
             )
         tol = require_finite_float(eval_regression_tolerance, "eval_regression_tolerance", min_value=0.0)
-        dl_before = self.current_dl_bits
-        if (consent_verified is not True) or len(self._tasks) < 2:
+        with self._lock:
+            dl_before = self.current_dl_bits
+            if (consent_verified is not True) or len(self._tasks) < 2:
+                return SleepCommitResult(
+                    accepted=False,
+                    dl_before=dl_before,
+                    dl_after=dl_before,
+                    compression_ratio=1.0,
+                    accepted_sleeps_total=self.accepted_sleeps,
+                    gate_max_regression=0.0,
+                    reason="QUARANTINED_NO_CONSENT_OR_INSUFFICIENT_TASKS",
+                )
+
+            tids = sorted(self._tasks.keys())
+            d_out, d_in = self._tasks[tids[0]].shape
+            k = min(self.shared_rank_k, d_out, d_in)
+
+            # Scale matrices by global max-abs before forming Gram sums so 1e160 matrices never overflow eigh (`W2-09-S06-F06`)!
+            global_max = max(float(np.max(np.abs(self._tasks[tid]))) for tid in tids)
+            scale_div = global_max if (math.isfinite(global_max) and global_max > 0.0) else 1.0
+
+            try:
+                with np.errstate(over="ignore", invalid="ignore"):
+                    gram_l = np.zeros((d_out, d_out), dtype=np.float64)
+                    gram_r = np.zeros((d_in, d_in), dtype=np.float64)
+                    for tid in tids:
+                        ws = self._tasks[tid] / scale_div
+                        gram_l = gram_l + (ws @ ws.T)
+                        gram_r = gram_r + (ws.T @ ws)
+                    if not (np.all(np.isfinite(gram_l)) and np.all(np.isfinite(gram_r))):
+                        raise ValueError("non-finite Gram matrix")
+                    _, vec_l = np.linalg.eigh(gram_l)
+                    _, vec_r = np.linalg.eigh(gram_r)
+            except (np.linalg.LinAlgError, ValueError):
+                return SleepCommitResult(
+                    accepted=False,
+                    dl_before=dl_before,
+                    dl_after=dl_before,
+                    compression_ratio=float(self.raw_description_length_bits() / max(1, dl_before)),
+                    accepted_sleeps_total=self.accepted_sleeps,
+                    gate_max_regression=float("inf"),
+                    reason="QUARANTINED_NUMERICAL_OVERFLOW",
+                )
+
+            u_cand = vec_l[:, -k:][:, ::-1].copy()
+            v_cand = vec_r[:, -k:][:, ::-1].copy()
+            # Canonicalize eigenvector signs so `k!` order invariance is bit-exact!
+            for col in range(k):
+                idx_l = int(np.argmax(np.abs(u_cand[:, col])))
+                if u_cand[idx_l, col] < 0.0:
+                    u_cand[:, col] *= -1.0
+                idx_r = int(np.argmax(np.abs(v_cand[:, col])))
+                if v_cand[idx_r, col] < 0.0:
+                    v_cand[:, col] *= -1.0
+            u_cand[u_cand == 0.0] = 0.0
+            v_cand[v_cand == 0.0] = 0.0
+
+            cores_cand: Dict[str, np.ndarray] = {}
+            max_rel_err = 0.0
+            with np.errstate(over="ignore", invalid="ignore"):
+                for tid in tids:
+                    w = self._tasks[tid]
+                    ws = w / scale_div
+                    s_t_scaled = u_cand.T @ ws @ v_cand
+                    s_t = s_t_scaled * scale_div
+                    if not (np.all(np.isfinite(s_t)) and np.all(np.isfinite(s_t_scaled))):
+                        max_rel_err = float("inf")
+                        break
+                    s_t[s_t == 0.0] = 0.0
+                    cores_cand[tid] = s_t
+                    recon_scaled = u_cand @ s_t_scaled @ v_cand.T
+                    diff_norm = float(np.linalg.norm(ws - recon_scaled))
+                    w_norm = float(np.linalg.norm(ws))
+                    rel_err = diff_norm / w_norm if w_norm > 0.0 else diff_norm
+                    if (not math.isfinite(rel_err)) or rel_err > max_rel_err:
+                        max_rel_err = rel_err
+
+            dl_proposed = int(((d_out * k) + (d_in * k) + len(tids) * (k * k)) * self.bits_per_entry)
+            # Strict MDL decrease + exact conservative regression budget (`V6-M34`/`V6-M35`)!
+            if dl_proposed < dl_before and math.isfinite(max_rel_err) and max_rel_err <= tol:
+                self.dictionary_u = u_cand
+                self.dictionary_v = v_cand
+                self.cores = cores_cand
+                self.accepted_sleeps += 1
+                self.current_dl_bits = dl_proposed
+                return SleepCommitResult(
+                    accepted=True,
+                    dl_before=dl_before,
+                    dl_after=dl_proposed,
+                    compression_ratio=float(self.raw_description_length_bits() / max(1, dl_proposed)),
+                    accepted_sleeps_total=self.accepted_sleeps,
+                    gate_max_regression=max_rel_err,
+                    reason="COMMITTED_STRICT_MDL_ZERO_REGRESSION",
+                )
+
             return SleepCommitResult(
                 accepted=False,
                 dl_before=dl_before,
                 dl_after=dl_before,
-                compression_ratio=1.0,
-                accepted_sleeps_total=self.accepted_sleeps,
-                gate_max_regression=0.0,
-                reason="QUARANTINED_NO_CONSENT_OR_INSUFFICIENT_TASKS",
-            )
-
-        tids = sorted(self._tasks.keys())
-        d_out, d_in = self._tasks[tids[0]].shape
-        k = min(self.shared_rank_k, d_out, d_in)
-
-        # Canonical order-invariant Gram sums: sum W_t W_t^T and sum W_t^T W_t!
-        gram_l = np.zeros((d_out, d_out), dtype=np.float64)
-        gram_r = np.zeros((d_in, d_in), dtype=np.float64)
-        for tid in tids:
-            w = self._tasks[tid]
-            gram_l = gram_l + (w @ w.T)
-            gram_r = gram_r + (w.T @ w)
-        _, vec_l = np.linalg.eigh(gram_l)
-        _, vec_r = np.linalg.eigh(gram_r)
-        u_cand = vec_l[:, -k:][:, ::-1]
-        v_cand = vec_r[:, -k:][:, ::-1]
-        # Canonicalize eigenvector signs so `k!` order invariance is bit-exact!
-        for col in range(k):
-            idx_l = int(np.argmax(np.abs(u_cand[:, col])))
-            if u_cand[idx_l, col] < 0.0:
-                u_cand[:, col] *= -1.0
-            idx_r = int(np.argmax(np.abs(v_cand[:, col])))
-            if v_cand[idx_r, col] < 0.0:
-                v_cand[:, col] *= -1.0
-
-        cores_cand: Dict[str, np.ndarray] = {}
-        max_rel_err = 0.0
-        for tid in tids:
-            w = self._tasks[tid]
-            s_t = u_cand.T @ w @ v_cand
-            cores_cand[tid] = s_t
-            recon = u_cand @ s_t @ v_cand.T
-            diff_norm = float(np.linalg.norm(w - recon))
-            w_norm = float(np.linalg.norm(w))
-            rel_err = diff_norm / w_norm if w_norm > 0.0 else diff_norm
-            if (not math.isfinite(rel_err)) or rel_err > max_rel_err:
-                max_rel_err = rel_err
-
-        dl_proposed = int(((d_out * k) + (d_in * k) + len(tids) * (k * k)) * self.bits_per_entry)
-        # Strict MDL decrease + exact conservative regression budget (`V6-M34`/`V6-M35`)!
-        if dl_proposed < dl_before and math.isfinite(max_rel_err) and max_rel_err <= tol:
-            self.dictionary_u = u_cand
-            self.dictionary_v = v_cand
-            self.cores = cores_cand
-            self.accepted_sleeps += 1
-            self.current_dl_bits = dl_proposed
-            return SleepCommitResult(
-                accepted=True,
-                dl_before=dl_before,
-                dl_after=dl_proposed,
-                compression_ratio=float(self.raw_description_length_bits() / max(1, dl_proposed)),
+                compression_ratio=float(self.raw_description_length_bits() / max(1, dl_before)),
                 accepted_sleeps_total=self.accepted_sleeps,
                 gate_max_regression=max_rel_err,
-                reason="COMMITTED_STRICT_MDL_ZERO_REGRESSION",
+                reason="QUARANTINED_NO_MDL_GAIN_OR_REGRESSION",
             )
 
-        return SleepCommitResult(
-            accepted=False,
-            dl_before=dl_before,
-            dl_after=dl_before,
-            compression_ratio=float(self.raw_description_length_bits() / max(1, dl_before)),
-            accepted_sleeps_total=self.accepted_sleeps,
-            gate_max_regression=max_rel_err,
-            reason="QUARANTINED_NO_MDL_GAIN_OR_REGRESSION",
-        )
-
     def canonical_digest(self) -> str:
-        h = hashlib.sha256()
-        h.update(f"sleep_mdl_v6|k={self.shared_rank_k}|".encode("utf-8"))
-        for tid in sorted(self._tasks.keys()):
-            h.update(f"{tid}|".encode("utf-8"))
-            h.update(self._tasks[tid].tobytes())
-        if self.dictionary_u is not None and self.dictionary_v is not None:
-            h.update(b"|compressed=1|")
-            h.update(np.ascontiguousarray(self.dictionary_u, dtype=np.float64).tobytes())
-            h.update(np.ascontiguousarray(self.dictionary_v, dtype=np.float64).tobytes())
-            for tid in sorted(self.cores.keys()):
+        with self._lock:
+            h = hashlib.sha256()
+            h.update(f"sleep_mdl_v6|k={self.shared_rank_k}|".encode("utf-8"))
+            for tid in sorted(self._tasks.keys()):
+                w = np.ascontiguousarray(self._tasks[tid], dtype=np.float64).copy()
+                w[w == 0.0] = 0.0
                 h.update(f"{tid}|".encode("utf-8"))
-                h.update(np.ascontiguousarray(self.cores[tid], dtype=np.float64).tobytes())
-        else:
-            h.update(b"|compressed=0|")
-        return h.hexdigest()
+                h.update(w.tobytes())
+            if self.dictionary_u is not None and self.dictionary_v is not None:
+                u_c = np.ascontiguousarray(self.dictionary_u, dtype=np.float64).copy()
+                v_c = np.ascontiguousarray(self.dictionary_v, dtype=np.float64).copy()
+                u_c[u_c == 0.0] = 0.0
+                v_c[v_c == 0.0] = 0.0
+                h.update(b"|compressed=1|")
+                h.update(u_c.tobytes())
+                h.update(v_c.tobytes())
+                for tid in sorted(self.cores.keys()):
+                    c_c = np.ascontiguousarray(self.cores[tid], dtype=np.float64).copy()
+                    c_c[c_c == 0.0] = 0.0
+                    h.update(f"{tid}|".encode("utf-8"))
+                    h.update(c_c.tobytes())
+            else:
+                h.update(b"|compressed=0|")
+            return h.hexdigest()
 
 
 __all__ = [

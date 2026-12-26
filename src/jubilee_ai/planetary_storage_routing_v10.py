@@ -9,13 +9,13 @@ together with Open Frontiers V10-D01, V10-D02, and V10-D08:
   ``O(1)`` worst-case record rewrites (``1 + (b - 1) * k``) while strictly improving
   the VI.1 per-level bit budget.
 
-- ``TernaryDifferenceCohortTree`` (``V10-D01``, ``CT5``, Re-Check #2):
+- ``TernaryDifferenceCohortTree`` (``V10-D01``, ``CT5``, cross-audit Re-Check #2):
   Exact branching-factor optimizer proving ternary ``b* = 3`` beats binary ``b = 2``
   for immediate erasure at planetary scale (``60`` vs ``62`` rewrites at ``U = 1.5B``),
   plus synchronized re-encoding epochs achieving global cold-rebuild equality per
   latency window ``tau``.
 
-- ``CanonicalCoveringZeroFNRouter`` (``V10-D02``, ``CT4``, Re-Check #1):
+- ``CanonicalCoveringZeroFNRouter`` (``V10-D02``, ``CT4``, cross-audit Re-Check #1):
   Deterministic canonical (``DelSHA == 0``) zero-false-negative geometric router with
   both (a) Packing-Number Ratio Guard (``r < 1/2 => 1`` bucket; explicitly auditing
   the 3D icosahedron ``r = 0.951`` and ``E8`` ``241``-survivor regimes) and
@@ -25,7 +25,7 @@ together with Open Frontiers V10-D01, V10-D02, and V10-D08:
 
 - ``ConeColdWatermarkReplica`` & ``BalancedTradeClosureAuditor`` (``CT1``, ``V10-D08``):
   Multi-region ``Cone == Cold`` served-view watermark replica enforcing erasure at
-  ``Delta_hr`` and finality at region eccentricity, plus the exact integer
+  ``Delta_hr`` and finality at region eccentricity, plus formal-audit's exact integer
   Finite Balanced-Trade Closure decision procedure (detecting non-additive 3-switch
   gadgets and certifying the minimal ``6/5`` additive lift).
 """
@@ -87,6 +87,20 @@ class BlockEditReceipt:
     canonical_sha256: str
 
 
+def _encode_exact_int_framed(v: int) -> bytes:
+    """Binary length-prefixed signed big-int encoding (immune to Python's 4,300-digit str() limit)."""
+    blen = max(1, (v.bit_length() + 8) // 8)
+    raw = v.to_bytes(blen, "big", signed=True)
+    return struct.pack("<I", len(raw)) + raw
+
+
+def _fraction_to_float_safe(q: Fraction) -> float:
+    try:
+        return float(q)
+    except OverflowError:
+        return math.copysign(math.inf, q.numerator)
+
+
 class OmittedSiblingBlockAnchorStore:
     """Exact cold-canonical (DelSHA == 0) omitted-sibling block-anchor compressed store (V10-D01).
 
@@ -102,12 +116,16 @@ class OmittedSiblingBlockAnchorStore:
     (``O(1)`` independent of planetary population ``U``!) with exact ``DelSHA == 0``.
     """
 
+    DEFAULT_MAX_TOTAL_SCALARS: int = 16_000_000
+
     def __init__(
         self,
         num_blocks: int,
         dim: int,
         branching: int = 2,
         block_height: int = 4,
+        *,
+        max_total_scalars: int = DEFAULT_MAX_TOTAL_SCALARS,
     ) -> None:
         self.num_blocks = _require_pos_int(num_blocks, "num_blocks")
         self.dim = _require_pos_int(dim, "dim")
@@ -115,8 +133,19 @@ class OmittedSiblingBlockAnchorStore:
         if self.branching < 2:
             raise ValueError(f"branching must be >= 2, got {self.branching}")
         self.block_height = _require_pos_int(block_height, "block_height")
+        max_sc = _require_pos_int(max_total_scalars, "max_total_scalars")
+        # Bound branching ** block_height BEFORE exponentiation / eager allocation (`W2-10-S05-F08`)
+        if self.block_height * math.log2(float(self.branching)) > 30.0:
+            raise ValueError(
+                f"block_size={self.branching}^{self.block_height} exceeds allocation safety limit (2^30)."
+            )
         self.block_size = self.branching ** self.block_height
         self.num_slots = self.num_blocks * self.block_size
+        total_scalars = self.num_slots * self.dim
+        if total_scalars > max_sc:
+            raise ValueError(
+                f"Store scalar allocation ({total_scalars}) exceeds max_total_scalars ({max_sc})."
+            )
         self.worst_case_writes = 1 + (self.branching - 1) * self.block_height
 
         # Per block: exact arbitrary-precision Python ints so large values NEVER wrap int64 (C10-08)
@@ -134,6 +163,21 @@ class OmittedSiblingBlockAnchorStore:
                     [[[0] * self.dim for _ in range(self.branching - 1)] for _ in range(n_nodes)]
                 )
             self._contrasts.append(levels)
+        # Incremental per-block SHA-256 digests make replace_slot & cold_build O(block_size * dim) (`W2-10-S05-F08`)
+        zero_blk_digest = self._compute_block_digest(0)
+        self._block_digests: List[bytes] = [zero_blk_digest] * self.num_blocks
+
+    def _compute_block_digest(self, blk: int) -> bytes:
+        """Binary length-framed SHA-256 of block `blk` (zero 4,300-digit str() DoS, `W2-10-S05-F03`)."""
+        h = hashlib.sha256(b"OSBA_BLK_V2\x00")
+        for v in self._block_totals[blk]:
+            h.update(_encode_exact_int_framed(v))
+        for lvl in range(self.block_height):
+            for node in self._contrasts[blk][lvl]:
+                for sib in node:
+                    for v in sib:
+                        h.update(_encode_exact_int_framed(v))
+        return h.digest()
 
     @staticmethod
     def _validate_exact_int_vector(vec: Sequence[int], dim: int) -> List[int]:
@@ -206,24 +250,13 @@ class OmittedSiblingBlockAnchorStore:
             return np.array(vals, dtype=np.int64)
         return np.array(vals, dtype=object)
 
-    def replace_slot(self, slot_index: int, new_value: Sequence[int]) -> BlockEditReceipt:
-        """Replace `slot_index` with `new_value` in <= 1 + (b - 1) * k record writes (DelSHA == 0)."""
-        if isinstance(slot_index, bool) or not isinstance(slot_index, int) or not (0 <= slot_index < self.num_slots):
-            raise IndexError(f"slot_index {slot_index} out of range [0, {self.num_slots})")
-        val = self._validate_exact_int_vector(new_value, self.dim)
-
+    def _apply_slot_update(self, slot_index: int, val: List[int]) -> Tuple[int, int]:
         blk = slot_index // self.block_size
         local = slot_index % self.block_size
         digits, node_indices, totals = self._decode_path_totals(blk, local)
         delta = [val[d] - totals[-1][d] for d in range(self.dim)]
         if not any(delta):
-            return BlockEditReceipt(
-                slot_index=slot_index,
-                block_index=blk,
-                records_written=0,
-                worst_case_record_bound=self.worst_case_writes,
-                canonical_sha256=self.canonical_sha256(),
-            )
+            return blk, 0
 
         b = self.branching
         writes = 1
@@ -243,7 +276,16 @@ class OmittedSiblingBlockAnchorStore:
                     for d in range(self.dim):
                         cj[d] -= delta[d]
                 writes += 1
+        return blk, writes
 
+    def replace_slot(self, slot_index: int, new_value: Sequence[int]) -> BlockEditReceipt:
+        """Replace `slot_index` with `new_value` in <= 1 + (b - 1) * k record writes (DelSHA == 0)."""
+        if isinstance(slot_index, bool) or not isinstance(slot_index, int) or not (0 <= slot_index < self.num_slots):
+            raise IndexError(f"slot_index {slot_index} out of range [0, {self.num_slots})")
+        val = self._validate_exact_int_vector(new_value, self.dim)
+        blk, writes = self._apply_slot_update(slot_index, val)
+        if writes > 0:
+            self._block_digests[blk] = self._compute_block_digest(blk)
         return BlockEditReceipt(
             slot_index=slot_index,
             block_index=blk,
@@ -257,15 +299,11 @@ class OmittedSiblingBlockAnchorStore:
         return self.replace_slot(slot_index, [0] * self.dim)
 
     def canonical_sha256(self) -> str:
-        """History-independent SHA-256 over the entire compressed block store (DelSHA == 0)."""
-        h = hashlib.sha256()
-        h.update(f"blocks={self.num_blocks};b={self.branching};k={self.block_height};d={self.dim}\n".encode("ascii"))
-        for blk in range(self.num_blocks):
-            h.update((",".join(str(v) for v in self._block_totals[blk]) + "\n").encode("ascii"))
-            for lvl in range(self.block_height):
-                for node in self._contrasts[blk][lvl]:
-                    for sib in node:
-                        h.update((",".join(str(v) for v in sib) + ";").encode("ascii"))
+        """History-independent O(num_blocks) SHA-256 over the compressed block store (DelSHA == 0, `W2-10-S05-F03`)."""
+        h = hashlib.sha256(b"OSBA_STORE_V2\x00")
+        h.update(struct.pack("<QQQQ", self.num_blocks, self.branching, self.block_height, self.dim))
+        for bd in self._block_digests:
+            h.update(bd)
         return h.hexdigest()
 
     @classmethod
@@ -274,8 +312,16 @@ class OmittedSiblingBlockAnchorStore:
         slots: Sequence[Sequence[int]],
         branching: int = 2,
         block_height: int = 4,
+        *,
+        max_total_scalars: int = DEFAULT_MAX_TOTAL_SCALARS,
     ) -> "OmittedSiblingBlockAnchorStore":
-        """Cold-build directly from a (num_slots, dim) strict integer matrix."""
+        """Cold-build directly in O(N * dim) from a (num_slots, dim) strict integer matrix (`W2-10-S05-F08`)."""
+        b = _require_pos_int(branching, "branching")
+        if b < 2:
+            raise ValueError(f"branching must be >= 2, got {b}")
+        k = _require_pos_int(block_height, "block_height")
+        if k * math.log2(float(b)) > 30.0:
+            raise ValueError(f"block_size={b}^{k} exceeds allocation safety limit (2^30).")
         if isinstance(slots, np.ndarray):
             if slots.ndim != 2 or slots.shape[0] == 0 or slots.shape[1] == 0:
                 raise ValueError(f"Expected non-empty 2D integer matrix, got shape {slots.shape}")
@@ -289,14 +335,19 @@ class OmittedSiblingBlockAnchorStore:
                 raise ValueError("slots must be non-empty")
             n_slots = len(rows)
             dim = len(rows[0])
-        b_size = branching ** block_height
+        b_size = b ** k
         if n_slots % b_size != 0:
             raise ValueError(f"Number of slots {n_slots} must be a positive multiple of {b_size}")
-        store = cls(n_slots // b_size, dim, branching=branching, block_height=block_height)
+        store = cls(n_slots // b_size, dim, branching=b, block_height=k, max_total_scalars=max_total_scalars)
+        dirty_blocks: Set[int] = set()
         for i in range(n_slots):
             vec = cls._validate_exact_int_vector(rows[i], dim)
             if any(vec):
-                store.replace_slot(i, vec)
+                blk, writes = store._apply_slot_update(i, vec)
+                if writes > 0:
+                    dirty_blocks.add(blk)
+        for blk in dirty_blocks:
+            store._block_digests[blk] = store._compute_block_digest(blk)
         return store
 
     @staticmethod
@@ -307,12 +358,7 @@ class OmittedSiblingBlockAnchorStore:
         block_height: int = 4,
         full_tree_height: int = 31,
     ) -> Dict[str, float]:
-        """Compare V10-D01 conditional bounded-offset block-anchor bits/scalar vs VI.1 per-level bill.
-
-        Assumes bounded source offsets (``offset_alphabet_bits``) and ``1 <= block_height <= full_tree_height``;
-        strict bit savings depend on block height ``k`` and source offset width (e.g. ``k = 4, q = 16, off = 3``
-        yields ``5.6875`` vs ``10.0`` bits/scalar). Runtime integer slots store arbitrary-precision Python ints.
-        """
+        """Compare V10-D01 conditional bounded-offset block-anchor bits/scalar vs VI.1 per-level bill (overflow-free)."""
         q = _require_pos_int(q_bits, "q_bits")
         off = _require_pos_int(offset_alphabet_bits, "offset_alphabet_bits")
         b = _require_pos_int(branching, "branching")
@@ -324,13 +370,12 @@ class OmittedSiblingBlockAnchorStore:
             raise ValueError(f"block_height ({k}) cannot exceed full_tree_height ({J})")
         if off >= q:
             raise ValueError(f"offset_alphabet_bits ({off}) must be strictly less than q_bits ({q})")
-        # Full VI.1 binary witness (V10-D01 §2): root = q + J bits, depth t subtrees need (offset+1 + t) bits
-        root_bits = float(q + J)
-        old_per_slot = root_bits / float(2 ** J) + sum(float(off + 1 + t) / float(2 ** t) for t in range(J))
-        # Block anchor of 2^k slots: 1 block total (q + k bits) + 1 retained contrast per internal node
-        anchor_bits = float(q + k)
-        retained_contrast_bits = sum(float(2 ** (k - 1 - t)) * float(off + 1 + t) for t in range(k))
-        new_per_slot = (anchor_bits + retained_contrast_bits) / float(2 ** k)
+        # Overflow-free ldexp evaluation handles arbitrary J, k without float(2**J) OverflowError (`W2-10-S05-F08`)
+        root_contrib = 0.0 if J > 1080 else math.ldexp(float(q + J), -J)
+        old_per_slot = root_contrib + sum(math.ldexp(float(off + 1 + t), -t) for t in range(min(J, 1080)))
+        anchor_contrib = 0.0 if k > 1080 else math.ldexp(float(q + k), -k)
+        retained_contrib = sum(math.ldexp(float(off + 1 + t), -(t + 1)) for t in range(min(k, 1080)))
+        new_per_slot = anchor_contrib + retained_contrib
         return {
             "vi1_full_tree_bits_per_scalar": old_per_slot,
             "omitted_sibling_block_bits_per_scalar": new_per_slot,
@@ -387,7 +432,7 @@ class TernaryDifferenceCohortTree:
         latency_window_tau: float,
         branching: int = 3,
     ) -> Dict[str, float]:
-        """Exact synchronized-epoch (S) global-cold-rebuild rewrite cost & CT5.c lower bound L (Re-Check #2)."""
+        """Exact synchronized-epoch (S) global-cold-rebuild rewrite cost & CT5.c lower bound L (cross-audit Re-Check #2)."""
         U = _require_pos_int(population_U, "population_U")
         lam = _require_pos_finite_float(deletion_rate_lambda, "deletion_rate_lambda")
         tau = _require_nonneg_finite_float(latency_window_tau, "latency_window_tau")
@@ -447,7 +492,7 @@ class TernaryDifferenceCohortTree:
 
 @dataclass(frozen=True)
 class PackingRatioAudit:
-    """Packing-number ratio trichotomy audit (CT4, V10-D02, Re-Check #1)."""
+    """Packing-number ratio trichotomy audit (CT4, V10-D02, cross-audit Re-Check #1)."""
 
     ratio_r: float
     regime: str
@@ -459,24 +504,36 @@ class PackingRatioAudit:
 class CanonicalCoveringZeroFNRouter:
     """Deterministic canonical (DelSHA == 0) zero-false-negative covering router (V10-D02, CT4).
 
-    Implements the V10-D02 Alternative (b) deterministic covering-replication router using
+    Implements formal-audit's V10-D02 Alternative (b) deterministic covering-replication router using
     **exact rational grid arithmetic** (``Fraction``) matching Lean ``V10D02.lean`` ``Grid`` verbatim:
       - Maps keys in ``R^m`` into exact integer grid cells of step ``h = eps * rho / sqrt(m)``
         via exact ``Fraction(c) // Fraction(h)`` and replicates each key into EVERY grid cell
         whose closed box intersects the exact closed Euclidean ball ``B(key, rho)``.
       - Guarantees **0 false negatives** AND **0 outside-ball false positives** in **1 single read**
         across all finite IEEE-754 float64 coordinates (including ``1e12``, ``1e-9``, and grid seams).
-      - Also provides the sharp **Packing-Number Ratio Guard** (Re-Check #1 + V10-D02) with
+      - Also provides the sharp **Packing-Number Ratio Guard** (cross-audit Re-Check #1 + V10-D02) with
         the exact 3D regular icosahedron circumradius ``sin(2 pi / 5) = sqrt(10 + 2 sqrt(5)) / 4 ~= 0.951057``.
     """
 
     # Exact unit-edge 3D regular icosahedron circumradius: sqrt(10 + 2 sqrt(5)) / 4 == sin(2 pi / 5)
     ICOSAHEDRON_3D_CIRCUMRADIUS: float = math.sin(2.0 * math.pi / 5.0)
 
-    def __init__(self, intrinsic_dim: int, query_radius_rho: float, locality_eps: float = 1.0) -> None:
+    def __init__(
+        self,
+        intrinsic_dim: int,
+        query_radius_rho: float,
+        locality_eps: float = 1.0,
+        *,
+        max_cells_per_key: int = 65_536,
+        max_total_postings: int = 1_000_000,
+        max_tombstones: int = 100_000,
+    ) -> None:
         self.dim = _require_pos_int(intrinsic_dim, "intrinsic_dim")
         self.rho = _require_pos_finite_float(query_radius_rho, "query_radius_rho")
         self.eps = _require_pos_finite_float(locality_eps, "locality_eps")
+        self._max_cells_per_key = _require_pos_int(max_cells_per_key, "max_cells_per_key")
+        self._max_total_postings = _require_pos_int(max_total_postings, "max_total_postings")
+        self._max_tombstones = _require_pos_int(max_tombstones, "max_tombstones")
         # Grid cell side length h so cell half-diagonal <= (eps / 2) * rho => locality <= 1 + eps
         self.cell_step = (self.eps * self.rho) / math.sqrt(float(self.dim))
         if not math.isfinite(self.cell_step) or self.cell_step <= 0.0:
@@ -485,10 +542,17 @@ class CanonicalCoveringZeroFNRouter:
         self._h_frac = Fraction(self.cell_step)
         self._rho_frac = Fraction(self.rho)
         self._rho_sq_frac = self._rho_frac * self._rho_frac
+        # Pre-check per-dimension cell span BEFORE any cell enumeration (blocks subnormal cell_step hang, `W2-10-S05-F06`)
+        span_per_dim = int((2 * self._rho_frac) // self._h_frac) + 1
+        if span_per_dim > self._max_cells_per_key:
+            raise ValueError(
+                f"COVERING_CELL_BUDGET_EXCEEDED: per-dimension cell span ({span_per_dim}) exceeds max_cells_per_key ({self._max_cells_per_key})."
+            )
         self._keys: Dict[str, np.ndarray] = {}
         self._keys_frac: Dict[str, Tuple[Fraction, ...]] = {}
         self._tombstones: Set[str] = set()
         self._postings: Dict[Tuple[int, ...], Set[str]] = {}
+        self._total_postings: int = 0
 
     def _validate_and_canon_vec(self, vec: np.ndarray) -> Tuple[np.ndarray, Tuple[Fraction, ...]]:
         def _reject_bools_deep(obj: object) -> None:
@@ -530,14 +594,19 @@ class CanonicalCoveringZeroFNRouter:
         return self._query_cell_frac(v_frac)
 
     def _covered_cells_frac(self, v_frac: Tuple[Fraction, ...]) -> List[Tuple[int, ...]]:
-        """Enumerate every grid cell whose closed box intersects the exact closed ball B(v, rho)."""
+        """Enumerate every grid cell whose closed box intersects the exact closed ball B(v, rho) with budget cap."""
         h = self._h_frac
         rho = self._rho_frac
         rho_sq = self._rho_sq_frac
-        ranges = [
-            range(int((v_frac[d] - rho) // h), int((v_frac[d] + rho) // h) + 1)
-            for d in range(self.dim)
-        ]
+        ranges: List[range] = []
+        for d in range(self.dim):
+            lo_idx = int((v_frac[d] - rho) // h)
+            hi_idx = int((v_frac[d] + rho) // h)
+            if (hi_idx - lo_idx + 1) > self._max_cells_per_key:
+                raise ValueError(
+                    f"COVERING_CELL_BUDGET_EXCEEDED: dimension {d} span ({hi_idx - lo_idx + 1}) > max_cells_per_key ({self._max_cells_per_key})."
+                )
+            ranges.append(range(lo_idx, hi_idx + 1))
         zero = Fraction(0, 1)
         partials: List[Tuple[Tuple[int, ...], Fraction]] = [((), zero)]
         for d in range(self.dim):
@@ -556,6 +625,10 @@ class CanonicalCoveringZeroFNRouter:
                     nd2 = dist_sq + gap * gap
                     if nd2 <= rho_sq:
                         nxt.append((prefix + (idx,), nd2))
+                        if len(nxt) > self._max_cells_per_key:
+                            raise ValueError(
+                                f"COVERING_CELL_BUDGET_EXCEEDED: key covers > max_cells_per_key ({self._max_cells_per_key}) cells."
+                            )
             partials = nxt
         return [cell for cell, _ in partials]
 
@@ -572,6 +645,10 @@ class CanonicalCoveringZeroFNRouter:
             return 0
         v, v_frac = self._validate_and_canon_vec(key_vec)
         cells = self._covered_cells_frac(v_frac)
+        if self._total_postings + len(cells) > self._max_total_postings:
+            raise ValueError(
+                f"COVERING_POSTING_BUDGET_EXCEEDED: adding {len(cells)} postings would exceed max_total_postings ({self._max_total_postings})."
+            )
         self._keys[skill_id] = v
         self._keys_frac[skill_id] = v_frac
         for cell in cells:
@@ -580,12 +657,15 @@ class CanonicalCoveringZeroFNRouter:
                 self._postings[cell] = {skill_id}
             else:
                 bucket.add(skill_id)
+        self._total_postings += len(cells)
         return len(cells)
 
     def excise(self, skill_id: str) -> bool:
-        """Sticky exact deletion removing all empty postings so DelSHA == 0."""
+        """Sticky exact deletion removing all empty postings so DelSHA == 0 (with bounded tombstone cap, `W2-10-S05-F06`)."""
         if not isinstance(skill_id, str) or not skill_id:
             raise ValueError("skill_id must be a non-empty string")
+        if skill_id not in self._tombstones and len(self._tombstones) >= self._max_tombstones:
+            raise ValueError(f"TOMBSTONE_BUDGET_EXCEEDED: router reached max_tombstones ({self._max_tombstones}).")
         self._tombstones.add(skill_id)
         v_frac = self._keys_frac.pop(skill_id, None)
         self._keys.pop(skill_id, None)
@@ -593,8 +673,9 @@ class CanonicalCoveringZeroFNRouter:
             return False
         for cell in self._covered_cells_frac(v_frac):
             bucket = self._postings.get(cell)
-            if bucket is not None:
+            if bucket is not None and skill_id in bucket:
                 bucket.discard(skill_id)
+                self._total_postings -= 1
                 if not bucket:
                     del self._postings[cell]
         return True
@@ -661,7 +742,7 @@ class CanonicalCoveringZeroFNRouter:
         centroid_separation: float,
         ambient_dim: int = 3,
     ) -> PackingRatioAudit:
-        """Audit bucket envelope-to-separation ratio r (Re-Check #1 + V10-D02)."""
+        """Audit bucket envelope-to-separation ratio r (cross-audit Re-Check #1 + V10-D02)."""
         env = _require_nonneg_finite_float(envelope_radius, "envelope_radius")
         sep = _require_pos_finite_float(centroid_separation, "centroid_separation")
         dim = _require_pos_int(ambient_dim, "ambient_dim")
@@ -697,7 +778,7 @@ class CanonicalCoveringZeroFNRouter:
 
 @dataclass(frozen=True)
 class WatermarkErasureAudit:
-    """Served-view multi-region Cone == Cold audit (CT1, Part IV & Re-Check #1)."""
+    """Served-view multi-region Cone == Cold audit (CT1, cross-audit Part IV & Re-Check #1)."""
 
     region_id: str
     served_watermark_time: float
@@ -708,7 +789,7 @@ class WatermarkErasureAudit:
 
 
 class ConeColdWatermarkReplica:
-    """Multi-region geo-replica enforcing Cone == Cold on the served view (Part IV).
+    """Multi-region geo-replica enforcing Cone == Cold on the served view (cross-audit Part IV).
 
     Uses exact rational timestamps (``Fraction``) so integer ticks beyond ``2^53`` never suffer
     float64 cutoff rounding, and canonicalizes ``-0.0 -> +0.0`` on event ingestion.
@@ -719,6 +800,8 @@ class ConeColdWatermarkReplica:
         region_id: str,
         max_propagation_delay_delta_hr: Union[int, float, Fraction],
         region_eccentricity: Union[int, float, Fraction],
+        *,
+        max_events: int = 1_000_000,
     ) -> None:
         if not isinstance(region_id, str) or not region_id:
             raise ValueError("region_id must be non-empty")
@@ -726,11 +809,16 @@ class ConeColdWatermarkReplica:
         ecc = _to_exact_time(region_eccentricity, "region_eccentricity")
         if d_hr < 0 or ecc < 0:
             raise ValueError("delays must be non-negative")
+        self._max_events = _require_pos_int(max_events, "max_events")
         self.region_id = region_id
         self._delta_hr_frac: Fraction = d_hr
         self._eccentricity_frac: Fraction = ecc
-        self.delta_hr = float(d_hr)
-        self.eccentricity = float(ecc)
+        self.delta_hr = _fraction_to_float_safe(d_hr)
+        self.eccentricity = _fraction_to_float_safe(ecc)
+        # Compacted base state for settled past events <= _compacted_watermark (`W2-10-S05-F13`)
+        self._compacted_watermark: Optional[Fraction] = None
+        self._compacted_live: Dict[str, float] = {}
+        self._compacted_revoked: Set[str] = set()
         # Causal log: list of (exact_event_time, op in {"GRANT", "REVOKE"}, key, canon_value)
         self._events: List[Tuple[Fraction, str, str, float]] = []
         # Immutable receipt-identity payload binding (V10-D08 §1: one payload per receipt ID!)
@@ -756,6 +844,8 @@ class ConeColdWatermarkReplica:
         # Canonicalize -0.0 -> +0.0 to eliminate IEEE-754 sign-bit drift (C02-F18)
         if val_f == 0.0:
             val_f = 0.0
+        if len(self._events) >= self._max_events:
+            raise ValueError(f"EVENT_LOG_BUDGET_EXCEEDED: replica reached max_events ({self._max_events}).")
         if op == "GRANT":
             prev = self._grant_payloads.get(key)
             if prev is not None and struct.pack(">d", prev) != struct.pack(">d", val_f):
@@ -765,17 +855,42 @@ class ConeColdWatermarkReplica:
             self._grant_payloads[key] = val_f
         self._events.append((ts, op, key, val_f))
 
-    def served_view_at(self, wall_clock_t: Union[int, float, Fraction]) -> Tuple[float, Dict[str, float]]:
-        """Compute served view holding back all events newer than exact watermark w = t - Delta_hr.
-
-        Guarantees that any revocation emitted at t_r <= t - Delta_hr has already arrived
-        under exact/bounded-delay delivery, so the served view NEVER leaks erased keys!
-        """
+    def compact_before_watermark(self, wall_clock_t: Union[int, float, Fraction]) -> int:
+        """Compact settled causal events at `<= wall_clock_t - Delta_hr`, bounding `_events` RAM (`W2-10-S05-F13`)."""
         t_now = _to_exact_time(wall_clock_t, "wall_clock_t")
         watermark = t_now - self._delta_hr_frac
-        status: Dict[str, int] = {}  # 1 = live, 2 = dead
-        vals: Dict[str, float] = {}
-        for ts, op, key, val in self._events:
+        if self._compacted_watermark is not None and watermark < self._compacted_watermark:
+            raise ValueError("Cannot compact replica to an earlier watermark.")
+        rem: List[Tuple[Fraction, str, str, float]] = []
+        compacted = 0
+        for ev in self._events:
+            ts, op, key, val = ev
+            if ts <= watermark:
+                compacted += 1
+                if op == "REVOKE":
+                    self._compacted_revoked.add(key)
+                    self._compacted_live.pop(key, None)
+                    self._grant_payloads.pop(key, None)
+                else:
+                    if key not in self._compacted_revoked and key not in self._compacted_live:
+                        self._compacted_live[key] = val
+            else:
+                rem.append(ev)
+        self._events = rem
+        self._compacted_watermark = watermark
+        return compacted
+
+    def _evaluate_events_at(
+        self, watermark: Fraction, *, reverse_order: bool = False
+    ) -> Tuple[float, Dict[str, float]]:
+        if self._compacted_watermark is not None and watermark < self._compacted_watermark:
+            raise ValueError("Query watermark precedes compacted replica horizon.")
+        status: Dict[str, int] = {k: 1 for k in self._compacted_live}
+        vals: Dict[str, float] = dict(self._compacted_live)
+        for k in self._compacted_revoked:
+            status[k] = 2
+        seq = reversed(self._events) if reverse_order else self._events
+        for ts, op, key, val in seq:
             if ts <= watermark:
                 if op == "REVOKE":
                     status[key] = 2
@@ -786,23 +901,29 @@ class ConeColdWatermarkReplica:
         live = {k: vals[k] for k, st in sorted(status.items()) if st == 1}
         return float(sum(live.values())), live
 
-    def audit_cone_eq_cold(self, wall_clock_t: Union[int, float, Fraction]) -> WatermarkErasureAudit:
-        """Verify served view matches exact bit-for-bit cold rebuild of causal past <= t - Delta_hr."""
+    def served_view_at(self, wall_clock_t: Union[int, float, Fraction]) -> Tuple[float, Dict[str, float]]:
+        """Compute served view holding back all events newer than exact watermark w = t - Delta_hr.
+
+        Guarantees that any revocation emitted at t_r <= t - Delta_hr has already arrived
+        under exact/bounded-delay delivery, so the served view NEVER leaks erased keys!
+        """
         t_now = _to_exact_time(wall_clock_t, "wall_clock_t")
         watermark = t_now - self._delta_hr_frac
-        served_sum, live = self.served_view_at(t_now)
-        # Cold rebuild over reversed arrival order verifies commutation invariance & bit-exact values
-        rev = ConeColdWatermarkReplica(self.region_id, self._delta_hr_frac, self._eccentricity_frac)
-        for ev in reversed(self._events):
-            rev.receive_event(*ev)
-        cold_sum, cold_live = rev.served_view_at(t_now)
+        return self._evaluate_events_at(watermark, reverse_order=False)
+
+    def audit_cone_eq_cold(self, wall_clock_t: Union[int, float, Fraction]) -> WatermarkErasureAudit:
+        """Verify served view matches exact bit-for-bit cold rebuild of causal past <= t - Delta_hr without cloning log."""
+        t_now = _to_exact_time(wall_clock_t, "wall_clock_t")
+        watermark = t_now - self._delta_hr_frac
+        served_sum, live = self._evaluate_events_at(watermark, reverse_order=False)
+        cold_sum, cold_live = self._evaluate_events_at(watermark, reverse_order=True)
         bits_match = (list(live.keys()) == list(cold_live.keys())) and all(
             struct.pack(">d", live[k]) == struct.pack(">d", cold_live[k]) for k in live
         )
         match = bits_match and (struct.pack(">d", served_sum) == struct.pack(">d", cold_sum))
         return WatermarkErasureAudit(
             region_id=self.region_id,
-            served_watermark_time=float(watermark),
+            served_watermark_time=_fraction_to_float_safe(watermark),
             erasure_horizon_delta_hr=self.delta_hr,
             region_eccentricity=self.eccentricity,
             cone_equals_cold=match,
@@ -918,10 +1039,14 @@ class BalancedTradeClosureAuditor:
 
     @classmethod
     def audit_table(cls, num_keys: int, table: Sequence[int]) -> Dict[str, object]:
-        """Test Finite Balanced-Trade Closure on a length-2^K subset answer table."""
+        """Test Finite Balanced-Trade Closure on a length-2^K subset answer table (no huge 1 << K allocation, `W2-10-S05-F08`)."""
         K = _require_pos_int(num_keys, "num_keys")
-        if len(table) != (1 << K):
-            raise ValueError(f"table must have length 2^{K}={1 << K}, got {len(table)}")
+        tlen = len(table)
+        # Check exact power-of-two table length & K ceiling BEFORE shifting `1 << K`!
+        if K > 12:
+            raise ValueError(f"num_keys ({K}) exceeds exact balanced-trade closure limit (12).")
+        if tlen == 0 or (tlen & (tlen - 1)) != 0 or (tlen.bit_length() - 1) != K:
+            raise ValueError(f"table must have length 2^{K}={1 << K}, got {tlen}")
 
         # Strict exact-integer label validation (rejects bool/float truncation per C02-F10)
         int_table: List[int] = []
@@ -969,7 +1094,7 @@ class BalancedTradeClosureAuditor:
 
     @staticmethod
     def three_switch_six_state_additive_lift() -> Dict[str, object]:
-        """Canonical 3-switch 5-color obstruction & exact 6-state additive lift (V10-D08)."""
+        """formal-audit's canonical 3-switch 5-color obstruction & exact 6-state additive lift (V10-D08)."""
         target = [0, 1, 2, 3, 3, 2, 1, 4]
         weights = (1, 4, 3)
         modulus = 6

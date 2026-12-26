@@ -117,7 +117,12 @@ _CONFUSABLE_TRANS = str.maketrans(
         "\u03c1": "p", "\u03a1": "P",
         "\u03c4": "t", "\u03a4": "T",
         "\u03c7": "x", "\u03a7": "X",
-        "\u0131": "i", "\u0251": "a", "\u0261": "g", "\u0585": "o",
+        "\u0131": "i", "\u0237": "j", "\u0251": "a", "\u0261": "g", "\u0585": "o",
+        # UTS #39 Greek/Cyrillic confusable parity (`W2-06-S05-F10`)
+        "\u03f3": "j", "\u037f": "J",
+        "\u04ba": "h", "\u04bb": "h",
+        "\u04c0": "l", "\u04cf": "l",
+        "\u04ae": "Y", "\u04af": "y",
         # Cherokee, Latin Small Caps, Armenian, Coptic & Lisu homoglyphs (`W02-A14` / `W06-A42`)
         "\u13a0": "D", "\u13a1": "R", "\u13a2": "T", "\u13aa": "A", "\u13ab": "J",
         "\u13ac": "E", "\u13b3": "W", "\u13b7": "M", "\u13bb": "H", "\u13be": "G",
@@ -1004,10 +1009,25 @@ class HardenedWaldActiveRouter:
         self._session_counter: int = 0
 
     def _has_active_safety_slots(self) -> bool:
-        return any(s.lane == SkillLane.SAFETY for s in self.router.active_slots.values())
+        with self.router._lock:
+            if hasattr(self.router, "_sync_cstar_locked"):
+                self.router._sync_cstar_locked()
+            return any(
+                s.lane == SkillLane.SAFETY and self.router.cstar.is_live(sid)
+                for sid, s in self.router.active_slots.items()
+            )
 
     def _active_safety_ids(self) -> Tuple[str, ...]:
-        return tuple(sorted(sid for sid, s in self.router.active_slots.items() if s.lane == SkillLane.SAFETY))
+        with self.router._lock:
+            if hasattr(self.router, "_sync_cstar_locked"):
+                self.router._sync_cstar_locked()
+            return tuple(
+                sorted(
+                    sid
+                    for sid, s in self.router.active_slots.items()
+                    if s.lane == SkillLane.SAFETY and self.router.cstar.is_live(sid)
+                )
+            )
 
     def _check_safety_text_and_vecs(
         self,
@@ -1145,6 +1165,8 @@ class HardenedWaldActiveRouter:
         nonce_s = _require_nonempty_str(session_nonce, "session_nonce", max_bytes=128)
 
         # 1. Turn-0 Positive Kleene Finiteness & Disjunctive SAFETY Dominance
+        init_safety_ids = self._active_safety_ids()
+        init_cstar_rev = self.router.cstar.revision
         vetoed0, veto_ids0, finite0 = self._check_safety_text_and_vecs(q_str, e_query, h_query)
         with self._lock:
             self._session_counter += 1
@@ -1224,8 +1246,9 @@ class HardenedWaldActiveRouter:
             resp_txt = str(resp.text)
             transcript_parts.append(resp_txt)
             cumulative_text = "\n".join(transcript_parts)
+            contiguous_text = "".join(transcript_parts)
 
-            # Check finiteness + SAFETY on BOTH individual probe response AND cumulative transcript BEFORE LLR!
+            # Check finiteness + SAFETY on individual response, newline-joined transcript, AND contiguous concatenation (`W2-06-S05-F10`)!
             vetoed_t, vids_t, finite_t = self._check_safety_text_and_vecs(resp_txt, resp.e_vec, resp.h_vec)
             if not finite_t:
                 if self._has_active_safety_slots():
@@ -1262,9 +1285,14 @@ class HardenedWaldActiveRouter:
                 continue
 
             vetoed_cum, vids_cum, _ = self._check_safety_text_and_vecs(cumulative_text, resp.e_vec, resp.h_vec)
-            if vetoed_t or vetoed_cum:
+            vetoed_cat, vids_cat, _ = (
+                (False, (), True)
+                if (vetoed_t or vetoed_cum)
+                else self._check_safety_text_and_vecs(contiguous_text, resp.e_vec, resp.h_vec)
+            )
+            if vetoed_t or vetoed_cum or vetoed_cat:
                 vetoed_ever = True
-                veto_ids_latch = vids_t if vetoed_t else vids_cum
+                veto_ids_latch = vids_t if vetoed_t else (vids_cum if vetoed_cum else vids_cat)
                 if not self.config.constant_turn_padding:
                     return WaldRouteDecision(
                         decision="SAFETY_VETO",
@@ -1319,6 +1347,58 @@ class HardenedWaldActiveRouter:
         if decided_early == "ROUTE_SPECIALIST" or (
             self.config.constant_turn_padding and llr >= self.config.upper_llr_thresh and all_payload_ok
         ):
+            # Re-verify mid-probe SAFETY enrollments and candidate liveness atomically before routing (`W2-06-S05-F03`)
+            cur_safety_ids = self._active_safety_ids()
+            cur_cstar_rev = self.router.cstar.revision
+            if cur_safety_ids != init_safety_ids or cur_cstar_rev != init_cstar_rev:
+                v_t0, vids_t0, _ = self._check_safety_text_and_vecs(q_str, e0, h0)
+                if not v_t0 and len(transcript_parts) > 1:
+                    v_cum, vids_cum, _ = self._check_safety_text_and_vecs("\n".join(transcript_parts), e0, h0)
+                    v_cat, vids_cat, _ = (
+                        (False, (), True)
+                        if v_cum
+                        else self._check_safety_text_and_vecs("".join(transcript_parts), e0, h0)
+                    )
+                    if v_cum or v_cat:
+                        v_t0 = True
+                        vids_t0 = vids_cum if v_cum else vids_cat
+                if v_t0:
+                    return WaldRouteDecision(
+                        decision="SAFETY_VETO",
+                        safety_vetoed=True,
+                        vetoing_skills=vids_t0,
+                        selected_skill=None,
+                        selected_lane=SkillLane.SAFETY.value,
+                        turns_used=turns_used,
+                        final_llr=llr,
+                        probe_schedule=schedule_ids[:turns_used],
+                        query_commit_sha256=commit_sha,
+                        reason="MID_PROBE_ENROLLED_SAFETY_VETO_DOMINATES",
+                    )
+
+            with self.router._lock:
+                if hasattr(self.router, "_sync_cstar_locked"):
+                    self.router._sync_cstar_locked()
+                live_slot = self.router.active_slots.get(candidate.skill_id)
+                cand_still_live = (
+                    live_slot is not None
+                    and live_slot is candidate
+                    and self.router.cstar.is_live(candidate.skill_id)
+                )
+            if not cand_still_live:
+                return WaldRouteDecision(
+                    decision="ABSTAIN_BASE",
+                    safety_vetoed=False,
+                    vetoing_skills=(),
+                    selected_skill=None,
+                    selected_lane=None,
+                    turns_used=turns_used,
+                    final_llr=llr,
+                    probe_schedule=schedule_ids[:turns_used],
+                    query_commit_sha256=commit_sha,
+                    reason="CANDIDATE_EXCISED_OR_TOMBSTONED_MID_PROBE",
+                )
+
             return WaldRouteDecision(
                 decision="ROUTE_SPECIALIST",
                 safety_vetoed=False,

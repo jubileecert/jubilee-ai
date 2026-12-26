@@ -330,11 +330,15 @@ def _bind_validated(
 
     mode = "mandatory"
     if soft:
-        richer, cost = build(hard + soft)
-        if cost <= budget:
-            rows, need, mode = richer, cost, "full"
-        else:
+        try:
+            richer, cost = build(hard + soft)
+        except RBARefuse:
             mode = "optional-bundle-suppressed"
+        else:
+            if cost <= budget:
+                rows, need, mode = richer, cost, "full"
+            else:
+                mode = "optional-bundle-suppressed"
 
     # Digest includes the complete live survivor IR, even currently shadowed alternatives.
     wire = json.dumps(
@@ -447,16 +451,24 @@ def _select_checked(row: RBARow, budget: int, base: np.ndarray) -> tuple[int, in
         if value > best:
             best, winner, nxt = value, i, edge.dst
 
+    def consider_gap(lo: int, hi: int) -> None:
+        if row.other.z == 0:
+            consider(lo + int(base[lo:hi].argmax()), row.other)
+        else:
+            # Non-zero default shift can collapse distinct base logits under RNE32; scan for smallest-index tie (`W2-09-S04-F10`).
+            for idx in range(lo, hi):
+                consider(idx, row.other)
+
     first = 0
     default = row.other.need <= budget
     for i, e in row.items:
         if default and first < i:
-            consider(first + int(base[first:i].argmax()), row.other)
+            consider_gap(first, i)
         if e.need <= budget:
             consider(i, e)
         first = i + 1
     if default and first < base.size:
-        consider(first + int(base[first:].argmax()), row.other)
+        consider_gap(first, base.size)
     if winner < 0:
         raise RBARefuse("empty candidate set")
     return winner, nxt
@@ -601,6 +613,7 @@ class SparseExactBank:
         """Permanently tombstone `sid` and its owned role in `C*` and evict from the live bank."""
         _text(sid)
         with self._lock, self.cstar._lock:
+            self._sync()
             self.cstar.excise(sid)
             return self._bank.pop(sid, None) is not None
 
@@ -655,16 +668,20 @@ class RBASession:
 
     def step_owned(self, base: np.ndarray, native: RBANativeRows) -> int:
         """Select the next provisional token using a trusted native C99 table and disposable buffer."""
-        if type(native) is not RBANativeRows or native._program is not self.program:
-            raise ValueError("wrong compiled table")
-        return self._step(base, native)
+        with self._lock:
+            self._fence()
+            if type(native) is not RBANativeRows or native._program is not self.program:
+                self._aborted = True
+                self._out.clear()
+                raise ValueError("wrong compiled table")
+            return self._step(base, native)
 
     def _step(self, base: np.ndarray, native: RBANativeRows | None) -> int:
         with self._lock:
             self._fence()
-            if self._q == -1:
-                raise RBARefuse("already terminated")
             try:
+                if self._q == -1:
+                    raise RBARefuse("already terminated")
                 _check_base(base, self.owner.v)
                 if native is None:
                     tok, dst = _select_checked(self.program.rows[self._q], self._left, base)
@@ -728,6 +745,10 @@ class RBANativeRows:
     def _choose(self, q: int, budget: int, base: np.ndarray) -> tuple[int, int]:
         if not (base.flags.owndata and base.flags.writeable and base.flags.aligned):
             raise ValueError("disposable aligned buffer required")
+        if base.dtype != np.float32 or base.ndim != 1:
+            raise ValueError("1D float32 base buffer required")
+        if base.size and (not bool(np.all(np.isfinite(base))) or float(np.max(np.abs(base))) > RBA_BASE):
+            raise ValueError("base logits must be finite with |base| <= 2^49")
         row = self._program.rows[q]
         key = self._f(self._hp + 16 * q, self._ep, self._zp, budget, base.ctypes.data)
         if row.other.need <= budget:

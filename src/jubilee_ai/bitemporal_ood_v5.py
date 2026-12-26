@@ -19,8 +19,10 @@ from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, localcontext
 from fractions import Fraction
 import hashlib
 import heapq
+import itertools
 import math
 import threading
+import unicodedata
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
@@ -32,11 +34,63 @@ from ._guards import (
     require_strict_int,
     require_utf8_str,
 )
+from .audit_ledger import RevocabilityTier
+from .hybrid_memory import _normalize_exact_identity_text, canonical_content_hash
 
 
 def _require(ok: bool, msg: str) -> None:
     if not ok:
         raise ValueError(msg)
+
+
+def _canonical_bitemporal_key(key: str) -> str:
+    """Canonical NFC/NFD + confusable/invisible-stripped lookup key (`W1-10-S07-F06`)."""
+    raw = require_utf8_str(key, "key", allow_empty=False)
+    norm = _normalize_exact_identity_text(raw).strip()
+    if not norm:
+        raise ValueError("key must contain visible non-control characters")
+    return norm
+
+
+def _validate_deprecates_label(label: str) -> str:
+    """Validate non-GDPR migration label: forbid Bidi/control/format chars and `[`/`]` delimiters (`W1-10-S07-F06`)."""
+    dep = require_utf8_str(label, "deprecates_label", allow_empty=False)
+    for ch in dep:
+        if ch in ("[", "]"):
+            raise ValueError("deprecates_label must not contain '[' or ']' delimiter characters.")
+        cat = unicodedata.category(ch)
+        if cat in ("Cf", "Cc", "Zl", "Zp", "Cs", "Cn", "Co"):
+            raise ValueError(f"deprecates_label forbids Unicode control/format/Bidi character U+{ord(ch):04X}.")
+    if not dep.strip():
+        raise ValueError("deprecates_label must contain visible characters.")
+    return dep
+
+
+def _sanitize_served_label(label: str) -> str:
+    """Defense-in-depth sanitizer when formatting served deprecation cues (`W1-10-S07-F06`)."""
+    out: List[str] = []
+    for ch in label:
+        cat = unicodedata.category(ch)
+        if cat in ("Cf", "Cc", "Zl", "Zp", "Cs", "Cn", "Co"):
+            continue
+        if ch == "]":
+            out.append("\\]")
+        elif ch == "[":
+            out.append("\\[")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _payload_content_hash(payload: bytes) -> Optional[str]:
+    """Hash UTF-8 payload text via canonical_content_hash without retaining raw PII."""
+    try:
+        txt = payload.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if not txt.strip():
+        return None
+    return canonical_content_hash(txt)
 
 
 # ============================================================================
@@ -46,13 +100,19 @@ def _require(ok: bool, msg: str) -> None:
 
 @dataclass(frozen=True)
 class BitemporalFactRecord:
-    """Immutable versioned fact in `(valid_time x transaction_time)` (`V5-M13`)."""
+    """Immutable versioned fact in `(valid_time x transaction_time)` (`V5-M13`).
+
+    Optional `deprecates_label` is strictly for **non-GDPR technical schema/API migrations**
+    (e.g., ``deprecates_label="items_g2.prc"``): it attaches a lightweight replacement note to
+    the new superseding record while GDPR `excise_id` / `excise_key_range` remains zero-trace.
+    """
 
     key: str
     valid_time: int
     tx_time: int
     event_id: int
     payload: bytes
+    deprecates_label: Optional[str] = None
 
     def __post_init__(self) -> None:
         k = require_utf8_str(self.key, "key", allow_empty=False)
@@ -61,11 +121,15 @@ class BitemporalFactRecord:
         eid = require_strict_int(self.event_id, "event_id")
         if not isinstance(self.payload, (bytes, bytearray, memoryview)):
             raise TypeError(f"payload must be bytes-like, got {type(self.payload).__name__}.")
+        dep: Optional[str] = None
+        if self.deprecates_label is not None:
+            dep = _validate_deprecates_label(self.deprecates_label)
         object.__setattr__(self, "key", k)
         object.__setattr__(self, "valid_time", vt)
         object.__setattr__(self, "tx_time", tt)
         object.__setattr__(self, "event_id", eid)
         object.__setattr__(self, "payload", bytes(self.payload))
+        object.__setattr__(self, "deprecates_label", dep)
 
 
 @dataclass(frozen=True)
@@ -78,15 +142,26 @@ class ReadPin:
     snapshot: Any = None
 
 
+_FENCE_UID_LOCK = threading.Lock()
+_FENCE_UID_COUNTER = itertools.count(1)
+
+
+def _next_fence_uid() -> int:
+    with _FENCE_UID_LOCK:
+        return next(_FENCE_UID_COUNTER)
+
+
 class MonotonicPublicationFence:
     """Thread-safe monotonic commit-generation fence preventing stale KV/logit escape under ABA (`V5-M14`)."""
 
-    def __init__(self, initial_gen: int = 0) -> None:
+    def __init__(self, initial_gen: int = 0, *, lock: Optional[threading.RLock] = None) -> None:
         gen = require_strict_int(initial_gen, "initial_gen", min_value=0)
         self._gen = gen
+        self._fence_uid = _next_fence_uid()
         self._next_pin_id = 1
-        self._consumed_pins: Set[int] = set()
-        self._lock = threading.RLock()
+        # Exact-identity allowlist of unconsumed pins at current generation (cleared on advance_commit, `W2-05-S04-F07`)
+        self._active_pins: Dict[int, ReadPin] = {}
+        self._lock = threading.RLock() if lock is None else lock
 
     @property
     def current_generation(self) -> int:
@@ -96,6 +171,7 @@ class MonotonicPublicationFence:
     def advance_commit(self) -> int:
         with self._lock:
             self._gen += 1
+            self._active_pins.clear()
             return self._gen
 
     def begin_read_pin(self) -> int:
@@ -113,22 +189,27 @@ class MonotonicPublicationFence:
         with self._lock:
             pid = self._next_pin_id
             self._next_pin_id += 1
-            return ReadPin(generation=self._gen, pin_id=pid, fence_id=id(self), snapshot=snapshot)
+            pin = ReadPin(generation=self._gen, pin_id=pid, fence_id=self._fence_uid, snapshot=snapshot)
+            self._active_pins[pid] = pin
+            return pin
 
     def publish_if_current(
         self,
         pin: ReadPin,
         emit_fn: Callable[[Any], Any],
     ) -> Tuple[bool, Any]:
-        """Atomically verify `pin` is unconsumed & current under lock, consume it, and run `emit_fn(pin.snapshot)`."""
+        """Atomically verify `pin` is an unconsumed, fence-issued capability at current generation, consume it, and run `emit_fn(pin.snapshot)`."""
         if not isinstance(pin, ReadPin):
             raise TypeError(f"pin must be ReadPin, got {type(pin).__name__}.")
         if not callable(emit_fn):
             raise TypeError("emit_fn must be callable.")
         with self._lock:
-            if pin.fence_id != id(self) or pin.pin_id in self._consumed_pins or pin.generation != self._gen:
+            if pin.fence_id != self._fence_uid or pin.generation != self._gen:
                 return False, None
-            self._consumed_pins.add(pin.pin_id)
+            issued = self._active_pins.get(pin.pin_id)
+            if issued is None or issued is not pin:
+                return False, None
+            del self._active_pins[pin.pin_id]
             return True, emit_fn(pin.snapshot)
 
 
@@ -144,14 +225,36 @@ class BitemporalSupersessionStore:
       embedded `MonotonicPublicationFence` (`V5-M14`) preventing ABA stale publications!
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        max_valid_time: Optional[int] = None,
+        max_tx_time: Optional[int] = None,
+        max_future_skew: Optional[int] = None,
+        clock_fn: Optional[Callable[[], int]] = None,
+    ) -> None:
+        self._max_valid_time: Optional[int] = (
+            require_strict_int(max_valid_time, "max_valid_time") if max_valid_time is not None else None
+        )
+        self._max_tx_time: Optional[int] = (
+            require_strict_int(max_tx_time, "max_tx_time") if max_tx_time is not None else None
+        )
+        self._max_future_skew: Optional[int] = (
+            require_strict_int(max_future_skew, "max_future_skew", min_value=0) if max_future_skew is not None else None
+        )
+        if clock_fn is not None and not callable(clock_fn):
+            raise TypeError("clock_fn must be callable.")
+        self._clock_fn: Optional[Callable[[], int]] = clock_fn
         self._records_by_id: Dict[int, BitemporalFactRecord] = {}
         self._live_by_key: Dict[str, Dict[int, BitemporalFactRecord]] = {}
         self._heaps: Dict[str, List[Tuple[int, int, int, int]]] = {}  # key -> max-heap of (-vt, -tt, -id, id)
         self._excised_ids: Set[int] = set()
-        self._excised_ranges: Dict[str, int] = {}  # key -> max excised tx_time cutoff
-        self._fence = MonotonicPublicationFence(0)
+        self._excised_ranges: Dict[str, int] = {}  # canonical key -> max excised tx_time cutoff
+        self._gdpr_excised_keys: Set[str] = set()  # canonical keys with GDPR excise_id / gdpr_erasure (forbids deprecates_label)
+        self._gdpr_erased_keys: Set[str] = set()  # canonical keys with subject-wide gdpr_erasure=True (`W2-05-S04-F05`)
+        self._excised_payload_hashes: Dict[str, Set[str]] = {}  # canonical key -> SHA-256 hashes of excised payloads (0 raw PII)
         self._lock = threading.RLock()
+        self._fence = MonotonicPublicationFence(0, lock=self._lock)
 
     @property
     def publication_generation(self) -> int:
@@ -170,8 +273,38 @@ class BitemporalSupersessionStore:
     def _is_excised(self, rec: BitemporalFactRecord) -> bool:
         if rec.event_id in self._excised_ids:
             return True
+        if rec.key in self._gdpr_erased_keys:
+            return True
         cutoff = self._excised_ranges.get(rec.key)
         return cutoff is not None and rec.tx_time <= cutoff
+
+    def _label_matches_excised_payload_locked(self, ck: str, label: str) -> bool:
+        hashes = self._excised_payload_hashes.get(ck)
+        if not hashes:
+            return False
+        if canonical_content_hash(label) in hashes:
+            return True
+        for tok in label.split():
+            if canonical_content_hash(tok) in hashes:
+                return True
+        return False
+
+    def _scrub_deprecates_labels_locked(self, ck: str, *, scrub_all: bool) -> bool:
+        live_map = self._live_by_key.get(ck)
+        if not live_map:
+            return False
+        scrubbed = False
+        for eid, rec in list(live_map.items()):
+            if rec.deprecates_label is None:
+                continue
+            if scrub_all or self._label_matches_excised_payload_locked(ck, rec.deprecates_label):
+                clean_rec = BitemporalFactRecord(
+                    rec.key, rec.valid_time, rec.tx_time, rec.event_id, rec.payload, deprecates_label=None
+                )
+                live_map[eid] = clean_rec
+                self._records_by_id[eid] = clean_rec
+                scrubbed = True
+        return scrubbed
 
     def supersede(
         self,
@@ -180,18 +313,73 @@ class BitemporalSupersessionStore:
         tx_time: int,
         event_id: int,
         payload: bytes,
+        *,
+        deprecates_label: Optional[str] = None,
+        revocability_tier: Optional[RevocabilityTier | str] = None,
     ) -> bool:
-        """Append immutable versioned fact (idempotent on identical event_id; rejects conflicting duplicate event_id)."""
-        k = require_utf8_str(key, "key", allow_empty=False)
+        """Append immutable versioned fact (idempotent on identical event_id; rejects conflicting duplicate event_id).
+
+        Pass `deprecates_label` ONLY for non-GDPR technical migrations (e.g., schema column renames)
+        so `format_served_rule(key)` emits one conflict-free rule carrying a concise deprecation cue.
+        """
+        ck = _canonical_bitemporal_key(key)
         vt = require_strict_int(valid_time, "valid_time")
         tt = require_strict_int(tx_time, "tx_time")
         eid = require_strict_int(event_id, "event_id")
         if not isinstance(payload, (bytes, bytearray, memoryview)):
             raise TypeError(f"payload must be bytes-like, got {type(payload).__name__}.")
-        rec = BitemporalFactRecord(k, vt, tt, eid, bytes(payload))
+        if revocability_tier is not None:
+            tier_enum = RevocabilityTier(revocability_tier)
+            if deprecates_label is not None and tier_enum == RevocabilityTier.SINGLE_RECORD_GDPR_EXACT_A2:
+                raise ValueError("GDPR_TIER_FORBIDS_DEPRECATES_LABEL: deprecates_label is forbidden on GDPR tier.")
+        rec = BitemporalFactRecord(ck, vt, tt, eid, bytes(payload), deprecates_label=deprecates_label)
         with self._lock:
+            # Reconcile late delivery of an already-tombstoned/erased event FIRST (`W2-05-S04-F11`),
+            # BEFORE checking deprecates_label or future-skew guards so late arrivals still scrub survivors!
             if self._is_excised(rec):
+                ph = _payload_content_hash(rec.payload)
+                scrub_all = eid in self._excised_ids or ck in self._gdpr_excised_keys or ck in self._gdpr_erased_keys
+                state_changed = False
+                if eid in self._excised_ids and ck not in self._gdpr_excised_keys:
+                    self._gdpr_excised_keys.add(ck)
+                    state_changed = True
+                if ph is not None:
+                    hashes = self._excised_payload_hashes.setdefault(ck, set())
+                    if ph not in hashes:
+                        hashes.add(ph)
+                        state_changed = True
+                scrubbed = self._scrub_deprecates_labels_locked(ck, scrub_all=scrub_all)
+                if state_changed or scrubbed:
+                    self._fence.advance_commit()
                 return False
+            # Enforce optional forward-clock-skew & timestamp-horizon bounds (`W2-05-S04-F05`)
+            if self._max_valid_time is not None and vt > self._max_valid_time:
+                raise ValueError(
+                    f"CLOCK_SKEW_VIOLATION: valid_time ({vt}) exceeds max_valid_time ({self._max_valid_time})."
+                )
+            if self._max_tx_time is not None and tt > self._max_tx_time:
+                raise ValueError(
+                    f"CLOCK_SKEW_VIOLATION: tx_time ({tt}) exceeds max_tx_time ({self._max_tx_time})."
+                )
+            if self._max_future_skew is not None and self._clock_fn is not None:
+                now_t = require_strict_int(self._clock_fn(), "clock_fn()")
+                if vt > now_t + self._max_future_skew:
+                    raise ValueError(
+                        f"CLOCK_SKEW_VIOLATION: valid_time ({vt}) exceeds clock ({now_t}) + max_future_skew ({self._max_future_skew})."
+                    )
+                if tt > now_t + self._max_future_skew:
+                    raise ValueError(
+                        f"CLOCK_SKEW_VIOLATION: tx_time ({tt}) exceeds clock ({now_t}) + max_future_skew ({self._max_future_skew})."
+                    )
+            if rec.deprecates_label is not None:
+                if ck in self._gdpr_excised_keys:
+                    raise ValueError(
+                        "GDPR_EXCISED_KEY_FORBIDS_DEPRECATES_LABEL: cannot attach deprecates_label to a GDPR-excised key."
+                    )
+                if self._label_matches_excised_payload_locked(ck, rec.deprecates_label):
+                    raise ValueError(
+                        "DEPRECATES_LABEL_LEAKS_EXCISED_PAYLOAD: deprecates_label matches an excised payload hash."
+                    )
             existing = self._records_by_id.get(eid)
             if existing is not None:
                 if existing == rec:
@@ -217,36 +405,57 @@ class BitemporalSupersessionStore:
             self._heaps[key] = rebuilt
 
     def excise_id(self, event_id: int) -> bool:
-        """Sticky retroactive excision of `event_id` (restores prior superseded version `Hot == Cold`)."""
+        """Sticky retroactive GDPR excision of `event_id` (restores prior version `Hot == Cold`, scrubs deprecates_label)."""
         eid = require_strict_int(event_id, "event_id")
         with self._lock:
             self._excised_ids.add(eid)
             rec = self._records_by_id.pop(eid, None)
             if rec is not None:
+                ph = _payload_content_hash(rec.payload)
+                if ph is not None:
+                    self._excised_payload_hashes.setdefault(rec.key, set()).add(ph)
+                self._gdpr_excised_keys.add(rec.key)
                 live_map = self._live_by_key.get(rec.key)
                 if live_map is not None:
                     live_map.pop(eid, None)
+                self._scrub_deprecates_labels_locked(rec.key, scrub_all=True)
                 self._cleanup_empty_key_locked(rec.key)
             self._fence.advance_commit()
             return rec is not None
 
-    def excise_key_range(self, key: str, tx_time_cutoff: int) -> int:
-        """Subject-level sticky excision of all events on `key` with `tx_time <= tx_time_cutoff`."""
-        k = require_utf8_str(key, "key", allow_empty=False)
+    def excise_key_range(self, key: str, tx_time_cutoff: int, *, gdpr_erasure: bool = False) -> int:
+        """Subject-level sticky excision of all events on canonical `key` with `tx_time <= tx_time_cutoff`."""
+        if type(gdpr_erasure) is not bool:
+            raise ValueError("gdpr_erasure must be bool.")
+        ck = _canonical_bitemporal_key(key)
         cutoff = require_strict_int(tx_time_cutoff, "tx_time_cutoff")
         with self._lock:
-            prev = self._excised_ranges.get(k)
+            prev = self._excised_ranges.get(ck)
             eff_cut = cutoff if prev is None else max(prev, cutoff)
-            self._excised_ranges[k] = eff_cut
+            self._excised_ranges[ck] = eff_cut
+            if gdpr_erasure:
+                # Subject-wide GDPR erasure unconditionally clears all live records on `ck` (even future-skewed tx_time)
+                # and permanently tombstones `ck` against future resurrection (`W2-05-S04-F05`).
+                self._gdpr_excised_keys.add(ck)
+                self._gdpr_erased_keys.add(ck)
             removed = 0
-            live_map = self._live_by_key.get(k)
+            live_map = self._live_by_key.get(ck)
             if live_map is not None:
-                to_drop = [eid for eid, r in live_map.items() if r.tx_time <= eff_cut]
+                to_drop = (
+                    list(live_map.keys())
+                    if gdpr_erasure
+                    else [eid for eid, r in live_map.items() if r.tx_time <= eff_cut]
+                )
                 for eid in to_drop:
-                    live_map.pop(eid, None)
+                    dropped = live_map.pop(eid, None)
                     self._records_by_id.pop(eid, None)
+                    if dropped is not None:
+                        ph = _payload_content_hash(dropped.payload)
+                        if ph is not None:
+                            self._excised_payload_hashes.setdefault(ck, set()).add(ph)
                     removed += 1
-                self._cleanup_empty_key_locked(k)
+                self._scrub_deprecates_labels_locked(ck, scrub_all=gdpr_erasure)
+                self._cleanup_empty_key_locked(ck)
             self._fence.advance_commit()
             return removed
 
@@ -272,42 +481,85 @@ class BitemporalSupersessionStore:
         self._heaps.pop(key, None)
         return None
 
-    def serve(self, key: str) -> Optional[BitemporalFactRecord]:
-        """Return latest surviving version for `key` (`0%` stale bleed)."""
-        k = require_utf8_str(key, "key", allow_empty=False)
-        with self._lock:
-            return self._prune_heap_top_locked(k)
+    def _has_top_conflict_locked(self, ck: str, top: BitemporalFactRecord) -> bool:
+        live_map = self._live_by_key.get(ck, {})
+        payloads = {
+            r.payload
+            for r in live_map.values()
+            if not self._is_excised(r) and r.valid_time == top.valid_time and r.tx_time == top.tx_time
+        }
+        return len(payloads) >= 2
 
-    def serve_fenced(self, key: str) -> Tuple[Optional[BitemporalFactRecord], ReadPin]:
-        """Atomically read `serve(key)` paired with a single-use `ReadPin` on the store's publication fence."""
-        k = require_utf8_str(key, "key", allow_empty=False)
+    def serve(self, key: str, *, allow_conflict_tiebreak: bool = False) -> Optional[BitemporalFactRecord]:
+        """Return latest surviving version for `key` (`0%` stale bleed; fails closed on equal-(vt, tt) equivocation)."""
+        ck = _canonical_bitemporal_key(key)
         with self._lock:
-            rec = self._prune_heap_top_locked(k)
+            top = self._prune_heap_top_locked(ck)
+            if top is not None and not allow_conflict_tiebreak and self._has_top_conflict_locked(ck, top):
+                raise ValueError(
+                    f"EQUIVOCATION_CONFLICT: key {ck!r} has distinct surviving payloads tied at "
+                    f"(valid_time={top.valid_time}, tx_time={top.tx_time})."
+                )
+            return top
+
+    def serve_with_migration_note(
+        self, key: str, *, allow_conflict_tiebreak: bool = False
+    ) -> Optional[Tuple[BitemporalFactRecord, Optional[str]]]:
+        """Return `(latest_record, deprecates_label)` for non-GDPR technical migration serving."""
+        rec = self.serve(key, allow_conflict_tiebreak=allow_conflict_tiebreak)
+        if rec is None:
+            return None
+        return rec, rec.deprecates_label
+
+    def format_served_rule(self, key: str, *, allow_conflict_tiebreak: bool = False) -> Optional[str]:
+        """Format latest UTF-8 rule with a single conflict-free deprecation cue when `deprecates_label` is set."""
+        rec = self.serve(key, allow_conflict_tiebreak=allow_conflict_tiebreak)
+        if rec is None:
+            return None
+        txt = rec.payload.decode("utf-8")
+        if rec.deprecates_label is not None:
+            safe_dep = _sanitize_served_label(rec.deprecates_label)
+            return f"{txt} [replaces deprecated: {safe_dep}]"
+        return txt
+
+    def serve_fenced(
+        self, key: str, *, allow_conflict_tiebreak: bool = False
+    ) -> Tuple[Optional[BitemporalFactRecord], ReadPin]:
+        """Atomically read `serve(key)` paired with a single-use `ReadPin` on the store's publication fence."""
+        ck = _canonical_bitemporal_key(key)
+        with self._lock:
+            rec = self._prune_heap_top_locked(ck)
+            if rec is not None and not allow_conflict_tiebreak and self._has_top_conflict_locked(ck, rec):
+                raise ValueError(
+                    f"EQUIVOCATION_CONFLICT: key {ck!r} has distinct surviving payloads tied at "
+                    f"(valid_time={rec.valid_time}, tx_time={rec.tx_time})."
+                )
             pin = self._fence.begin_fenced_pin(snapshot=rec)
             return rec, pin
 
     def has_equal_version_conflict(self, key: str) -> bool:
         """Surface whether >= 2 distinct surviving payloads tie on the top `(valid_time, tx_time)`."""
-        k = require_utf8_str(key, "key", allow_empty=False)
+        ck = _canonical_bitemporal_key(key)
         with self._lock:
-            top = self._prune_heap_top_locked(k)
+            top = self._prune_heap_top_locked(ck)
             if top is None:
                 return False
-            live_map = self._live_by_key.get(k, {})
-            payloads = {
-                r.payload
-                for r in live_map.values()
-                if not self._is_excised(r) and r.valid_time == top.valid_time and r.tx_time == top.tx_time
-            }
-            return len(payloads) >= 2
+            return self._has_top_conflict_locked(ck, top)
 
-    def as_of(self, key: str, max_valid_time: int, max_tx_time: int) -> Optional[BitemporalFactRecord]:
-        """Bitemporal `(vt x tt)` point-in-time query over surviving records."""
-        k = require_utf8_str(key, "key", allow_empty=False)
+    def as_of(
+        self,
+        key: str,
+        max_valid_time: int,
+        max_tx_time: int,
+        *,
+        allow_conflict_tiebreak: bool = False,
+    ) -> Optional[BitemporalFactRecord]:
+        """Bitemporal `(vt x tt)` point-in-time query over surviving records (fails closed on equal-(vt, tt) equivocation)."""
+        ck = _canonical_bitemporal_key(key)
         mvt = require_strict_int(max_valid_time, "max_valid_time")
         mtt = require_strict_int(max_tx_time, "max_tx_time")
         with self._lock:
-            live_map = self._live_by_key.get(k)
+            live_map = self._live_by_key.get(ck)
             if not live_map:
                 return None
             cands = [
@@ -317,19 +569,42 @@ class BitemporalSupersessionStore:
             ]
             if not cands:
                 return None
-            return max(cands, key=lambda r: (r.valid_time, r.tx_time, r.event_id))
+            top = max(cands, key=lambda r: (r.valid_time, r.tx_time, r.event_id))
+            if not allow_conflict_tiebreak:
+                tied_payloads = {
+                    r.payload for r in cands if r.valid_time == top.valid_time and r.tx_time == top.tx_time
+                }
+                if len(tied_payloads) >= 2:
+                    raise ValueError(
+                        f"EQUIVOCATION_CONFLICT: as_of({ck!r}, {mvt}, {mtt}) has distinct surviving payloads "
+                        f"tied at (valid_time={top.valid_time}, tx_time={top.tx_time})."
+                    )
+            return top
 
     def serving_digest(self) -> str:
         """Canonical collision-free TLV SHA-256 over the live serving map (invariant to arrival/excision order)."""
         with self._lock:
-            items: List[Tuple[str, int, int, int, bytes]] = []
+            recs: List[Tuple[str, BitemporalFactRecord]] = []
+            has_mig = False
             for k in sorted(list(self._live_by_key.keys())):
                 rec = self._prune_heap_top_locked(k)
                 if rec is not None:
-                    items.append((k, rec.valid_time, rec.tx_time, rec.event_id, rec.payload))
-            max_it = max(100_000, len(items) * 8 + 64)
+                    recs.append((k, rec))
+                    if rec.deprecates_label is not None:
+                        has_mig = True
+            if not has_mig:
+                items = [(k, r.valid_time, r.tx_time, r.event_id, r.payload) for k, r in recs]
+                max_it = max(100_000, len(items) * 8 + 64)
+                return hashlib.sha256(
+                    encode_typed_tlv(("BITEMPORAL_SERVE_V5_M13", tuple(items)), max_items=max_it)
+                ).hexdigest()
+            items_mig = [
+                (k, r.valid_time, r.tx_time, r.event_id, r.payload, "" if r.deprecates_label is None else r.deprecates_label)
+                for k, r in recs
+            ]
+            max_it = max(100_000, len(items_mig) * 10 + 64)
             return hashlib.sha256(
-                encode_typed_tlv(("BITEMPORAL_SERVE_V5_M13", tuple(items)), max_items=max_it)
+                encode_typed_tlv(("BITEMPORAL_SERVE_V5_M13_MIG", tuple(items_mig)), max_items=max_it)
             ).hexdigest()
 
 

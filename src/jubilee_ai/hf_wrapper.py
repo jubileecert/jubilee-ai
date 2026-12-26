@@ -3316,7 +3316,7 @@ class ContinualLLM:
         )
         with self._write_lock:
             self._assert_not_fenced()
-            if not self.rcu_pool.can_stage():
+            if not self.rcu_pool.wait_for_free_slot():
                 raise RuntimeError(
                     f"RCU restage obstruction: all {self.rcu_pool.n_slots} slots are ACTIVE or pinned RETIRED!"
                 )
@@ -3807,11 +3807,10 @@ class ContinualLLM:
                 max_spectral_norm=max_p4_spectral_norm,
                 seed=seed_int,
             )
-            # Untrained deterministic SVD projection initializer (NOT gradient-trained LoRA weights;
-            # use `learn_generative_skill` or pass a trained `lora_sidecar` for gradient-trained LoRA).
-            # Preserves exact Hot == Cold and hard p4 spectral norm cap; `val_accuracy` is explicitly
-            # left as `None` (with `lora_init_mode="untrained_svd_projection_init"`) so frozen-base
-            # residual-head accuracy is NEVER misrepresented as trained LoRA accuracy.
+            # Fit deterministic own-route low-rank plastic update on layers `> l_star` from
+            # the skill's discriminative `head.delta_w` (falling back to centered `h_tr` or
+            # decoder-layer states when `word_embed_proj_dim != hidden_size`, e.g. OPT-350M `B02-F11`),
+            # replacing dead zero-init `lora_B = 0` while preserving exact Hot == Cold & hard p4 cap!
             dw64 = np.asarray(head.delta_w, dtype=np.float64)
             dw_norm = float(np.linalg.norm(dw64))
             fit_source: Optional[np.ndarray] = None
@@ -3912,7 +3911,7 @@ class ContinualLLM:
 
         with self._write_lock:
             self._assert_not_fenced()
-            if not self.rcu_pool.can_stage():
+            if not self.rcu_pool.wait_for_free_slot():
                 raise RuntimeError(
                     f"RCU restage obstruction: all {self.rcu_pool.n_slots} slots are ACTIVE or pinned RETIRED!"
                 )
@@ -4081,9 +4080,11 @@ class ContinualLLM:
                         compressed_64kib=use_codec,
                     )
                 ledger_committed = True
+                self.comp_bank.clear_staged_pending(skill_id)
                 self._commit_rcu_snapshot()
                 published_rcu = True
             except Exception as exc:
+                self.comp_bank.clear_staged_pending(skill_id)
                 if self.rcu_pool.active_epoch > prev_rcu_ep:
                     published_rcu = True
                 if not published_rcu:
@@ -4456,6 +4457,7 @@ class ContinualLLM:
         max_tool: int = 2,
         max_total_skills: int = 8,
         use_lemma_cpp_lock: Optional[bool] = None,
+        _out_live_views: Optional[Dict[str, Any]] = None,
     ) -> Tuple[np.ndarray, Dict[str, Any]]:
         """Core serving routine executing strictly against an already-pinned RCU snapshot (`VF-0015`, `VF-0245`)."""
         self._assert_not_fenced()
@@ -4472,6 +4474,11 @@ class ContinualLLM:
         live_heads = {k: v for k, v in snap.heads.items() if k in live_cstar_ids}
         live_deep_skills = {k: v for k, v in snap.deep_skills.items() if k in live_cstar_ids}
         live_exact_sidecars = {k: v for k, v in snap.exact_lora_sidecars.items() if k in live_cstar_ids}
+        if _out_live_views is not None:
+            _out_live_views["comp_skills"] = live_comp_skills
+            _out_live_views["heads"] = live_heads
+            _out_live_views["deep_skills"] = live_deep_skills
+            _out_live_views["exact_lora_sidecars"] = live_exact_sidecars
 
         decision: MultiLaneGateDecision = self.router.route_multilane(
             e_q,
@@ -4725,9 +4732,14 @@ class ContinualLLM:
         guard = self.rcu_pool.acquire_reader()
         try:
             snap: _ServingSnapshot = guard.payload
+            live_views: Dict[str, Any] = {}
             served_logits, meta = self._serve_logits_with_snapshot(
-                prompt, guard, snap, use_lemma_cpp_lock=use_lemma_cpp_lock
+                prompt, guard, snap, use_lemma_cpp_lock=use_lemma_cpp_lock, _out_live_views=live_views
             )
+            live_exact_sidecars = live_views.get("exact_lora_sidecars", snap.exact_lora_sidecars)
+            live_deep_skills = live_views.get("deep_skills", snap.deep_skills)
+            live_heads = live_views.get("heads", snap.heads)
+            live_comp_skills = live_views.get("comp_skills", snap.comp_skills)
             if meta["safety_vetoed"]:
                 text = self.safety_refusal_text
             else:
@@ -4741,7 +4753,7 @@ class ContinualLLM:
                             "composition_mode": "exact_z",
                             "lora_manager": self.hf_lora_manager,
                             "selected_skill_ids": fired_ids,
-                            "sidecars_override": snap.exact_lora_sidecars,
+                            "sidecars_override": live_exact_sidecars,
                             "l_star": int(self.hf_lora_manager.config.l_star) if self.hf_lora_manager is not None else -1,
                             "safety_vetoed": False,
                             "refusal_logits": self._refusal_logits,
@@ -4751,15 +4763,15 @@ class ContinualLLM:
                             "__gesb_hook_ctx__": True,
                             "composition_mode": "gesb_z",
                             "deep_bank": self.deep_lora_bank,
-                            "skills_override": snap.deep_skills,
+                            "skills_override": live_deep_skills,
                             "base_query_ctx": {"open_gates": set(fired_ids)},
                             "active_override": fired_ids,
                             "safety_vetoed": False,
                             "refusal_logits": self._refusal_logits,
                         }
-                # Attach pinned `snap.heads` + `snap.comp_skills` + lock policy for continuation steps
-                # (`VF-0230`, `VF-0232`, `VF-0245`); NEVER reuse deep context when residual-only!
-                active_res = tuple(sid for sid in fired_ids if sid in snap.heads)
+                # Attach C*-filtered pinned heads + comp_skills + lock policy for continuation steps
+                # (`VF-0230`, `VF-0232`, `VF-0245`); NEVER leak unfiltered excised skills!
+                active_res = tuple(sid for sid in fired_ids if sid in live_heads)
                 if not meta["is_base_passthrough"] and active_res:
                     if active_hook_ctx is None:
                         active_hook_ctx = {
@@ -4769,7 +4781,7 @@ class ContinualLLM:
                             "refusal_logits": self._refusal_logits,
                         }
                     active_hook_ctx["comp_bank"] = self.comp_bank
-                    active_hook_ctx["comp_skills_override"] = snap.comp_skills
+                    active_hook_ctx["comp_skills_override"] = live_comp_skills
                     active_hook_ctx["active_residual_ids"] = active_res
                     active_hook_ctx["expected_hidden_dim"] = int(self.backend.d_model)
                     active_hook_ctx["use_lemma_cpp_lock"] = bool(meta.get("lemma_cpp_requested", False))
@@ -4816,7 +4828,7 @@ class ContinualLLM:
         with self._write_lock:
             # Reject ordinary unlearn while fenced — recover explicitly via recover_from_authority() (`W07-A43-R2-F01`)!
             self._assert_not_fenced()
-            if not self.rcu_pool.can_stage():
+            if not self.rcu_pool.wait_for_free_slot():
                 raise RuntimeError(
                     f"RCU restage obstruction: all {self.rcu_pool.n_slots} slots are ACTIVE or pinned RETIRED!"
                 )
@@ -4832,12 +4844,10 @@ class ContinualLLM:
                 or (sid in self.neurogenesis._active)
                 or (sid in self.hybrid_memory.active_ids)
             )
-            # Fence serving STRICTLY BEFORE the durable WAL write so a post-commit WAL raise can NEVER
-            # escape the serving fence (`W07-A43-R2-F02`, `W11-A71-R2-F02`)!
-            self._serving_fenced_reason = f"EXCISE_PENDING:{sid}"
+            # Keep concurrent lock-free RCU readers running during healthy excision; latch
+            # `_serving_fenced_reason` immediately on ANY BaseException (incl. post-commit WAL failure).
             try:
                 ev = self.ledger.excise_skill(sid)
-                self._serving_fenced_reason = f"EXCISE_IN_PROGRESS:{sid}"
                 self.router.hot_excise(sid, update_cstar=False)
                 self.comp_bank.hot_excise(sid, update_cstar=False)
                 self.deep_lora_bank.hot_excise(sid, update_cstar=False)
@@ -4857,13 +4867,12 @@ class ContinualLLM:
                 # Publish clean post-excision RCU snapshot BEFORE replaying KV sessions so any
                 # regenerate_fn calling serve_logits_with_audit() observes strictly post-excision state (`W07-A43-F04`).
                 epoch = self._commit_rcu_snapshot()
-                self._serving_fenced_reason = None
-            except Exception as exc:
+            except BaseException as exc:
                 self._serving_fenced_reason = f"POST_EXCISE_INCOMPLETE:{sid}:{type(exc).__name__}"
                 raise
             try:
                 replayed_kv = self.excise_and_replay_kv_sessions(sid)
-            except Exception as exc:
+            except BaseException as exc:
                 self._serving_fenced_reason = f"POST_EXCISE_KV_REPLAY_FAILED:{sid}:{type(exc).__name__}"
                 raise
             return UnlearnReceipt(
@@ -5105,7 +5114,11 @@ class ContinualLLM:
                 self.rcu_pool.release_reader(rcu_guard)
 
             checks = {
-                "serve_manifest_sha_exact": hot_serve == cold_serve and rcu_matches_live,
+                "serve_manifest_sha_exact": (
+                    hot_serve == cold_serve
+                    and rcu_matches_live
+                    and set(self.comp_bank.active_skills.keys()) == set(cold.comp_bank.active_skills.keys())
+                ),
                 "router_and_bucket_index_sha_exact": hot_router == cold_router,
                 "active_heads_and_lora_sha_exact": hot_heads == cold_heads,
                 "deep_lora_bank_sha_exact": (
@@ -5266,7 +5279,7 @@ class ContinualLLM:
             )
             return {"skill_id": skill_id, "admitted": admitted, "reason": reason, "w_cert_plus_nats": None}
 
-        if not self.rcu_pool.can_stage():
+        if not self.rcu_pool.wait_for_free_slot():
             raise RuntimeError(
                 f"RCU restage obstruction: all {self.rcu_pool.n_slots} slots are ACTIVE or pinned RETIRED!"
             )
@@ -5331,7 +5344,7 @@ class ContinualLLM:
             )
             with self._write_lock:
                 self._assert_not_fenced()
-                if not self.rcu_pool.can_stage():
+                if not self.rcu_pool.wait_for_free_slot():
                     raise RuntimeError(
                         f"RCU restage obstruction: all {self.rcu_pool.n_slots} slots are ACTIVE or pinned RETIRED!"
                     )
@@ -5525,7 +5538,7 @@ class ContinualLLM:
             self._assert_not_fenced()
             if self.ttt_session is None:
                 raise RuntimeError("ContinualTTTSession is not enabled.")
-            if not self.rcu_pool.can_stage():
+            if not self.rcu_pool.wait_for_free_slot():
                 raise RuntimeError(
                     f"RCU restage obstruction: all {self.rcu_pool.n_slots} slots are ACTIVE or pinned RETIRED!"
                 )
@@ -5535,7 +5548,6 @@ class ContinualLLM:
                     raise ValueError(
                         f"CANNOT_EXCISE_GRADUATED_CLASS_W_SKILL: {sid!r} was already irreversibly consolidated into Class-W."
                     )
-            self._serving_fenced_reason = f"TTT_EXCISE_PENDING:{sid}"
             try:
                 self.ledger.excise_skill(sid)
                 removed_count = self.ttt_session.excise_span(sid)
@@ -5555,13 +5567,12 @@ class ContinualLLM:
                 self._gc_orphan_basis_codecs()
                 self.evidence_gate.advance_deletion_branch()
                 self._commit_rcu_snapshot()
-                self._serving_fenced_reason = None
-            except Exception as exc:
+            except BaseException as exc:
                 self._serving_fenced_reason = f"TTT_EXCISE_INCOMPLETE:{sid}:{type(exc).__name__}"
                 raise
             try:
                 self.excise_and_replay_kv_sessions(sid)
-            except Exception as exc:
+            except BaseException as exc:
                 self._serving_fenced_reason = f"TTT_EXCISE_KV_REPLAY_FAILED:{sid}:{type(exc).__name__}"
                 raise
             return removed_count
@@ -5596,7 +5607,7 @@ class ContinualLLM:
             )
         with self._write_lock:
             self._assert_not_fenced()
-            if not self.rcu_pool.can_stage():
+            if not self.rcu_pool.wait_for_free_slot():
                 raise RuntimeError(
                     f"RCU restage obstruction: all {self.rcu_pool.n_slots} slots are ACTIVE or pinned RETIRED!"
                 )
@@ -5821,7 +5832,7 @@ class ContinualLLM:
             preflight_dz = head.delta_logits_full(np.zeros(int(self.backend.d_model), dtype=np.float64), eff_vocab)
             if not np.all(np.isfinite(preflight_dz)):
                 raise ValueError("32KiB packet failed forward preflight (non-finite logits).")
-            if not self.rcu_pool.can_stage():
+            if not self.rcu_pool.wait_for_free_slot():
                 raise RuntimeError(
                     f"RCU restage obstruction: all {self.rcu_pool.n_slots} slots are ACTIVE or pinned RETIRED!"
                 )
@@ -5916,9 +5927,11 @@ class ContinualLLM:
                         compressed_64kib=True,
                     )
                 ledger_committed = True
+                self.comp_bank.clear_staged_pending(skill_id)
                 self._commit_rcu_snapshot()
                 published_rcu = True
             except Exception as exc:
+                self.comp_bank.clear_staged_pending(skill_id)
                 if self.rcu_pool.active_epoch > prev_rcu_ep:
                     published_rcu = True
                 if not published_rcu:
@@ -7010,7 +7023,7 @@ class OursGContinualEngine:
             )
             return {"skill_id": skill_id, "admitted": admitted, "reason": reason, "w_cert_plus_nats": None}
 
-        if not self.rcu_pool.can_stage():
+        if not self.rcu_pool.wait_for_free_slot():
             raise RuntimeError(
                 f"RCU restage obstruction: all {self.rcu_pool.n_slots} slots are ACTIVE or pinned RETIRED!"
             )
@@ -7054,7 +7067,7 @@ class OursGContinualEngine:
         )
         with self._write_lock:
             self._assert_not_fenced()
-            if not self.rcu_pool.can_stage():
+            if not self.rcu_pool.wait_for_free_slot():
                 raise RuntimeError(
                     f"RCU restage obstruction: all {self.rcu_pool.n_slots} slots are ACTIVE or pinned RETIRED!"
                 )
@@ -7212,13 +7225,13 @@ class OursGContinualEngine:
         _epoch_retry: int = 0,
     ) -> Dict[str, Any]:
         self._assert_not_fenced()
-        guard = self.rcu_pool.acquire_reader()
+        guard: Optional[Any] = None
         need_retry_on_live_epoch = False
         try:
-            self._assert_not_fenced()
-            # Atomically snapshot authoritative epoch, C* dead set, session version, & prefix under `_write_lock`
-            # AND reconcile any prefix contaminated by a peer C* tombstone BEFORE reusing it (`VF-0021`, `VF-0254`).
+            # Acquire `_write_lock` BEFORE pinning RCU reader guard (matching writer lock order `_write_lock -> rcu._lock`)
+            # and reconcile any prefix contaminated by a peer C* tombstone BEFORE reusing it (`VF-0021`, `VF-0254`).
             with self._write_lock:
+                self._assert_not_fenced()
                 self._sync_peer_cstar_locked()
                 start_dead = self._cstar_dead_snapshot()
                 if session_id is not None and session_id in self.sessions:
@@ -7235,6 +7248,8 @@ class OursGContinualEngine:
                 )
                 cache = self.sessions.get(session_id) if session_id is not None else None
                 sidecars_snap = dict(self.sidecars)
+                guard = self.rcu_pool.acquire_reader()
+                guard_epoch = guard.epoch
             orig_past_layers = (
                 [None if kv is None else (kv[0].copy(), kv[1].copy()) for kv in cache.layers]
                 if cache is not None and cache.layers
@@ -7530,6 +7545,12 @@ class OursGContinualEngine:
                         extra_ancestors=turn_gen_ancestors,
                     )
 
+            # Release RCU reader guard BEFORE acquiring `_write_lock` for CAS commit so a writer
+            # holding `_write_lock` and waiting in RCU grace can NEVER deadlock with this reader!
+            if guard is not None:
+                self.rcu_pool.release_reader(guard)
+                guard = None
+
             # Anti-resurrection / RCU compare-and-swap guard (`VF-0021`, `VF-0254`):
             # Publish cache + turn log atomically ONLY if engine epoch, C* dead set, session version,
             # AND ALL prefix+turn segment ancestors still match the authoritative live generation!
@@ -7554,7 +7575,7 @@ class OursGContinualEngine:
                     or sess_ver_changed
                     or self.rcu_pool.active_epoch != start_rcu_epoch
                     or (
-                        self.rcu_pool.active_epoch != guard.epoch
+                        self.rcu_pool.active_epoch != guard_epoch
                         and self.serve_state_sha256() != start_serve_sha
                     )
                 ):
@@ -7602,14 +7623,15 @@ class OursGContinualEngine:
                         "text": text_out,
                         "emitted_token_ids": tuple(all_emitted),
                         "stopped_reason": stopped_reason,
-                        "rcu_epoch": guard.epoch,
+                        "rcu_epoch": guard_epoch,
                         "kv_sha256": updated_cache.sha256(),
                         "kv_provenance_sha256": updated_cache.full_provenance_sha256(),
                         "last_logits": last_logits.copy() if last_logits is not None else None,
                         "segments": tuple(cur_segments),
                     }
         finally:
-            self.rcu_pool.release_reader(guard)
+            if guard is not None:
+                self.rcu_pool.release_reader(guard)
 
         if need_retry_on_live_epoch:
             if _epoch_retry >= 4:
@@ -7691,25 +7713,23 @@ class OursGContinualEngine:
     def unlearn_skill(self, skill_id: str) -> Dict[str, Any]:
         """Exact `Hot == Cold` 28-layer unlearning + sticky C* tombstone + 6-lane `ForkKVCache` replay."""
         with self._write_lock:
-            if not self.rcu_pool.can_stage():
+            if not self.rcu_pool.wait_for_free_slot():
                 raise RuntimeError(
                     f"RCU restage obstruction: all {self.rcu_pool.n_slots} slots are ACTIVE or pinned RETIRED!"
                 )
             was_active = skill_id in self.sidecars
-            ev = self.ledger.excise_skill(skill_id)
-            self._serving_fenced_reason = f"EXCISE_IN_PROGRESS:{skill_id}"
             try:
+                ev = self.ledger.excise_skill(skill_id)
                 self.router.hot_excise(skill_id, update_cstar=False)
                 self.sidecars.pop(skill_id, None)
                 self._enrollment_specs.pop(skill_id, None)
                 epoch = self.rcu_pool.stage_and_commit(self.serve_state_sha256())
-                self._serving_fenced_reason = None
-            except Exception as exc:
+            except BaseException as exc:
                 self._serving_fenced_reason = f"POST_EXCISE_INCOMPLETE:{skill_id}:{type(exc).__name__}"
                 raise
             try:
                 replay_stats = self._reconcile_all_sessions_fork_kv(skill_id)
-            except Exception as exc:
+            except BaseException as exc:
                 self._serving_fenced_reason = f"POST_EXCISE_KV_REPLAY_FAILED:{skill_id}:{type(exc).__name__}"
                 raise
             return {
@@ -8102,6 +8122,7 @@ class HuggingFaceGatedLoRAManager:
         self._cache_generation: int = 0
         self._skill_cache_lru: "OrderedDict[str, None]" = OrderedDict()
         self._device_tensor_cache: Dict[Tuple[str, str, int, str, str], Tuple[Any, Any, bool]] = {}
+        self._sidecar_digest_cache: Dict[Tuple[str, int], str] = {}
         self._standalone_handles: List[Any] = []
         self._session_lock = threading.RLock()
         self.sessions: Dict[str, ForkKVCache] = {}
@@ -8424,27 +8445,33 @@ class HuggingFaceGatedLoRAManager:
         *,
         sidecars_override: Optional[Dict[str, ExactQuantized28LayerLoRASidecar]] = None,
     ) -> Optional[Tuple[Any, Any, bool]]:
-        sc_map = sidecars_override if sidecars_override is not None else self.sidecars
-        sc = sc_map.get(skill_id)
+        if sidecars_override is not None:
+            sc = sidecars_override.get(skill_id)
+        else:
+            with self._cache_lock:
+                sc = self.sidecars.get(skill_id)
         if sc is None or layer_idx <= sc.l_star:
             return None
         mod = sc.modules.get((layer_idx, module_name))
         if mod is None:
             return None
-        use_cache = (sidecars_override is None) or (self.sidecars.get(skill_id) is sc)
         dev_key = str(device)
-        d_cache = getattr(self, "_sidecar_digest_cache", None)
-        if d_cache is None:
-            d_cache = {}
-            self._sidecar_digest_cache = d_cache
         sc_key = (skill_id, id(sc))
-        sc_ver = d_cache.get(sc_key)
+        gen = 0
+        with self._cache_lock:
+            use_cache = (sidecars_override is None) or (self.sidecars.get(skill_id) is sc)
+            d_cache = getattr(self, "_sidecar_digest_cache", None)
+            if d_cache is None:
+                d_cache = {}
+                self._sidecar_digest_cache = d_cache
+            sc_ver = d_cache.get(sc_key)
         if sc_ver is None:
             sc_ver = sc.canonical_digest()
             if use_cache:
-                d_cache[sc_key] = sc_ver
+                with self._cache_lock:
+                    if self.sidecars.get(skill_id) is sc:
+                        self._sidecar_digest_cache[sc_key] = sc_ver
         cache_key = (skill_id, sc_ver, layer_idx, module_name, dev_key)
-        gen = 0
         if use_cache:
             with self._cache_lock:
                 gen = self._cache_generation
@@ -8890,10 +8917,10 @@ class HuggingFaceGatedLoRAManager:
             allowed, _ = self.cstar.check_sticky_guard(sidecar.skill_id, role_key=role_key)
             if not allowed:
                 return False
-        self.sidecars[sidecar.skill_id] = sidecar
-        self._state_epoch += 1
-        # Evict any stale cache entries for `skill_id` and bump cache generation (`VF-0083`, `VF-0262`)
+        # Update sidecars, state epoch, and invalidate stale caches atomically under `_cache_lock`
         with self._cache_lock:
+            self.sidecars[sidecar.skill_id] = sidecar
+            self._state_epoch += 1
             self._cache_generation += 1
             self._skill_cache_lru.pop(sidecar.skill_id, None)
             stale_keys = [k for k in self._device_tensor_cache if k[0] == sidecar.skill_id]
@@ -8901,7 +8928,7 @@ class HuggingFaceGatedLoRAManager:
                 self._device_tensor_cache.pop(k, None)
             d_cache = getattr(self, "_sidecar_digest_cache", None)
             if d_cache is not None:
-                for dk in [k for k in d_cache if k[0] == sidecar.skill_id]:
+                for dk in [k for k in list(d_cache.keys()) if k[0] == sidecar.skill_id]:
                     d_cache.pop(dk, None)
             lru_p4 = getattr(self, "_pinned_lru_cache", None)
             if lru_p4 is not None:
@@ -8932,11 +8959,11 @@ class HuggingFaceGatedLoRAManager:
     ) -> bool:
         if update_cstar:
             self.cstar.excise(skill_id)
-        removed = self.sidecars.pop(skill_id, None)
-        # Always bump `_state_epoch` on any excision (including SAFETY-only skills with no LoRA sidecar!)
-        if removed is not None or update_cstar:
-            self._state_epoch += 1
         with self._cache_lock:
+            removed = self.sidecars.pop(skill_id, None)
+            # Always bump `_state_epoch` on any excision (including SAFETY-only skills with no LoRA sidecar!)
+            if removed is not None or update_cstar:
+                self._state_epoch += 1
             self._cache_generation += 1
             self._skill_cache_lru.pop(skill_id, None)
             stale_keys = [k for k in self._device_tensor_cache if k[0] == skill_id]
@@ -8944,7 +8971,7 @@ class HuggingFaceGatedLoRAManager:
                 self._device_tensor_cache.pop(k, None)
             d_cache = getattr(self, "_sidecar_digest_cache", None)
             if d_cache is not None:
-                for dk in [k for k in d_cache if k[0] == skill_id]:
+                for dk in [k for k in list(d_cache.keys()) if k[0] == skill_id]:
                     d_cache.pop(dk, None)
             lru_p4 = getattr(self, "_pinned_lru_cache", None)
             if lru_p4 is not None:

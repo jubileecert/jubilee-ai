@@ -30,6 +30,7 @@ Zero `assert` statements (`python -O -B` safe). Pure NumPy + stdlib runtime.
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from dataclasses import dataclass
 from itertools import permutations
@@ -1159,7 +1160,11 @@ def calibrate_ghost_scores_chord(
         stop = min(n, start + tile)
         s0 = np.rint(p0[start:stop].astype(np.float64) @ d0_f64.T).astype(np.int64)
         s1 = np.rint(p1[start:stop].astype(np.float64) @ d1_f64.T).astype(np.int64)
-        adj = np.minimum(s0, s1) - bias[None, :]
+        # Overflow/underflow-free exact saturation matching C99 `chord_sub_pos_sat` (`W2-09-S04-F06`)
+        ms_ord = np.minimum(s0, s1).astype(np.uint64) ^ np.uint64(0x8000000000000000)
+        br_ord = bias[None, :].astype(np.uint64) ^ np.uint64(0x8000000000000000)
+        diff_u64 = np.where(ms_ord > br_ord, ms_ord, br_ord) - br_ord
+        adj = np.minimum(diff_u64, np.uint64(0x7FFFFFFFFFFFFFFF)).astype(np.int64)
         for loc in range(stop - start):
             row = adj[loc]
             row[start + loc] = 0
@@ -1306,7 +1311,12 @@ def calibrate_reader_abstain_bias(
     neg_margins: List[float] = []
     for is_pos, q, cands in _SYNTHETIC_CAL_PROBES:
         s_a, s_b, s_c, s_n = score_fn(q, cands)
-        margin = max(float(s_a), float(s_b), float(s_c)) - float(s_n)
+        vals = (float(s_a), float(s_b), float(s_c), float(s_n))
+        if not all(math.isfinite(v) for v in vals):
+            raise ValueError("calibrate_reader_abstain_bias received non-finite reader score")
+        margin = max(vals[0], vals[1], vals[2]) - vals[3]
+        if not math.isfinite(margin):
+            raise ValueError("calibrate_reader_abstain_bias computed non-finite margin")
         if is_pos:
             pos_margins.append(margin)
         else:
@@ -1314,6 +1324,8 @@ def calibrate_reader_abstain_bias(
     pos_lo = float(np.percentile(pos_margins, 25))
     neg_hi = float(np.percentile(neg_margins, 75))
     bias = 0.5 * (pos_lo + neg_hi)
+    if not math.isfinite(bias):
+        raise ValueError("calibrate_reader_abstain_bias computed non-finite bias")
     return float(max(-12.0, min(12.0, bias)))
 
 
@@ -1327,15 +1339,30 @@ class CalibratedValueBlindReader:
         n_bias: Optional[float] = None,
     ) -> None:
         self._score_fn = score_fn
-        self.n_bias: float = (
-            calibrate_reader_abstain_bias(score_fn) if n_bias is None else float(n_bias)
-        )
+        if n_bias is None:
+            self.n_bias: float = calibrate_reader_abstain_bias(score_fn)
+        else:
+            if isinstance(n_bias, bool):
+                raise ValueError("n_bias must be a finite real number, not bool")
+            nb = float(n_bias)
+            if not math.isfinite(nb):
+                raise ValueError("n_bias must be finite")
+            self.n_bias = nb
 
     def __call__(self, query: str, masked_cands: Tuple[str, str, str]) -> Optional[int]:
         s_a, s_b, s_c, s_n = self._score_fn(query, masked_cands)
-        scores = (float(s_a), float(s_b), float(s_c), float(s_n) + self.n_bias)
-        best_i = int(np.argmax(scores))
-        return None if best_i == 3 else best_i
+        raw = (float(s_a), float(s_b), float(s_c), float(s_n))
+        if not all(math.isfinite(v) for v in raw):
+            return None
+        adj_n = raw[3] + self.n_bias
+        if not math.isfinite(adj_n):
+            return None
+        # Fail-closed abstention on exact ties with abstain logit `adj_n` or top-candidate ties (`W2-09-S04-F07`)
+        cands = (raw[0], raw[1], raw[2])
+        best_c = max(cands)
+        if best_c <= adj_n or cands.count(best_c) != 1:
+            return None
+        return cands.index(best_c)
 
 
 __all__ = [

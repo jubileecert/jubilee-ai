@@ -31,6 +31,7 @@ DEFAULT_MAX_CONTAINER_DEPTH: int = 128
 DEFAULT_MAX_CONTAINER_ITEMS: int = 1_000_000
 DEFAULT_MAX_ARRAY_ELEMENTS: int = 64_000_000
 DEFAULT_MAX_ARRAY_BYTES: int = 512 * 1024 * 1024
+DEFAULT_MAX_TLV_BYTES: int = 64 * 1024 * 1024
 
 _TLV_CODEC_VERSION: int = 2
 
@@ -239,13 +240,17 @@ def _scan_python_seq_for_forbidden(
     max_items: int = DEFAULT_MAX_CONTAINER_ITEMS,
     max_elements: int = DEFAULT_MAX_ARRAY_ELEMENTS,
     max_bytes: int = DEFAULT_MAX_ARRAY_BYTES,
+    target_itemsize: int = 1,
 ) -> None:
     """Pre-asarray recursive guard rejecting mixed `[True, 1]`, nested bool/NaT ndarrays,
-    non-numeric sequences (`deque`, etc.), Enum subclasses, strings, bytes, cycles, and deep nesting."""
+    non-numeric sequences (`deque`, etc.), Enum subclasses, strings, bytes, cycles, deep nesting,
+    and cumulative element/byte budget overruns BEFORE `np.asarray` allocation (`W2-10-S07-F06`)."""
     if depth > max_depth:
         raise ValueError(f"{name} exceeded maximum nesting depth ({max_depth}).")
     if budget is None:
-        budget = [0]
+        budget = [0, 0, 0]
+    elif len(budget) < 3:
+        budget.extend([0] * (3 - len(budget)))
     budget[0] += 1
     if budget[0] > max_items:
         raise ValueError(f"{name} exceeded maximum scanned object budget ({max_items}).")
@@ -255,6 +260,12 @@ def _scan_python_seq_for_forbidden(
     if _is_bool_like(obj):
         if not allow_bool:
             raise ValueError(f"{name} must be numeric, not contain bool element {obj!r}.")
+        budget[1] += 1
+        budget[2] += max(1, target_itemsize)
+        if budget[1] > max_elements:
+            raise ValueError(f"{name} cumulative element count {budget[1]} exceeds max_elements={max_elements}.")
+        if budget[2] > max_bytes:
+            raise ValueError(f"{name} cumulative byte size {budget[2]} exceeds max_bytes={max_bytes}.")
         return
     if isinstance(obj, (str, bytes, bytearray, memoryview, dict, set, frozenset)):
         raise ValueError(f"{name} must be numeric, not contain {type(obj).__name__} element.")
@@ -273,6 +284,14 @@ def _scan_python_seq_for_forbidden(
                 max_elements=max_elements,
                 max_bytes=max_bytes,
             )
+            add_elems = int(obj.size)
+            add_bytes = max(int(obj.nbytes), add_elems * target_itemsize)
+            budget[1] += add_elems
+            budget[2] += add_bytes
+            if budget[1] > max_elements:
+                raise ValueError(f"{name} cumulative element count {budget[1]} exceeds max_elements={max_elements}.")
+            if budget[2] > max_bytes:
+                raise ValueError(f"{name} cumulative byte size {budget[2]} exceeds max_bytes={max_bytes}.")
             return
         if isinstance(obj, np_mod.generic):
             arr0 = np_mod.asarray(obj)
@@ -285,6 +304,12 @@ def _scan_python_seq_for_forbidden(
                 max_elements=max_elements,
                 max_bytes=max_bytes,
             )
+            budget[1] += 1
+            budget[2] += max(int(arr0.nbytes), target_itemsize)
+            if budget[1] > max_elements:
+                raise ValueError(f"{name} cumulative element count {budget[1]} exceeds max_elements={max_elements}.")
+            if budget[2] > max_bytes:
+                raise ValueError(f"{name} cumulative byte size {budget[2]} exceeds max_bytes={max_bytes}.")
             return
 
     if isinstance(obj, (numbers.Real, numbers.Complex)):
@@ -296,8 +321,19 @@ def _scan_python_seq_for_forbidden(
                 raise ValueError(f"{name} contains out-of-range complex leaf {obj!r}: {exc}") from exc
             if not (math.isfinite(r_f) and math.isfinite(i_f)):
                 raise ValueError(f"{name} contains non-finite complex leaf {obj!r}.")
-        elif isinstance(obj, float) and not math.isfinite(obj):
-            raise ValueError(f"{name} contains non-finite float leaf {obj!r}.")
+            scalar_bytes = max(16, target_itemsize)
+        elif isinstance(obj, float):
+            if not math.isfinite(obj):
+                raise ValueError(f"{name} contains non-finite float leaf {obj!r}.")
+            scalar_bytes = max(1, target_itemsize)
+        else:
+            scalar_bytes = max(1, target_itemsize)
+        budget[1] += 1
+        budget[2] += scalar_bytes
+        if budget[1] > max_elements:
+            raise ValueError(f"{name} cumulative element count {budget[1]} exceeds max_elements={max_elements}.")
+        if budget[2] > max_bytes:
+            raise ValueError(f"{name} cumulative byte size {budget[2]} exceeds max_bytes={max_bytes}.")
         return
 
     if isinstance(obj, (list, tuple, collections.abc.Sequence)):
@@ -318,6 +354,7 @@ def _scan_python_seq_for_forbidden(
                     max_items=max_items,
                     max_elements=max_elements,
                     max_bytes=max_bytes,
+                    target_itemsize=target_itemsize,
                 )
         finally:
             seen.discard(oid)
@@ -405,6 +442,8 @@ def require_finite_array(
     if isinstance(arr, np.ma.MaskedArray):
         raise ValueError(f"{name} must not be a np.ma.MaskedArray (masked entries cannot be silently unmasked).")
 
+    target_itemsize = int(np.dtype(dtype).itemsize) if dtype is not None else 1
+
     if not isinstance(arr, np.ndarray):
         _scan_python_seq_for_forbidden(
             arr,
@@ -413,10 +452,11 @@ def require_finite_array(
             seen=set(),
             depth=0,
             max_depth=max_depth_i,
-            budget=[0],
+            budget=[0, 0, 0],
             max_items=DEFAULT_MAX_CONTAINER_ITEMS,
             max_elements=max_elements_i,
             max_bytes=max_bytes_i,
+            target_itemsize=target_itemsize,
         )
 
     try:
@@ -588,6 +628,16 @@ def _dtype_identity_bytes(dt: Any) -> bytes:
     return f"{dt_str}:{dt.char}:{int(dt.itemsize)}".encode("ascii")
 
 
+def _charge_tlv_bytes(budget: list[int], n_bytes: int, max_output_bytes: int) -> None:
+    if len(budget) < 2:
+        budget.append(0)
+    budget[1] += int(n_bytes)
+    if budget[1] > max_output_bytes:
+        raise ValueError(
+            f"encode_typed_tlv cumulative output byte size {budget[1]} exceeds max_output_bytes={max_output_bytes}."
+        )
+
+
 def _encode_ndarray_tlv(
     arr_in: "np.ndarray",
     *,
@@ -596,20 +646,23 @@ def _encode_ndarray_tlv(
     max_depth: int = DEFAULT_MAX_CONTAINER_DEPTH,
     budget: Optional[list[int]] = None,
     max_items: int = DEFAULT_MAX_CONTAINER_ITEMS,
+    max_output_bytes: int = DEFAULT_MAX_TLV_BYTES,
 ) -> bytes:
     import numpy as np
 
     if depth > max_depth:
         raise ValueError(f"Structured np.ndarray exceeded maximum nesting depth ({max_depth}) in encode_typed_tlv.")
     if budget is None:
-        budget = [0]
+        budget = [0, 0]
+    elif len(budget) < 2:
+        budget.append(0)
     if isinstance(arr_in, np.ma.MaskedArray):
         raise ValueError("np.ma.MaskedArray must be encoded via _TAG_MASKED_NDARRAY, not raw _encode_ndarray_tlv.")
     if arr_in.dtype.hasobject:
         raise ValueError("Object-dtype np.ndarray forbidden in encode_typed_tlv (pointer non-determinism).")
-    if int(arr_in.size) > DEFAULT_MAX_ARRAY_ELEMENTS or int(arr_in.nbytes) > DEFAULT_MAX_ARRAY_BYTES:
+    if int(arr_in.size) > DEFAULT_MAX_ARRAY_ELEMENTS or int(arr_in.nbytes) > min(DEFAULT_MAX_ARRAY_BYTES, max_output_bytes):
         raise ValueError(
-            f"np.ndarray exceeds TLV resource budget (size={arr_in.size}, nbytes={arr_in.nbytes})."
+            f"np.ndarray exceeds TLV resource budget (size={arr_in.size}, nbytes={arr_in.nbytes}, max_output_bytes={max_output_bytes})."
         )
 
     # Capture EXACT shape & ndim BEFORE creating a contiguous copy (`np.ascontiguousarray` coerces 0-D -> 1-D!).
@@ -639,6 +692,7 @@ def _encode_ndarray_tlv(
                 max_depth=max_depth,
                 budget=budget,
                 max_items=max_items,
+                max_output_bytes=max_output_bytes,
             )
             field_chunks.append(
                 _lp_bytes(fname_b)
@@ -651,15 +705,18 @@ def _encode_ndarray_tlv(
                     max_depth=max_depth,
                     budget=budget,
                     max_items=max_items,
+                    max_output_bytes=max_output_bytes,
                 )
             )
-        return (
+        out_struct = (
             _TAG_STRUCTURED_NDARRAY
             + _lp_bytes(meta_bytes)
             + _lp_bytes(shape_bytes)
             + _u64_be(len(field_chunks))
             + b"".join(field_chunks)
         )
+        _charge_tlv_bytes(budget, 1 + 8 + len(meta_bytes) + 8 + len(shape_bytes) + 8, max_output_bytes)
+        return out_struct
 
     if arr_in.dtype.kind in ("M", "m"):
         if np.any(np.isnat(arr_in)):
@@ -689,6 +746,7 @@ def _encode_ndarray_tlv(
     else:
         arr = np.asarray(arr, order="C")
 
+    _charge_tlv_bytes(budget, 1 + 8 + len(dt_identity) + 8 + len(shape_bytes) + 8 + int(arr_in.nbytes), max_output_bytes)
     raw_bytes = arr.tobytes()
     if arr.dtype.kind == "U" and raw_bytes:
         u32 = np.frombuffer(raw_bytes, dtype="<u4")
@@ -728,6 +786,7 @@ def _encode_memoryview_tlv(
     max_depth: int = DEFAULT_MAX_CONTAINER_DEPTH,
     budget: Optional[list[int]] = None,
     max_items: int = DEFAULT_MAX_CONTAINER_ITEMS,
+    max_output_bytes: int = DEFAULT_MAX_TLV_BYTES,
 ) -> bytes:
     """Encode memoryview preserving format, ndim, shape, and delegating payload validation/framing
     to `_encode_ndarray_tlv` (eliminating padded-struct heap leaks and validating all structured fields)."""
@@ -737,8 +796,8 @@ def _encode_memoryview_tlv(
     ndim = int(mv.ndim)
     shape = tuple(int(d) for d in mv.shape)
     shape_bytes = _u64_be(ndim) + b"".join(_u64_be(d) for d in shape)
-    if int(mv.nbytes) > DEFAULT_MAX_ARRAY_BYTES:
-        raise ValueError(f"memoryview byte size {mv.nbytes} exceeds max_bytes={DEFAULT_MAX_ARRAY_BYTES}.")
+    if int(mv.nbytes) > min(DEFAULT_MAX_ARRAY_BYTES, max_output_bytes):
+        raise ValueError(f"memoryview byte size {mv.nbytes} exceeds max_bytes={min(DEFAULT_MAX_ARRAY_BYTES, max_output_bytes)}.")
     try:
         arr = np.asarray(mv)
     except Exception as exc:
@@ -754,7 +813,10 @@ def _encode_memoryview_tlv(
         max_depth=max_depth,
         budget=budget,
         max_items=max_items,
+        max_output_bytes=max_output_bytes,
     )
+    if budget is not None:
+        _charge_tlv_bytes(budget, 1 + 8 + len(fmt_b) + 8 + len(shape_bytes) + 8, max_output_bytes)
     return _TAG_MEMORYVIEW + _lp_bytes(fmt_b) + _lp_bytes(shape_bytes) + _lp_bytes(payload_tlv)
 
 
@@ -766,6 +828,7 @@ def _encode_typed_tlv_inner(
     max_depth: int,
     budget: list[int],
     max_items: int,
+    max_output_bytes: int = DEFAULT_MAX_TLV_BYTES,
 ) -> bytes:
     if depth > max_depth:
         raise ValueError(f"Container exceeded maximum nesting depth ({max_depth}) in encode_typed_tlv.")
@@ -774,12 +837,14 @@ def _encode_typed_tlv_inner(
         raise ValueError(f"Object exceeded maximum encoded item budget ({max_items}) in encode_typed_tlv.")
 
     if obj is None:
+        _charge_tlv_bytes(budget, 1, max_output_bytes)
         return _TAG_NULL
 
     # Enum MUST precede str/int because StrEnum / IntEnum inherit from str/int!
     if isinstance(obj, Enum):
         cls_name = require_utf8_str(f"{type(obj).__module__}.{type(obj).__qualname__}", "enum_class").encode("utf-8")
         mem_name = require_utf8_str(str(obj.name), "enum_name").encode("utf-8")
+        _charge_tlv_bytes(budget, 1 + 8 + len(cls_name) + 8 + len(mem_name), max_output_bytes)
         return (
             _TAG_ENUM
             + _lp_bytes(cls_name)
@@ -791,6 +856,7 @@ def _encode_typed_tlv_inner(
                 max_depth=max_depth,
                 budget=budget,
                 max_items=max_items,
+                max_output_bytes=max_output_bytes,
             )
         )
 
@@ -798,14 +864,21 @@ def _encode_typed_tlv_inner(
     obj_type = type(obj)
 
     if obj_type is bool:
+        _charge_tlv_bytes(budget, 2, max_output_bytes)
         return _TAG_BOOL + (b"\x01" if obj else b"\x00")
 
     np_mod = sys.modules.get("numpy")
     if np_mod is not None and isinstance(obj, np_mod.generic):
         # Preserve exact NumPy scalar dtype (`np.float32(1.5) != np.float64(1.5) != np.longdouble(1.5) != 1.5`)
         arr0 = np_mod.asarray(obj)
+        _charge_tlv_bytes(budget, 1, max_output_bytes)
         return _TAG_NP_SCALAR + _encode_ndarray_tlv(
-            arr0, depth=depth + 1, max_depth=max_depth, budget=budget, max_items=max_items
+            arr0,
+            depth=depth + 1,
+            max_depth=max_depth,
+            budget=budget,
+            max_items=max_items,
+            max_output_bytes=max_output_bytes,
         )
 
     if obj_type is fractions.Fraction:
@@ -813,46 +886,60 @@ def _encode_typed_tlv_inner(
         den = int(obj.denominator)
         nb = num.to_bytes(max(1, (num.bit_length() + 8) // 8), byteorder="big", signed=True)
         db = den.to_bytes(max(1, (den.bit_length() + 8) // 8), byteorder="big", signed=True)
+        _charge_tlv_bytes(budget, 1 + 8 + len(nb) + 8 + len(db), max_output_bytes)
         return _TAG_FRACTION + _lp_bytes(nb) + _lp_bytes(db)
 
     if obj_type is decimal.Decimal:
         sign_b, dig_b, exp_i = _canonical_decimal_components(obj)
         exp_b = exp_i.to_bytes(max(1, (exp_i.bit_length() + 8) // 8), byteorder="big", signed=True)
+        _charge_tlv_bytes(budget, 2 + 8 + len(dig_b) + 8 + len(exp_b), max_output_bytes)
         return _TAG_DECIMAL + sign_b + _lp_bytes(dig_b) + _lp_bytes(exp_b)
 
     if obj_type is int:
         iv = int(obj)
         nbytes = max(1, (iv.bit_length() + 8) // 8)
+        _charge_tlv_bytes(budget, 1 + 8 + nbytes, max_output_bytes)
         raw_i = iv.to_bytes(nbytes, byteorder="big", signed=True)
         return _TAG_INT + _lp_bytes(raw_i)
 
     if obj_type is float:
         fv = canonical_signed_zero(obj)
+        _charge_tlv_bytes(budget, 9, max_output_bytes)
         return _TAG_FLOAT + struct.pack(">d", fv)
 
     if obj_type is complex:
         rv = canonical_signed_zero(obj.real)
         iv_f = canonical_signed_zero(obj.imag)
+        _charge_tlv_bytes(budget, 17, max_output_bytes)
         return _TAG_COMPLEX + struct.pack(">dd", rv, iv_f)
 
     if isinstance(obj, PurePath):
         flavor_b = require_utf8_str(f"{obj_type.__module__}.{obj_type.__qualname__}", "path_class").encode("utf-8")
         part_chunks = [_lp_bytes(require_utf8_str(part, "path_part").encode("utf-8")) for part in obj.parts]
+        _charge_tlv_bytes(budget, 1 + 8 + len(flavor_b) + 8 + sum(len(c) for c in part_chunks), max_output_bytes)
         return _TAG_PATH + _lp_bytes(flavor_b) + _u64_be(len(part_chunks)) + b"".join(part_chunks)
 
     if obj_type is str:
         raw_s = require_utf8_str(obj, "str").encode("utf-8")
+        _charge_tlv_bytes(budget, 1 + 8 + len(raw_s), max_output_bytes)
         return _TAG_STR + _lp_bytes(raw_s)
 
     if obj_type is bytes:
+        _charge_tlv_bytes(budget, 1 + 8 + len(obj), max_output_bytes)
         return _TAG_BYTES + _lp_bytes(obj)
 
     if obj_type is bytearray:
+        _charge_tlv_bytes(budget, 1 + 8 + len(obj), max_output_bytes)
         return _TAG_BYTEARRAY + _lp_bytes(bytes(obj))
 
     if obj_type is memoryview:
         return _encode_memoryview_tlv(
-            obj, depth=depth + 1, max_depth=max_depth, budget=budget, max_items=max_items
+            obj,
+            depth=depth + 1,
+            max_depth=max_depth,
+            budget=budget,
+            max_items=max_items,
+            max_output_bytes=max_output_bytes,
         )
 
     if np_mod is not None:
@@ -863,6 +950,7 @@ def _encode_typed_tlv_inner(
                 max_depth=max_depth,
                 budget=budget,
                 max_items=max_items,
+                max_output_bytes=max_output_bytes,
             )
             mask_tlv = _encode_ndarray_tlv(
                 np_mod.asarray(np_mod.ma.getmaskarray(obj), dtype=np_mod.bool_),
@@ -870,6 +958,7 @@ def _encode_typed_tlv_inner(
                 max_depth=max_depth,
                 budget=budget,
                 max_items=max_items,
+                max_output_bytes=max_output_bytes,
             )
             fill_tlv = _encode_typed_tlv_inner(
                 obj.fill_value,
@@ -878,11 +967,18 @@ def _encode_typed_tlv_inner(
                 max_depth=max_depth,
                 budget=budget,
                 max_items=max_items,
+                max_output_bytes=max_output_bytes,
             )
+            _charge_tlv_bytes(budget, 1 + 24, max_output_bytes)
             return _TAG_MASKED_NDARRAY + _lp_bytes(data_tlv) + _lp_bytes(mask_tlv) + _lp_bytes(fill_tlv)
         if obj_type is np_mod.ndarray:
             return _encode_ndarray_tlv(
-                obj, depth=depth + 1, max_depth=max_depth, budget=budget, max_items=max_items
+                obj,
+                depth=depth + 1,
+                max_depth=max_depth,
+                budget=budget,
+                max_items=max_items,
+                max_output_bytes=max_output_bytes,
             )
 
     if obj_type is list:
@@ -891,9 +987,16 @@ def _encode_typed_tlv_inner(
             raise ValueError("Cyclic list forbidden in encode_typed_tlv.")
         seen.add(oid)
         try:
+            _charge_tlv_bytes(budget, 9, max_output_bytes)
             parts = [
                 _encode_typed_tlv_inner(
-                    item, seen, depth=depth + 1, max_depth=max_depth, budget=budget, max_items=max_items
+                    item,
+                    seen,
+                    depth=depth + 1,
+                    max_depth=max_depth,
+                    budget=budget,
+                    max_items=max_items,
+                    max_output_bytes=max_output_bytes,
                 )
                 for item in obj
             ]
@@ -907,9 +1010,16 @@ def _encode_typed_tlv_inner(
             raise ValueError("Cyclic tuple forbidden in encode_typed_tlv.")
         seen.add(oid)
         try:
+            _charge_tlv_bytes(budget, 9, max_output_bytes)
             parts = [
                 _encode_typed_tlv_inner(
-                    item, seen, depth=depth + 1, max_depth=max_depth, budget=budget, max_items=max_items
+                    item,
+                    seen,
+                    depth=depth + 1,
+                    max_depth=max_depth,
+                    budget=budget,
+                    max_items=max_items,
+                    max_output_bytes=max_output_bytes,
                 )
                 for item in obj
             ]
@@ -918,18 +1028,32 @@ def _encode_typed_tlv_inner(
             seen.discard(oid)
 
     if obj_type is set:
+        _charge_tlv_bytes(budget, 9, max_output_bytes)
         parts = sorted(
             _encode_typed_tlv_inner(
-                item, seen, depth=depth + 1, max_depth=max_depth, budget=budget, max_items=max_items
+                item,
+                seen,
+                depth=depth + 1,
+                max_depth=max_depth,
+                budget=budget,
+                max_items=max_items,
+                max_output_bytes=max_output_bytes,
             )
             for item in obj
         )
         return _TAG_SET + _u64_be(len(parts)) + b"".join(parts)
 
     if obj_type is frozenset:
+        _charge_tlv_bytes(budget, 9, max_output_bytes)
         parts = sorted(
             _encode_typed_tlv_inner(
-                item, seen, depth=depth + 1, max_depth=max_depth, budget=budget, max_items=max_items
+                item,
+                seen,
+                depth=depth + 1,
+                max_depth=max_depth,
+                budget=budget,
+                max_items=max_items,
+                max_output_bytes=max_output_bytes,
             )
             for item in obj
         )
@@ -941,6 +1065,7 @@ def _encode_typed_tlv_inner(
             raise ValueError("Cyclic OrderedDict forbidden in encode_typed_tlv.")
         seen.add(oid)
         try:
+            _charge_tlv_bytes(budget, 9, max_output_bytes)
             od_items: list[bytes] = []
             for k, v in obj.items():
                 if type(k) is not str:
@@ -948,10 +1073,17 @@ def _encode_typed_tlv_inner(
                         f"encode_typed_tlv requires strict str dictionary keys; got {type(k).__name__}."
                     )
                 kb = require_utf8_str(k, "dict_key").encode("utf-8")
+                _charge_tlv_bytes(budget, 8 + len(kb), max_output_bytes)
                 od_items.append(
                     _lp_bytes(kb)
                     + _encode_typed_tlv_inner(
-                        v, seen, depth=depth + 1, max_depth=max_depth, budget=budget, max_items=max_items
+                        v,
+                        seen,
+                        depth=depth + 1,
+                        max_depth=max_depth,
+                        budget=budget,
+                        max_items=max_items,
+                        max_output_bytes=max_output_bytes,
                     )
                 )
             return _TAG_ORDERED_DICT + _u64_be(len(od_items)) + b"".join(od_items)
@@ -964,6 +1096,7 @@ def _encode_typed_tlv_inner(
             raise ValueError("Cyclic dict forbidden in encode_typed_tlv.")
         seen.add(oid)
         try:
+            _charge_tlv_bytes(budget, 9, max_output_bytes)
             items: list[Tuple[bytes, bytes]] = []
             for k, v in obj.items():
                 if type(k) is not str:
@@ -971,11 +1104,18 @@ def _encode_typed_tlv_inner(
                         f"encode_typed_tlv requires strict str dictionary keys to prevent key-collision smuggling; got {type(k).__name__}."
                     )
                 kb = require_utf8_str(k, "dict_key").encode("utf-8")
+                _charge_tlv_bytes(budget, 8 + len(kb), max_output_bytes)
                 items.append(
                     (
                         kb,
                         _encode_typed_tlv_inner(
-                            v, seen, depth=depth + 1, max_depth=max_depth, budget=budget, max_items=max_items
+                            v,
+                            seen,
+                            depth=depth + 1,
+                            max_depth=max_depth,
+                            budget=budget,
+                            max_items=max_items,
+                            max_output_bytes=max_output_bytes,
                         ),
                     )
                 )
@@ -993,6 +1133,7 @@ def encode_typed_tlv(
     *,
     max_depth: int = DEFAULT_MAX_CONTAINER_DEPTH,
     max_items: int = DEFAULT_MAX_CONTAINER_ITEMS,
+    max_output_bytes: int = DEFAULT_MAX_TLV_BYTES,
 ) -> bytes:
     """Prefix-free type-tagged injective TLV encoding (`lean/JubileeUnificationM1M5.lean:m3_encodeTLV_injective`).
 
@@ -1005,11 +1146,15 @@ def encode_typed_tlv(
       - `memoryview` format/ndim/shape preserved and float NaN/Inf rejected
       - `PurePosixPath` != `PureWindowsPath`, `Enum` != raw value, `bytes` != `bytearray`, `Fraction` exact
       - `-0.0` canonicalized identically to `+0.0` across floats, complex (0-D & N-D), and structured arrays
-      - `NaN`/`±Inf`/`NaT`, lone UTF-16 surrogates, cyclic containers, depth overflow, and non-`str` dict keys rejected fail-closed.
+      - `NaN`/`±Inf`/`NaT`, lone UTF-16 surrogates, cyclic containers, depth overflow, cumulative output byte overflow,
+        and non-`str` dict keys rejected fail-closed.
     """
     md = require_strict_int(max_depth, "max_depth", min_value=1)
     mi = require_strict_int(max_items, "max_items", min_value=1)
-    return _encode_typed_tlv_inner(obj, set(), depth=0, max_depth=md, budget=[0], max_items=mi)
+    mb = require_strict_int(max_output_bytes, "max_output_bytes", min_value=1)
+    return _encode_typed_tlv_inner(
+        obj, set(), depth=0, max_depth=md, budget=[0, 0], max_items=mi, max_output_bytes=mb
+    )
 
 
 def sha256_typed_tlv(
@@ -1017,9 +1162,12 @@ def sha256_typed_tlv(
     *,
     max_depth: int = DEFAULT_MAX_CONTAINER_DEPTH,
     max_items: int = DEFAULT_MAX_CONTAINER_ITEMS,
+    max_output_bytes: int = DEFAULT_MAX_TLV_BYTES,
 ) -> str:
     """SHA-256 hex digest over prefix-free type-tagged injective TLV bytes (`M3`)."""
-    return hashlib.sha256(encode_typed_tlv(obj, max_depth=max_depth, max_items=max_items)).hexdigest()
+    return hashlib.sha256(
+        encode_typed_tlv(obj, max_depth=max_depth, max_items=max_items, max_output_bytes=max_output_bytes)
+    ).hexdigest()
 
 
 __all__ = [

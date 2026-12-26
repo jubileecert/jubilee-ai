@@ -48,7 +48,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 class TestV100PlanetaryScale(unittest.TestCase):
     def test_01_precision_banded_accrual_frontier(self) -> None:
-        # Exact B=1 radical recurrence at T=65,536 matches theoretical 15.999834
+        # Exact B=1 radical recurrence at T=65,536 matches Astra's 15.999834
         k1, r = ja.one_tick_radical_optimum(65536)
         self.assertEqual(r.size, 65535)
         self.assertAlmostEqual(k1, 15.999834, places=5)
@@ -315,7 +315,7 @@ class TestV100PlanetaryScale(unittest.TestCase):
         self.assertEqual(ja.__version__, "10.3.3")
         src_dir = REPO_ROOT / "src" / "jubilee_ai"
         py_files = sorted(src_dir.glob("*.py"))
-        self.assertEqual(len(py_files), 69)
+        self.assertEqual(len(py_files), 72)  # includes the three Loom modules
         for p in py_files:
             raw = p.read_text(encoding="utf-8")
             tree = ast.parse(raw, filename=str(p))
@@ -441,7 +441,7 @@ class TestV100PlanetaryScale(unittest.TestCase):
         self.assertAlmostEqual(c1.signal_S / c2.signal_S, 4.0, places=10)
         self.assertAlmostEqual(c2.required_min_mu_at_target_eta / c1.required_min_mu_at_target_eta, 2.0, places=10)
 
-    def test_12_dual_frontier_crucible_c01_c04_regressions(self) -> None:
+    def test_12_astra_neon_crucible_c01_c04_regressions(self) -> None:
         # C01-01: Singular integer frame fails closed
         with self.assertRaises(ValueError):
             ja.CrossColumnRobustPrivatePool(dim=6, sketch_cols=6, clip_radius=1.0, grid_scale=1, basis_seed=523)

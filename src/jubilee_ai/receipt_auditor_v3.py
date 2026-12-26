@@ -30,7 +30,9 @@ pure Python + NumPy + `jubilee_ai`.
 from __future__ import annotations
 
 import hmac
+import json
 import math
+import re
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -47,6 +49,7 @@ from jubilee_ai.silicon import (
 )
 
 from .external_anchor_v3 import (
+    ExternalAnchorError,
     ExternalMonotonicAnchor,
     SignedAnchorCheckpoint,
     verify_local_against_external_witness,
@@ -55,7 +58,55 @@ from .external_anchor_v3 import (
 DEFAULT_V3_ALPHA: float = 0.05
 MIN_PREREGISTERED_SEEDS: int = 3
 MIN_BCA_BOOTSTRAP_SAMPLES: int = 1000
-_HEX_CHARS: frozenset[str] = frozenset("0123456789abcdefABCDEF")
+_LOWER_HEX_CHARS: frozenset[str] = frozenset("0123456789abcdef")
+_HEX_CHARS: frozenset[str] = _LOWER_HEX_CHARS
+_TOKEN_SPLIT_RE = re.compile(r"[^A-Z0-9]+")
+_NON_PROD_WORD_TOKENS: frozenset[str] = frozenset(
+    {
+        "DEV",
+        "EPHEMERAL",
+        "NON",
+        "MOCK",
+        "SYNTHETIC",
+        "TEST",
+        "TESTING",
+        "LOCAL",
+        "CSPRNG",
+        "STUB",
+        "DUMMY",
+        "UNVERIFIED",
+        "DEMO",
+        "DEBUG",
+        "ADHOC",
+        "FAKE",
+        "CHECKSUM",
+    }
+)
+_PROD_SIGNING_MODE_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "PRODUCTION",
+        "PROD",
+        "ENV_PROVIDED",
+        "ENV_ED25519",
+        "ENV_KEY",
+        "KMS",
+        "HSM",
+        "HSM_KMS",
+        "HSM_DEVICE_KMS",
+        "HARDWARE_HSM",
+        "HARDWARE_KMS",
+        "CLOUD_KMS",
+        "TPM",
+        "TPM_ATTESTED",
+        "TPM_DEVICE",
+        "ROOT_CREDENTIAL",
+        "ED25519_PRODUCTION",
+        "OFFLINE_ED25519",
+        "PROD_HSM",
+        "PROD_KMS",
+        "PROD_DEVICE_KMS",
+    }
+)
 
 
 def _is_strict_int(val: Any) -> bool:
@@ -72,7 +123,62 @@ def _is_finite_real(val: Any) -> bool:
 
 
 def _is_hex64(val: Any) -> bool:
-    return type(val) is str and len(val) == 64 and all(ch in _HEX_CHARS for ch in val)
+    return type(val) is str and len(val) == 64 and all(ch in _LOWER_HEX_CHARS for ch in val)
+
+
+def _is_hex128(val: Any) -> bool:
+    return type(val) is str and len(val) == 128 and all(ch in _LOWER_HEX_CHARS for ch in val)
+
+
+def _is_non_prod_epistemic_tag(val: Any) -> bool:
+    if not isinstance(val, str):
+        return False
+    tokens = {tok for tok in _TOKEN_SPLIT_RE.split(val.strip().upper()) if tok}
+    return bool(tokens & _NON_PROD_WORD_TOKENS)
+
+
+def _is_non_prod_signing_mode(val: Any) -> bool:
+    if val is None:
+        return False
+    if not isinstance(val, str):
+        return True
+    norm = val.strip().upper()
+    if not norm:
+        return True
+    tokens = {tok for tok in _TOKEN_SPLIT_RE.split(norm) if tok}
+    if tokens & _NON_PROD_WORD_TOKENS:
+        return True
+    return norm not in _PROD_SIGNING_MODE_ALLOWLIST
+
+
+def _extract_checkpoint_identity(
+    cp_obj: Any,
+) -> Optional[Tuple[str, int, int, int, str, str, str]]:
+    if isinstance(cp_obj, SignedAnchorCheckpoint):
+        return (
+            cp_obj.witness_id,
+            int(cp_obj.log_index),
+            int(cp_obj.snapshot_epoch),
+            int(cp_obj.commit_epoch),
+            cp_obj.tip_digest,
+            cp_obj.prev_log_hash,
+            cp_obj.entry_hash,
+        )
+    if isinstance(cp_obj, Mapping):
+        try:
+            cp = SignedAnchorCheckpoint.from_dict(cp_obj)
+        except (TypeError, ValueError):
+            return None
+        return (
+            cp.witness_id,
+            int(cp.log_index),
+            int(cp.snapshot_epoch),
+            int(cp.commit_epoch),
+            cp.tip_digest,
+            cp.prev_log_hash,
+            cp.entry_hash,
+        )
+    return None
 
 
 def _norm_cdf(z: float) -> float:
@@ -399,6 +505,8 @@ def audit_neg09_paired_stats_and_parity(
         # 2. Paired item-level outcomes across every executed seed
         raw_out = rec.get("per_seed_paired_outcomes")
         all_diffs: List[int] = []
+        per_seed_lens: List[int] = []
+        per_seed_deltas: List[float] = []
         n10 = 0
         n01 = 0
         n11 = 0
@@ -424,11 +532,14 @@ def audit_neg09_paired_stats_and_parity(
                     ):
                         outcomes_ok = False
                         break
+                    seed_diff_sum = 0
                     for c, b in zip(c_seq, b_seq):
                         if not (_is_strict_int(c) and c in (0, 1) and _is_strict_int(b) and b in (0, 1)):
                             outcomes_ok = False
                             break
-                        all_diffs.append(c - b)
+                        diff_i = c - b
+                        seed_diff_sum += diff_i
+                        all_diffs.append(diff_i)
                         if c == 1 and b == 0:
                             n10 += 1
                         elif c == 0 and b == 1:
@@ -439,9 +550,17 @@ def audit_neg09_paired_stats_and_parity(
                             n00 += 1
                     if not outcomes_ok:
                         break
+                    per_seed_lens.append(len(c_seq))
+                    per_seed_deltas.append(float(seed_diff_sum) / float(len(c_seq)))
 
         if not outcomes_ok or len(all_diffs) < 2:
             rec_reasons.append("NEG_09_INVALID_PAIRED_OUTCOMES")
+        else:
+            # Block unbalanced seed-padding and minority-seed masking (`W2-07-S05-F07`)
+            if len(set(per_seed_lens)) != 1:
+                rec_reasons.append("NEG_09_UNBALANCED_SEED_ITEM_COUNTS")
+            if sum(1 for d in per_seed_deltas if d > 0.0) <= (len(per_seed_deltas) // 2):
+                rec_reasons.append("NEG_09_SEED_MAJORITY_NOT_POSITIVE")
 
         # 3. Exact two-sided McNemar test re-derivation & statistical power
         alpha_raw = rec.get("alpha", DEFAULT_V3_ALPHA)
@@ -625,27 +744,43 @@ def audit_neg10_external_anchor_and_tree_binding(
     expected_anchor_public_key_hex: Optional[str] = None,
     expected_external_checkpoint: Optional[SignedAnchorCheckpoint | Mapping[str, Any]] = None,
     expected_store_key: Optional[str] = None,
+    expected_witness_id: Optional[str] = None,
     expected_engine_source_tree_sha256: Optional[str] = None,
     allow_non_publishable_dev: bool = False,
 ) -> Tuple[bool, List[str], Dict[str, Any]]:
     """Audit `NEG_10_EXTERNAL_MONOTONIC_ANCHOR_AND_V3_TREE_BINDING`.
 
     Checks all three mandatory v3.0 bindings:
-      10a. External monotonic witness anti-rollback verification (Wall F3) against BOTH
-           embedded witness checkpoint AND any live out-of-band external anchor / latest checkpoint.
+      10a. External monotonic witness anti-rollback & split-view verification (Wall F3) against
+           embedded witness checkpoint, expected checkpoint, and live out-of-band external anchor.
       10b. Live `engine_source_tree_sha256` equality against `compute_engine_source_tree_sha256()`.
-      10c. Prohibition of `DEV_CHECKSUM_ONLY` unless explicit non-publishable dev flags are set.
+      10c. Prohibition of `DEV_CHECKSUM_ONLY` and non-production signing/epistemic modes unless
+           explicit non-publishable dev flags and watermarks are present.
     """
     reasons: List[str] = []
 
     # --- 10a: External monotonic anti-rollback witness ---
-    resolved_anchor_pk: Optional[str] = expected_anchor_public_key_hex
+    resolved_anchor_pk: Optional[str] = expected_anchor_public_key_hex if isinstance(expected_anchor_public_key_hex, str) else None
+    if expected_anchor_public_key_hex is not None and not _is_hex64(expected_anchor_public_key_hex):
+        reasons.append("NEG_10_EXTERNAL_ANCHOR_KEY_CONFLICT")
     if external_anchor is not None:
-        if resolved_anchor_pk is not None and not hmac.compare_digest(
-            resolved_anchor_pk.lower(), external_anchor.public_key_hex.lower()
+        if resolved_anchor_pk is not None and _is_hex64(resolved_anchor_pk) and not hmac.compare_digest(
+            resolved_anchor_pk, external_anchor.public_key_hex
         ):
             reasons.append("NEG_10_EXTERNAL_ANCHOR_KEY_CONFLICT")
         resolved_anchor_pk = external_anchor.public_key_hex
+
+    resolved_witness_id: Optional[str] = expected_witness_id if isinstance(expected_witness_id, str) else None
+    if expected_witness_id is not None and not isinstance(expected_witness_id, str):
+        reasons.append("NEG_10_EXTERNAL_ANCHOR_WITNESS_ID_CONFLICT")
+    if external_anchor is not None:
+        if resolved_witness_id is not None and resolved_witness_id != external_anchor.witness_id:
+            reasons.append("NEG_10_EXTERNAL_ANCHOR_WITNESS_ID_CONFLICT")
+        resolved_witness_id = external_anchor.witness_id
+    elif expected_external_checkpoint is not None and resolved_witness_id is None:
+        exp_cp_id = _extract_checkpoint_identity(expected_external_checkpoint)
+        if exp_cp_id is not None:
+            resolved_witness_id = exp_cp_id[0]
 
     # Wall-F3 witness MUST live inside the cryptographically signed `payload` — never trust an unsigned outer envelope fallback (`W01-A06-F03`)!
     raw_witness = payload.get("external_anchor_witness")
@@ -675,18 +810,19 @@ def audit_neg10_external_anchor_and_tree_binding(
         elif not _is_strict_int(loc_ep) or loc_ep < 0 or not _is_hex64(loc_tip):
             reasons.append("NEG_10_EXTERNAL_ANCHOR_INVALID")
         else:
-            # Cross-check payload ledger_tip_digest if declared
+            # Cross-check payload ledger_tip_digest if declared (strict canonical lowercase hex, `W2-11-S04-F11`)
             if "ledger_tip_digest" in payload and payload["ledger_tip_digest"] is not None:
                 lt = payload["ledger_tip_digest"]
-                if not _is_hex64(lt) or not hmac.compare_digest(str(lt).lower(), str(loc_tip).lower()):
+                if not _is_hex64(lt) or not hmac.compare_digest(str(lt), str(loc_tip)):
                     reasons.append("NEG_10_EXTERNAL_ANCHOR_ROLLBACK")
 
             anchor_verdict_info = verify_local_against_external_witness(
                 local_epoch=loc_ep,
-                local_tip_digest=str(loc_tip).lower(),
+                local_tip_digest=str(loc_tip),
                 checkpoint=cp,
-                expected_public_key_hex=str(resolved_anchor_pk).lower(),
+                expected_public_key_hex=str(resolved_anchor_pk),
                 expected_store_key=expected_store_key or store_key,
+                expected_witness_id=resolved_witness_id,
                 local_integrity_ok=bool(loc_intact) if isinstance(loc_intact, bool) else False,
             )
             if anchor_verdict_info["verdict"] == "REJECT_ROLLBACK":
@@ -694,14 +830,17 @@ def audit_neg10_external_anchor_and_tree_binding(
             elif anchor_verdict_info["verdict"] != "ACCEPT":
                 reasons.append("NEG_10_EXTERNAL_ANCHOR_INVALID")
 
-            # Compare independently against BOTH expected_external_checkpoint AND live external_anchor (`B06-F02`)
+            embedded_id = _extract_checkpoint_identity(cp) if anchor_verdict_info["verdict"] == "ACCEPT" else None
+
+            # Compare independently against BOTH expected_external_checkpoint AND live external_anchor (`B06-F02`, `W2-07-S05-F01`)
             if expected_external_checkpoint is not None:
                 expected_cp_verdict_info = verify_local_against_external_witness(
                     local_epoch=loc_ep,
-                    local_tip_digest=str(loc_tip).lower(),
+                    local_tip_digest=str(loc_tip),
                     checkpoint=expected_external_checkpoint,
-                    expected_public_key_hex=str(resolved_anchor_pk).lower(),
+                    expected_public_key_hex=str(resolved_anchor_pk),
                     expected_store_key=expected_store_key or store_key,
+                    expected_witness_id=resolved_witness_id,
                     local_integrity_ok=bool(loc_intact) if isinstance(loc_intact, bool) else False,
                 )
                 live_anchor_verdict_info = expected_cp_verdict_info
@@ -711,28 +850,45 @@ def audit_neg10_external_anchor_and_tree_binding(
                 elif expected_cp_verdict_info["verdict"] != "ACCEPT":
                     if "NEG_10_EXTERNAL_ANCHOR_INVALID" not in reasons:
                         reasons.append("NEG_10_EXTERNAL_ANCHOR_INVALID")
+                else:
+                    exp_id = _extract_checkpoint_identity(expected_external_checkpoint)
+                    if embedded_id is not None and exp_id is not None and embedded_id != exp_id:
+                        if "NEG_10_EXTERNAL_ANCHOR_SPLIT_VIEW_CONFLICT" not in reasons:
+                            reasons.append("NEG_10_EXTERNAL_ANCHOR_SPLIT_VIEW_CONFLICT")
 
             if external_anchor is not None:
-                live_latest = external_anchor.latest_checkpoint(expected_store_key or store_key)
-                if live_latest is None:
-                    if "NEG_10_EXTERNAL_ANCHOR_NOT_PUBLISHED" not in reasons:
-                        reasons.append("NEG_10_EXTERNAL_ANCHOR_NOT_PUBLISHED")
+                live_latest: Optional[SignedAnchorCheckpoint] = None
+                try:
+                    live_latest = external_anchor.latest_checkpoint(expected_store_key or store_key)
+                except (ExternalAnchorError, ValueError, OSError, json.JSONDecodeError):
+                    if "NEG_10_EXTERNAL_ANCHOR_INVALID" not in reasons:
+                        reasons.append("NEG_10_EXTERNAL_ANCHOR_INVALID")
                 else:
-                    live_latest_verdict_info = verify_local_against_external_witness(
-                        local_epoch=loc_ep,
-                        local_tip_digest=str(loc_tip).lower(),
-                        checkpoint=live_latest,
-                        expected_public_key_hex=str(resolved_anchor_pk).lower(),
-                        expected_store_key=expected_store_key or store_key,
-                        local_integrity_ok=bool(loc_intact) if isinstance(loc_intact, bool) else False,
-                    )
-                    live_anchor_verdict_info = live_latest_verdict_info
-                    if live_latest_verdict_info["verdict"] == "REJECT_ROLLBACK":
-                        if "NEG_10_EXTERNAL_ANCHOR_ROLLBACK" not in reasons:
-                            reasons.append("NEG_10_EXTERNAL_ANCHOR_ROLLBACK")
-                    elif live_latest_verdict_info["verdict"] != "ACCEPT":
-                        if "NEG_10_EXTERNAL_ANCHOR_INVALID" not in reasons:
-                            reasons.append("NEG_10_EXTERNAL_ANCHOR_INVALID")
+                    if live_latest is None:
+                        if "NEG_10_EXTERNAL_ANCHOR_NOT_PUBLISHED" not in reasons:
+                            reasons.append("NEG_10_EXTERNAL_ANCHOR_NOT_PUBLISHED")
+                    else:
+                        live_latest_verdict_info = verify_local_against_external_witness(
+                            local_epoch=loc_ep,
+                            local_tip_digest=str(loc_tip),
+                            checkpoint=live_latest,
+                            expected_public_key_hex=str(resolved_anchor_pk),
+                            expected_store_key=expected_store_key or store_key,
+                            expected_witness_id=resolved_witness_id,
+                            local_integrity_ok=bool(loc_intact) if isinstance(loc_intact, bool) else False,
+                        )
+                        live_anchor_verdict_info = live_latest_verdict_info
+                        if live_latest_verdict_info["verdict"] == "REJECT_ROLLBACK":
+                            if "NEG_10_EXTERNAL_ANCHOR_ROLLBACK" not in reasons:
+                                reasons.append("NEG_10_EXTERNAL_ANCHOR_ROLLBACK")
+                        elif live_latest_verdict_info["verdict"] != "ACCEPT":
+                            if "NEG_10_EXTERNAL_ANCHOR_INVALID" not in reasons:
+                                reasons.append("NEG_10_EXTERNAL_ANCHOR_INVALID")
+                        else:
+                            live_id = _extract_checkpoint_identity(live_latest)
+                            if embedded_id is not None and live_id is not None and embedded_id != live_id:
+                                if "NEG_10_EXTERNAL_ANCHOR_SPLIT_VIEW_CONFLICT" not in reasons:
+                                    reasons.append("NEG_10_EXTERNAL_ANCHOR_SPLIT_VIEW_CONFLICT")
 
     # --- 10b: Live engine_source_tree_sha256 binding ---
     live_tree_sha = (
@@ -749,7 +905,7 @@ def audit_neg10_external_anchor_and_tree_binding(
         top_tree_consistent = (top_tree_sha is None) or (
             _is_hex64(top_tree_sha)
             and _is_hex64(claimed_tree_sha)
-            and hmac.compare_digest(str(top_tree_sha).lower(), str(claimed_tree_sha).lower())
+            and hmac.compare_digest(str(top_tree_sha), str(claimed_tree_sha))
         )
     elif env_anchors is None and is_bench_schema:
         claimed_tree_sha = payload.get("engine_source_tree_sha256")
@@ -763,28 +919,47 @@ def audit_neg10_external_anchor_and_tree_binding(
         top_tree_consistent
         and _is_hex64(live_tree_sha)
         and _is_hex64(claimed_tree_sha)
-        and hmac.compare_digest(str(claimed_tree_sha).lower(), str(live_tree_sha).lower())
+        and hmac.compare_digest(str(claimed_tree_sha), str(live_tree_sha))
         and (
             claimed_kernel_sha is None
-            or (_is_hex64(claimed_kernel_sha) and hmac.compare_digest(str(claimed_kernel_sha).lower(), str(live_tree_sha).lower()))
+            or (_is_hex64(claimed_kernel_sha) and hmac.compare_digest(str(claimed_kernel_sha), str(live_tree_sha)))
         )
     )
     if not tree_match:
         reasons.append("NEG_10_ENGINE_SOURCE_TREE_SHA_MISMATCH")
 
-    # --- 10c: DEV_CHECKSUM_ONLY & any DEV signing mode prohibition unless explicit non-publishable dev watermark (`B06-F03`) ---
-    candidate_dev_modes = (
+    # --- 10c: DEV_CHECKSUM_ONLY & positive production allowlist for signing/key-origin modes (`B06-F03`, `W1-11-S05-F03`, `W2-11-S04-F02`) ---
+    ed_sig_env = envelope.get("ed25519_signature")
+    ed_sig_env_ko = ed_sig_env.get("key_origin") if isinstance(ed_sig_env, dict) else None
+    ed_sig_pay = payload.get("ed25519_signature")
+    ed_sig_pay_ko = ed_sig_pay.get("key_origin") if isinstance(ed_sig_pay, dict) else None
+    signing_mode_fields = (
         envelope.get("signing_mode"),
         envelope.get("signing_key_mode"),
+        envelope.get("key_origin"),
+        ed_sig_env_ko,
         payload.get("signing_mode"),
         payload.get("signing_key_mode"),
+        payload.get("key_origin"),
+        ed_sig_pay_ko,
         env_anchors.get("signing_key_mode") if isinstance(env_anchors, dict) else None,
         env_anchors.get("signing_mode") if isinstance(env_anchors, dict) else None,
+        env_anchors.get("key_origin") if isinstance(env_anchors, dict) else None,
     )
+    # Reject conflicting outer vs signed-payload signing mode / key_origin declarations
+    for field_name in ("signing_mode", "signing_key_mode", "key_origin"):
+        ev_v = envelope.get(field_name)
+        pv_v = payload.get(field_name)
+        if ev_v is not None and pv_v is not None and ev_v != pv_v:
+            if "NEG_10_SIGNING_MODE_CONFLICT" not in reasons:
+                reasons.append("NEG_10_SIGNING_MODE_CONFLICT")
+    if ed_sig_env_ko is not None and ed_sig_pay_ko is not None and ed_sig_env_ko != ed_sig_pay_ko:
+        if "NEG_10_SIGNING_MODE_CONFLICT" not in reasons:
+            reasons.append("NEG_10_SIGNING_MODE_CONFLICT")
+
     dev_signing_mode_found = any(
-        isinstance(m, str) and "DEV" in m.strip().upper()
-        for m in candidate_dev_modes
-    )
+        _is_non_prod_signing_mode(m) for m in signing_mode_fields if m is not None
+    ) or _is_non_prod_epistemic_tag(payload.get("epistemic_tag"))
     dev_checksum_found = _contains_dev_checksum_only(envelope)
     explicit_non_pub_watermark = (
         envelope.get("non_publishable_dev") is True and payload.get("non_publishable_dev") is True
@@ -812,6 +987,62 @@ def audit_neg10_external_anchor_and_tree_binding(
     return len(reasons) == 0, reasons, details
 
 
+def classify_receipt_profile(document: Any) -> Tuple[str, Optional[str]]:
+    """Classify an incoming receipt document ahead of v3 envelope verification (`W1-11-S04-F04`).
+
+    Separates supported v3 benchmark and legacy SR-47 envelopes from unsupported foreign
+    wrapped schemas or flat signed documents (such as standalone Loom admission/deletion
+    receipts, which have dedicated verifiers) so unsupported formats fail closed with
+    `NEG_00_UNSUPPORTED_RECEIPT_SCHEMA` instead of misleading legacy signature/control errors.
+    """
+    if not isinstance(document, dict):
+        return "INVALID_DOCUMENT", None
+    from .silicon import _BENCHMARK_ENVELOPE_SCHEMAS
+
+    payload = document.get("payload")
+    if isinstance(payload, dict):
+        # Reject conflicting schema vs schema_version on outer envelope (`W2-07-S05-F06`)
+        doc_s = document.get("schema")
+        doc_sv = document.get("schema_version")
+        if (
+            isinstance(doc_s, str)
+            and doc_s.strip()
+            and isinstance(doc_sv, str)
+            and doc_sv.strip()
+            and doc_s != doc_sv
+        ):
+            return "UNSUPPORTED_WRAPPED_SCHEMA", f"{doc_s}!={doc_sv}"
+        # V3_BENCHMARK_ENVELOPE MUST be declared on the outer envelope (`W2-07-S05-F06`)
+        for key in ("schema", "schema_version"):
+            val = document.get(key)
+            if isinstance(val, str) and val in _BENCHMARK_ENVELOPE_SCHEMAS:
+                return "V3_BENCHMARK_ENVELOPE", val
+        # Reject payload-only benchmark schema declarations (never elevate to V3_BENCHMARK_ENVELOPE)
+        for key in ("schema", "schema_version", "protocol"):
+            pval = payload.get(key)
+            if isinstance(pval, str) and pval in _BENCHMARK_ENVELOPE_SCHEMAS:
+                return "UNSUPPORTED_WRAPPED_SCHEMA", pval
+        has_sr47_markers = ("tests" in payload) or ("environment_anchors" in payload)
+        for src in (document, payload):
+            for key in ("schema", "schema_version", "protocol"):
+                val = src.get(key)
+                if isinstance(val, str) and val.strip():
+                    if not has_sr47_markers:
+                        return "UNSUPPORTED_WRAPPED_SCHEMA", val
+        return "V3_SR47_ENVELOPE", None
+
+    keys = set(document.keys())
+    if {"claim_id", "source_id", "verdict", "signature"}.issubset(keys):
+        return "LOOM_ADMISSION_RECEIPT", "loom.admission.v1"
+    if {"source_id", "steps", "obstruction", "signature"}.issubset(keys):
+        return "LOOM_DELETION_BUNDLE", "loom.deletion.v1"
+    for key in ("schema", "schema_version", "protocol"):
+        val = document.get(key)
+        if isinstance(val, str) and val.strip():
+            return "UNSUPPORTED_FLAT_SCHEMA", val
+    return "INVALID_PAYLOAD_STRUCTURE", None
+
+
 def audit_v3_receipt_envelope(
     envelope: Any,
     expected_manifest_sha: Optional[str] = None,
@@ -823,6 +1054,7 @@ def audit_v3_receipt_envelope(
     expected_anchor_public_key_hex: Optional[str] = None,
     expected_external_checkpoint: Optional[SignedAnchorCheckpoint | Mapping[str, Any]] = None,
     expected_store_key: Optional[str] = None,
+    expected_witness_id: Optional[str] = None,
     expected_engine_source_tree_sha256: Optional[str] = None,
     require_live_gpu_anchors: bool = False,
     expected_script_sha: Optional[str] = None,
@@ -834,6 +1066,29 @@ def audit_v3_receipt_envelope(
     allow_non_publishable_dev: bool = False,
 ) -> Dict[str, Any]:
     """Master Jubilee AI v3.0 Fail-Closed Receipt Auditor enforcing ALL TEN gates (`NEG_01..NEG_10`)."""
+    profile, declared_schema = classify_receipt_profile(envelope)
+    if profile in (
+        "UNSUPPORTED_WRAPPED_SCHEMA",
+        "UNSUPPORTED_FLAT_SCHEMA",
+        "LOOM_ADMISSION_RECEIPT",
+        "LOOM_DELETION_BUNDLE",
+    ):
+        return {
+            "verdict": "REJECT_ABSTAIN",
+            "publishable": False,
+            "receipt_profile": profile,
+            "declared_schema": declared_schema,
+            "reason_codes": ["NEG_00_UNSUPPORTED_RECEIPT_SCHEMA"],
+            "checks": {
+                "NEG_00_supported_receipt_schema": False,
+                "NEG_09_paired_statistical_power_and_baseline_parity": False,
+                "NEG_10_external_monotonic_anchor_and_v3_tree_binding": False,
+            },
+            "neg09_details": {},
+            "neg10_details": {},
+            "base_v22_audit": None,
+        }
+
     live_tree_sha = (
         expected_engine_source_tree_sha256
         if expected_engine_source_tree_sha256 is not None
@@ -892,6 +1147,22 @@ def audit_v3_receipt_envelope(
 
     payload = envelope["payload"]
 
+    # Enforce strict canonical lowercase hex across benchmark envelope digest/key/signature fields (`W2-11-S04-F11`)
+    if profile == "V3_BENCHMARK_ENVELOPE":
+        for hfield in ("canonical_payload_sha256", "ed25519_public_key_hex"):
+            hv = envelope.get(hfield)
+            if hv is not None and not _is_hex64(hv):
+                if "NEG_00_NON_CANONICAL_HEX" not in reasons:
+                    reasons.append("NEG_00_NON_CANONICAL_HEX")
+        sig_hex = envelope.get("ed25519_signature_hex")
+        if sig_hex is not None and not _is_hex128(sig_hex):
+            if "NEG_00_NON_CANONICAL_HEX" not in reasons:
+                reasons.append("NEG_00_NON_CANONICAL_HEX")
+        m_hex = payload.get("manifest_sha256")
+        if m_hex is not None and not _is_hex64(m_hex):
+            if "NEG_00_NON_CANONICAL_HEX" not in reasons:
+                reasons.append("NEG_00_NON_CANONICAL_HEX")
+
     neg09_ok, neg09_reasons, neg09_details = audit_neg09_paired_stats_and_parity(
         payload,
         require_v3_statistical_claims=require_v3_statistical_claims,
@@ -908,6 +1179,7 @@ def audit_v3_receipt_envelope(
         expected_anchor_public_key_hex=expected_anchor_public_key_hex,
         expected_external_checkpoint=expected_external_checkpoint,
         expected_store_key=expected_store_key,
+        expected_witness_id=expected_witness_id,
         expected_engine_source_tree_sha256=live_tree_sha,
         allow_non_publishable_dev=allow_non_publishable_dev,
     )
@@ -928,6 +1200,8 @@ def audit_v3_receipt_envelope(
     return {
         "verdict": verdict,
         "publishable": publishable,
+        "receipt_profile": profile,
+        "declared_schema": declared_schema,
         "reason_codes": reasons,
         "checks": checks,
         "neg09_details": neg09_details,
@@ -944,6 +1218,7 @@ __all__ = [
     "audit_neg10_external_anchor_and_tree_binding",
     "audit_v3_receipt_envelope",
     "build_paired_benchmark_record",
+    "classify_receipt_profile",
     "compute_bca_paired_accuracy_ci",
     "exact_mcnemar_two_sided_p",
 ]

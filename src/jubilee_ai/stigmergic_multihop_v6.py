@@ -19,9 +19,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import struct
+import threading
 from typing import Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
+
+from ._guards import require_strict_int, require_utf8_str
+from .hybrid_memory import _canonical_identity_key
 
 
 def _require(cond: bool, msg: str) -> None:
@@ -104,6 +109,15 @@ class StigmergicWaveSkill:
     deposit_delta: int
     max_threshold: Optional[int] = None
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "skill_id", require_utf8_str(self.skill_id, "skill_id"))
+        object.__setattr__(self, "read_band", require_strict_int(self.read_band, "read_band", min_value=0))
+        object.__setattr__(self, "min_threshold", require_strict_int(self.min_threshold, "min_threshold"))
+        object.__setattr__(self, "write_band", require_strict_int(self.write_band, "write_band", min_value=0))
+        object.__setattr__(self, "deposit_delta", require_strict_int(self.deposit_delta, "deposit_delta"))
+        if self.max_threshold is not None:
+            object.__setattr__(self, "max_threshold", require_strict_int(self.max_threshold, "max_threshold"))
+
     def matches(self, register: np.ndarray) -> bool:
         val = int(register[self.read_band])
         if val < int(self.min_threshold):
@@ -122,6 +136,8 @@ class CascadeTrace:
     fired_skills: FrozenSet[str]
     register_sha256: str
     trace_witness_sha256: str
+    bank_state_digest: Optional[str] = None
+    init_register_sha256: Optional[str] = None
 
 
 class SynchronousStigmergicCascade:
@@ -139,28 +155,98 @@ class SynchronousStigmergicCascade:
     """
 
     def __init__(self, num_bands: int, *, max_abs_register: int = (1 << 60)) -> None:
-        _require(int(num_bands) >= 1, "num_bands must be >= 1.")
-        _require(int(max_abs_register) >= 0, "max_abs_register must be >= 0.")
-        self.num_bands = int(num_bands)
-        self.max_abs_register = int(max_abs_register)
+        self.num_bands = require_strict_int(num_bands, "num_bands", min_value=1)
+        self.max_abs_register = require_strict_int(max_abs_register, "max_abs_register", min_value=0)
+        self._lock = threading.RLock()
         self._skills: Dict[str, StigmergicWaveSkill] = {}
+        self._live_canon: Dict[str, str] = {}
         self._tombstones: Set[str] = set()
+        self._tombstones_canon: Set[str] = set()
+
+    @staticmethod
+    def _canon_id(skill_id: str) -> str:
+        return _canonical_identity_key(require_utf8_str(skill_id, "skill_id"))
 
     def enroll(self, skill: StigmergicWaveSkill) -> bool:
         _require(0 <= skill.read_band < self.num_bands, "read_band out of range.")
         _require(0 <= skill.write_band < self.num_bands, "write_band out of range.")
-        if skill.skill_id in self._tombstones or skill.skill_id in self._skills:
-            return False
-        self._skills[skill.skill_id] = skill
-        return True
+        canon = self._canon_id(skill.skill_id)
+        with self._lock:
+            if (
+                skill.skill_id in self._tombstones
+                or canon in self._tombstones_canon
+                or skill.skill_id in self._skills
+                or canon in self._live_canon
+            ):
+                return False
+            self._skills[skill.skill_id] = skill
+            self._live_canon[canon] = skill.skill_id
+            return True
 
     def excise(self, skill_id: str) -> bool:
-        sid = str(skill_id)
-        self._tombstones.add(sid)
-        return self._skills.pop(sid, None) is not None
+        sid = require_utf8_str(skill_id, "skill_id")
+        canon = self._canon_id(sid)
+        with self._lock:
+            self._tombstones.add(sid)
+            self._tombstones_canon.add(canon)
+            removed = self._skills.pop(sid, None) is not None
+            live_raw = self._live_canon.pop(canon, None)
+            if live_raw is not None and live_raw != sid:
+                if self._skills.pop(live_raw, None) is not None:
+                    removed = True
+                self._tombstones.add(live_raw)
+            return removed
 
     def _hash_register(self, reg: np.ndarray) -> str:
-        return hashlib.sha256(np.asarray(reg, dtype=np.int64).tobytes()).hexdigest()
+        return hashlib.sha256(np.asarray(reg, dtype="<i8").tobytes()).hexdigest()
+
+    def _bank_state_digest_locked(self) -> str:
+        h = hashlib.sha256()
+        sids = sorted(self._skills.keys())
+        h.update(b"stigmergic_bank_v2:")
+        h.update(struct.pack(">QQ", self.num_bands, len(sids)))
+        for sid in sids:
+            sk = self._skills[sid]
+            sb = sid.encode("utf-8")
+            max_str = "" if sk.max_threshold is None else str(sk.max_threshold)
+            fields = (
+                sb,
+                str(sk.read_band).encode("ascii"),
+                str(sk.min_threshold).encode("ascii"),
+                str(sk.write_band).encode("ascii"),
+                str(sk.deposit_delta).encode("ascii"),
+                b"N" if sk.max_threshold is None else (b"V" + max_str.encode("ascii")),
+            )
+            for fb in fields:
+                h.update(struct.pack(">Q", len(fb)))
+                h.update(fb)
+        return h.hexdigest()
+
+    def _validate_init_register(self, init_register: np.ndarray) -> np.ndarray:
+        """Strictly validate 1D integer register and enforce max_abs_register BEFORE wave 0 (`W2-03-S07-F05`)."""
+        if isinstance(init_register, np.ma.MaskedArray):
+            raise ValueError("init_register forbids MaskedArray inputs.")
+        if isinstance(init_register, (str, bytes, bytearray, memoryview, bool, np.bool_)):
+            raise ValueError(f"init_register must be a 1D integer array, got {type(init_register).__name__}.")
+        raw = np.asarray(init_register)
+        if raw.ndim != 1 or int(raw.shape[0]) != self.num_bands:
+            raise ValueError("init_register shape mismatch.")
+        vals: List[int] = []
+        if raw.dtype == np.bool_:
+            raise ValueError("init_register forbids boolean dtype.")
+        if raw.dtype == object:
+            for item in raw.tolist():
+                v = require_strict_int(item, "init_register[]")
+                vals.append(v)
+        elif np.issubdtype(raw.dtype, np.integer):
+            for item in raw.tolist():
+                vals.append(int(item))
+        else:
+            raise ValueError(f"init_register must have integer dtype (float/NaN/bool forbidden), got {raw.dtype}.")
+        for v in vals:
+            _require(abs(v) <= self.max_abs_register, "INT64_REG_OVERFLOW_GUARD")
+            _require(-(1 << 63) <= v < (1 << 63), "INT64_REG_OVERFLOW_GUARD")
+        return np.array(vals, dtype=np.int64)
 
     def _apply_checked_wave(self, reg: np.ndarray, wave_fired: Sequence[str]) -> np.ndarray:
         """Apply one synchronous wave using checked arbitrary-precision Python integer arithmetic."""
@@ -183,39 +269,47 @@ class SynchronousStigmergicCascade:
         active_subset: Optional[Iterable[str]] = None,
     ) -> CascadeTrace:
         """Execute synchronous fire-once wave cascade from `init_register`."""
-        reg = np.asarray(init_register, dtype=np.int64).copy()
-        _require(reg.ndim == 1 and reg.shape[0] == self.num_bands, "init_register shape mismatch.")
-        allowed = (
-            sorted(set(str(s) for s in active_subset) & set(self._skills.keys()))
-            if active_subset is not None
-            else sorted(self._skills.keys())
-        )
-        horizon = len(allowed) if max_hops is None else min(int(max_hops), len(allowed))
-        fired: Set[str] = set()
-        waves: List[Tuple[str, ...]] = []
-        w_hasher = hashlib.sha256()
-        w_hasher.update(reg.tobytes())
-
-        for _ in range(horizon):
-            wave_fired = [
-                sid for sid in allowed if (sid not in fired) and self._skills[sid].matches(reg)
-            ]
-            if not wave_fired:
-                break
-            reg = self._apply_checked_wave(reg, wave_fired)
-            fired.update(wave_fired)
-            wtup = tuple(wave_fired)
-            waves.append(wtup)
-            w_hasher.update(("|".join(wtup) + ":").encode("utf-8"))
+        reg = self._validate_init_register(init_register)
+        init_sha = self._hash_register(reg)
+        if max_hops is not None:
+            mh = require_strict_int(max_hops, "max_hops", min_value=0)
+        else:
+            mh = None
+        with self._lock:
+            state_digest = self._bank_state_digest_locked()
+            allowed = (
+                sorted(set(require_utf8_str(s, "active_subset[]") for s in active_subset) & set(self._skills.keys()))
+                if active_subset is not None
+                else sorted(self._skills.keys())
+            )
+            horizon = len(allowed) if mh is None else min(mh, len(allowed))
+            fired: Set[str] = set()
+            waves: List[Tuple[str, ...]] = []
+            w_hasher = hashlib.sha256()
             w_hasher.update(reg.tobytes())
 
-        return CascadeTrace(
-            final_register=reg,
-            waves=tuple(waves),
-            fired_skills=frozenset(fired),
-            register_sha256=self._hash_register(reg),
-            trace_witness_sha256=w_hasher.hexdigest(),
-        )
+            for _ in range(horizon):
+                wave_fired = [
+                    sid for sid in allowed if (sid not in fired) and self._skills[sid].matches(reg)
+                ]
+                if not wave_fired:
+                    break
+                reg = self._apply_checked_wave(reg, wave_fired)
+                fired.update(wave_fired)
+                wtup = tuple(wave_fired)
+                waves.append(wtup)
+                w_hasher.update(("|".join(wtup) + ":").encode("utf-8"))
+                w_hasher.update(reg.tobytes())
+
+            return CascadeTrace(
+                final_register=reg,
+                waves=tuple(waves),
+                fired_skills=frozenset(fired),
+                register_sha256=self._hash_register(reg),
+                trace_witness_sha256=w_hasher.hexdigest(),
+                bank_state_digest=state_digest,
+                init_register_sha256=init_sha,
+            )
 
     def run_batch(
         self,
@@ -225,30 +319,36 @@ class SynchronousStigmergicCascade:
         max_hops: Optional[int] = None,
     ) -> List[CascadeTrace]:
         """Exact `B = 16 vs B = 1` bit-identical heterogeneous multi-row cascade (`V6-M16`)."""
-        br = np.asarray(batch_registers, dtype=np.int64)
-        _require(br.ndim == 2 and br.shape[1] == self.num_bands, "batch_registers must be (B, num_bands).")
-        out: List[CascadeTrace] = []
-        for i in range(br.shape[0]):
-            sub = row_subsets[i] if row_subsets is not None else None
-            out.append(self.run_single(br[i], max_hops=max_hops, active_subset=sub))
-        return out
+        if isinstance(batch_registers, np.ma.MaskedArray):
+            raise ValueError("batch_registers forbids MaskedArray inputs.")
+        raw = np.asarray(batch_registers)
+        _require(raw.ndim == 2 and int(raw.shape[1]) == self.num_bands, "batch_registers must be (B, num_bands).")
+        if raw.dtype == np.bool_ or (raw.dtype != object and not np.issubdtype(raw.dtype, np.integer)):
+            raise ValueError(f"batch_registers must have integer dtype, got {raw.dtype}.")
+        with self._lock:
+            out: List[CascadeTrace] = []
+            for i in range(raw.shape[0]):
+                sub = row_subsets[i] if row_subsets is not None else None
+                out.append(self.run_single(raw[i], max_hops=max_hops, active_subset=sub))
+            return out
 
     def causal_descendants(self, root_skill_id: str) -> FrozenSet[str]:
         """Compute canonical wave-by-wave taint closure of causal descendants (`V6-M15`)."""
-        rid = str(root_skill_id)
-        if rid not in self._skills:
-            return frozenset()
-        tainted_bands: Set[int] = {self._skills[rid].write_band}
-        tainted_skills: Set[str] = {rid}
-        changed = True
-        while changed:
-            changed = False
-            for sid in sorted(self._skills.keys()):
-                if sid not in tainted_skills and self._skills[sid].read_band in tainted_bands:
-                    tainted_skills.add(sid)
-                    tainted_bands.add(self._skills[sid].write_band)
-                    changed = True
-        return frozenset(tainted_skills)
+        rid = require_utf8_str(root_skill_id, "root_skill_id")
+        with self._lock:
+            if rid not in self._skills:
+                return frozenset()
+            tainted_bands: Set[int] = {self._skills[rid].write_band}
+            tainted_skills: Set[str] = {rid}
+            changed = True
+            while changed:
+                changed = False
+                for sid in sorted(self._skills.keys()):
+                    if sid not in tainted_skills and self._skills[sid].read_band in tainted_bands:
+                        tainted_skills.add(sid)
+                        tainted_bands.add(self._skills[sid].write_band)
+                        changed = True
+            return frozenset(tainted_skills)
 
     def excise_with_prefix_reuse(
         self,
@@ -258,57 +358,77 @@ class SynchronousStigmergicCascade:
     ) -> Tuple[CascadeTrace, int]:
         """Excise `skill_id`, reusing all waves strictly prior to `skill_id`'s firing wave (`V6-M15`).
 
-        Returns `(repaired_trace, reused_prefix_waves)`. Guaranteed bit-identical to full cold run!
+        Verifies cryptographic binding of `prior_trace` to the pre-excision bank state and
+        `init_register`; falls back safely to a cold run whenever `prior_trace` is stale or
+        unbound, guaranteeing unconditional `Hot == Cold` (`DelSHA == 0`, `W2-03-S07-F09`).
         """
-        sid = str(skill_id)
-        # Find earliest wave index where `sid` fired (or affected any band)
-        cut_wave = len(prior_trace.waves)
-        for w_idx, wtup in enumerate(prior_trace.waves):
-            if sid in wtup:
-                cut_wave = w_idx
-                break
-        self.excise(sid)
-        if cut_wave == len(prior_trace.waves):
-            # Never fired in prior_trace: check directly via cold run (0 waves invalidated if absent)
-            return self.run_single(init_register), len(prior_trace.waves)
+        sid = require_utf8_str(skill_id, "skill_id")
+        reg_init = self._validate_init_register(init_register)
+        init_sha = self._hash_register(reg_init)
+        with self._lock:
+            pre_digest = self._bank_state_digest_locked()
+            canon = self._canon_id(sid)
+            target_raw = self._live_canon.get(canon, sid)
+            trace_bound = (
+                prior_trace.bank_state_digest is not None
+                and prior_trace.bank_state_digest == pre_digest
+                and prior_trace.init_register_sha256 is not None
+                and prior_trace.init_register_sha256 == init_sha
+            )
 
-        # Replay strictly untouched prefix waves 0..cut_wave-1, then resume synchronously on live bank!
-        reg = np.asarray(init_register, dtype=np.int64).copy()
-        _require(reg.ndim == 1 and reg.shape[0] == self.num_bands, "init_register shape mismatch.")
-        fired: Set[str] = set()
-        waves: List[Tuple[str, ...]] = []
-        w_hasher = hashlib.sha256()
-        w_hasher.update(reg.tobytes())
-        for w_idx in range(cut_wave):
-            wtup = tuple(s for s in prior_trace.waves[w_idx] if s in self._skills)
-            reg = self._apply_checked_wave(reg, wtup)
-            fired.update(wtup)
-            waves.append(wtup)
-            w_hasher.update(("|".join(wtup) + ":").encode("utf-8"))
+            # Find earliest wave index where `sid` (or its canonical alias) fired
+            cut_wave = len(prior_trace.waves)
+            for w_idx, wtup in enumerate(prior_trace.waves):
+                if sid in wtup or target_raw in wtup:
+                    cut_wave = w_idx
+                    break
+            self.excise(sid)
+
+            if not trace_bound:
+                return self.run_single(reg_init), 0
+
+            if cut_wave == len(prior_trace.waves):
+                # Never fired in bound prior_trace: cold run is identical with all prefix waves preserved
+                return self.run_single(reg_init), len(prior_trace.waves)
+
+            # Replay strictly untouched prefix waves 0..cut_wave-1, then resume synchronously on live bank!
+            reg = reg_init.copy()
+            fired: Set[str] = set()
+            waves: List[Tuple[str, ...]] = []
+            w_hasher = hashlib.sha256()
             w_hasher.update(reg.tobytes())
+            for w_idx in range(cut_wave):
+                wtup = tuple(s for s in prior_trace.waves[w_idx] if s in self._skills)
+                reg = self._apply_checked_wave(reg, wtup)
+                fired.update(wtup)
+                waves.append(wtup)
+                w_hasher.update(("|".join(wtup) + ":").encode("utf-8"))
+                w_hasher.update(reg.tobytes())
 
-        allowed = sorted(self._skills.keys())
-        for _ in range(len(allowed)):
-            wave_fired = [
-                s for s in allowed if (s not in fired) and self._skills[s].matches(reg)
-            ]
-            if not wave_fired:
-                break
-            reg = self._apply_checked_wave(reg, wave_fired)
-            fired.update(wave_fired)
-            wtup = tuple(wave_fired)
-            waves.append(wtup)
-            w_hasher.update(("|".join(wtup) + ":").encode("utf-8"))
-            w_hasher.update(reg.tobytes())
+            allowed = sorted(self._skills.keys())
+            for _ in range(len(allowed)):
+                wave_fired = [
+                    s for s in allowed if (s not in fired) and self._skills[s].matches(reg)
+                ]
+                if not wave_fired:
+                    break
+                reg = self._apply_checked_wave(reg, wave_fired)
+                fired.update(wave_fired)
+                wtup = tuple(wave_fired)
+                waves.append(wtup)
+                w_hasher.update(("|".join(wtup) + ":").encode("utf-8"))
+                w_hasher.update(reg.tobytes())
 
-        repaired = CascadeTrace(
-            final_register=reg,
-            waves=tuple(waves),
-            fired_skills=frozenset(fired),
-            register_sha256=self._hash_register(reg),
-            trace_witness_sha256=w_hasher.hexdigest(),
-        )
-        return repaired, cut_wave
+            repaired = CascadeTrace(
+                final_register=reg,
+                waves=tuple(waves),
+                fired_skills=frozenset(fired),
+                register_sha256=self._hash_register(reg),
+                trace_witness_sha256=w_hasher.hexdigest(),
+                bank_state_digest=self._bank_state_digest_locked(),
+                init_register_sha256=init_sha,
+            )
+            return repaired, cut_wave
 
 
 def nonlinear_propagation_bracket(

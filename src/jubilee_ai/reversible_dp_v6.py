@@ -22,6 +22,8 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
+from ._guards import require_finite_array, require_finite_float, require_strict_int, require_utf8_str
+
 _V6_PI_DEC_STR = "3.14159265358979323846264338327950288419716939937510582097494459"
 
 
@@ -135,8 +137,22 @@ def _dec_log_norm_cdf_v6(x: Decimal) -> Decimal:
         return +res
 
 
+def _dec_mills_v6(u: Decimal, prec: int) -> Decimal:
+    """High-precision Mills ratio M(u) = Phi(-u)/phi(u) = 1/(u + cf(u)) for u > 0."""
+    with localcontext() as ctx:
+        ctx.prec = prec + 12
+        u_loc = +u
+        depth = 24 if u_loc >= Decimal("1e6") else max(180, int(prec * 4))
+        cf = Decimal(0)
+        for m in range(depth, 0, -1):
+            cf = Decimal(m) / (u_loc + cf)
+        res = Decimal(1) / (u_loc + cf)
+        ctx.prec = prec
+        return +res
+
+
 def _dec_analytic_gaussian_delta_dec(mu: float, eps: float) -> Tuple[Decimal, int]:
-    """Cancellation-free adaptive-precision Decimal Analytic-Gaussian delta(mu, eps) (A10/R3A-04)."""
+    """Cancellation-free adaptive-precision Decimal Analytic-Gaussian delta(mu, eps) (A10/R3A-04/W2-04-S05-F03)."""
     if mu <= 0.0:
         return Decimal(0), 80
     m_q = Fraction(mu)
@@ -144,17 +160,42 @@ def _dec_analytic_gaussian_delta_dec(mu: float, eps: float) -> Tuple[Decimal, in
     # Adapt precision whenever mu is tiny so x1 = -eps/mu + mu/2 and x2 = -eps/mu - mu/2 retain >= 60 digits
     m_exp = max(0, -int(math.floor(math.log10(min(mu, 1.0))))) if mu > 0.0 else 0
     work_prec = max(84, m_exp * 2 + 52) if eps > 0.0 else 84
-    with localcontext() as ctx:
-        ctx.prec = work_prec
-        m_d = Decimal(m_q.numerator) / Decimal(m_q.denominator)
-        e_d = Decimal(e_q.numerator) / Decimal(e_q.denominator)
-        if eps == 0.0:
+    if eps == 0.0:
+        with localcontext() as ctx:
+            ctx.prec = work_prec
+            m_d = Decimal(m_q.numerator) / Decimal(m_q.denominator)
             val = _dec_erf_pos_v6(m_d / (Decimal(2) * Decimal(2).sqrt()))
             return val, work_prec
-        x1 = -(e_d / m_d) + Decimal("0.5") * m_d
-        x2 = -(e_d / m_d) - Decimal("0.5") * m_d
+    # Compute x1 and x2 in exact Fraction arithmetic to prevent cancellation near mu ~= sqrt(2 * eps)
+    x1_q = (m_q * m_q - 2 * e_q) / (2 * m_q)
+    x2_q = -(m_q * m_q + 2 * e_q) / (2 * m_q)
+    with localcontext() as ctx:
+        ctx.prec = work_prec
+        x1 = Decimal(x1_q.numerator) / Decimal(x1_q.denominator)
+        x2 = Decimal(x2_q.numerator) / Decimal(x2_q.denominator)
+        tail_cut = Decimal(str(max(5.0, math.sqrt(work_prec * 0.90))))
+        if x1 < -tail_cut:
+            # Both x1 and x2 in deep left tail: exact identity eps - 0.5*x2^2 == -0.5*x1^2 eliminates eps cancellation
+            pi = _v6_dec_pi(work_prec)
+            mills1 = _dec_mills_v6(-x1, work_prec)
+            mills2 = _dec_mills_v6(-x2, work_prec)
+            dmills = mills1 - mills2
+            if dmills <= 0:
+                return Decimal(0), work_prec
+            half_x1_sq = Decimal("0.5") * x1 * x1
+            if half_x1_sq > Decimal("10000"):
+                return Decimal(0), work_prec
+            val = ((-half_x1_sq).exp() / (Decimal(2) * pi).sqrt()) * dmills
+            return val, work_prec
         log_a = _dec_log_norm_cdf_v6(x1)
-        log_b = e_d + _dec_log_norm_cdf_v6(x2)
+        if x2 < -tail_cut:
+            # Exact identity eps - 0.5 * x2^2 == -0.5 * x1^2 prevents catastrophic cancellation at large eps
+            pi = _v6_dec_pi(work_prec)
+            mills2 = _dec_mills_v6(-x2, work_prec)
+            log_b = -Decimal("0.5") * x1 * x1 - Decimal("0.5") * (Decimal(2) * pi).ln() + mills2.ln()
+        else:
+            e_d = Decimal(e_q.numerator) / Decimal(e_q.denominator)
+            log_b = e_d + _dec_log_norm_cdf_v6(x2)
         if log_b >= log_a:
             return Decimal(0), work_prec
         diff = log_b - log_a  # < 0
@@ -168,6 +209,8 @@ def _dec_analytic_gaussian_delta_dec(mu: float, eps: float) -> Tuple[Decimal, in
                 if abs(term) < tol * abs(s):
                     break
             factor = s
+        elif diff < Decimal("-10000"):
+            factor = Decimal(1)
         else:
             factor = Decimal(1) - diff.exp()
         val = log_a.exp() * factor
@@ -201,12 +244,8 @@ def analytic_gaussian_delta(mu: float, epsilon: float) -> float:
     Uses exact `erf(mu / (2*sqrt(2)))` at `epsilon == 0` and log-space tail evaluation with
     cancellation-free adaptive-precision Decimal fallback for `epsilon > 0` (C01-11 / A10 / R3A-04).
     """
-    if isinstance(mu, bool) or isinstance(epsilon, bool):
-        raise ValueError("mu and epsilon must be numeric, not bool.")
-    m = float(mu)
-    eps = float(epsilon)
-    _require(math.isfinite(m), "mu must be finite.")
-    _require(math.isfinite(eps) and eps >= 0.0, "epsilon must be >= 0.")
+    m = require_finite_float(mu, "mu")
+    eps = require_finite_float(epsilon, "epsilon", min_value=0.0)
     if m <= 0.0:
         return 0.0
     if eps == 0.0:
@@ -219,8 +258,8 @@ def analytic_gaussian_delta(mu: float, epsilon: float) -> float:
         return float(dec_val)
     x1 = -eps / m + 0.5 * m
     x2 = -eps / m - 0.5 * m
-    # Detect float64 argument/difference cancellation before trusting fast float64 path (R3A-04)
-    if m >= 1e-4 and abs(x1 - x2) >= 1e-4 * max(1.0, abs(x1)):
+    # Detect float64 argument/difference cancellation before trusting fast float64 path (R3A-04, W2-04-S05-F03)
+    if eps <= 1e4 and m <= 1e4 and m >= 1e-4 and abs(x1 - x2) >= 1e-4 * max(1.0, abs(x1)):
         log_a = _log_norm_cdf(x1)
         log_b = eps + _log_norm_cdf(x2)
         if log_b < log_a and (log_a - log_b) >= 1e-4:
@@ -233,12 +272,9 @@ def analytic_gaussian_delta(mu: float, epsilon: float) -> float:
 
 def calibrate_analytic_gaussian_mu(epsilon: float, delta: float, *, iters: int = 96) -> float:
     """Exact unique bisection root `mu*` with verified conservative `delta(mu*, eps) <= delta` (`V6-M25`, A10, R3A-05, R4A-04..05)."""
-    if isinstance(epsilon, bool) or isinstance(delta, bool):
-        raise ValueError("epsilon and delta must be numeric, not bool.")
-    eps = float(epsilon)
-    d = float(delta)
-    _require(math.isfinite(eps) and eps >= 0.0, "epsilon must be >= 0.")
-    _require(math.isfinite(d) and 0.0 < d < 1.0, "delta must be in (0, 1).")
+    eps = require_finite_float(epsilon, "epsilon", min_value=0.0)
+    d = require_finite_float(delta, "delta", min_value=0.0, max_value=1.0, strict_min=True, strict_max=True)
+    iters_i = require_strict_int(iters, "iters", min_value=1)
     d_q = Fraction(d)
     max_f64 = sys.float_info.max
 
@@ -259,7 +295,7 @@ def calibrate_analytic_gaussian_mu(epsilon: float, delta: float, *, iters: int =
 
     # Phase 1: fast proposal search strictly inside [lo, hi]; NEVER shrink verified [lo, hi] without verification!
     lo_f, hi_f = lo, hi
-    for _ in range(int(iters)):
+    for _ in range(iters_i):
         mid = 0.5 * (lo_f + hi_f)
         if mid == lo_f or mid == hi_f:
             break
@@ -297,16 +333,16 @@ def calibrate_analytic_gaussian_mu(epsilon: float, delta: float, *, iters: int =
 
 def gdp_auroc_ceiling(mu: float) -> float:
     """Exact sharp `mu`-GDP AUROC ceiling `Phi(mu / sqrt(2))` (`V6-M25`, `V6-M30`)."""
-    m = max(0.0, float(mu))
+    m = max(0.0, require_finite_float(mu, "mu"))
     return float(_norm_cdf(m / math.sqrt(2.0)))
 
 
 def generic_dp_auroc_ceiling(epsilon: float, delta: float) -> float:
     """Exact tight generic `(eps, delta)`-DP AUROC ceiling `1 - (1 - delta)^2 / (1 + e^eps)` (`V6-M25`)."""
-    eps = float(epsilon)
-    d = float(delta)
-    _require(eps >= 0.0 and 0.0 <= d <= 1.0, "Invalid (eps, delta).")
-    return float(1.0 - ((1.0 - d) ** 2) / (1.0 + math.exp(eps)))
+    eps = require_finite_float(epsilon, "epsilon", min_value=0.0)
+    d = require_finite_float(delta, "delta", min_value=0.0, max_value=1.0)
+    e_neg = math.exp(-eps)
+    return float(1.0 - ((1.0 - d) ** 2) * (e_neg / (1.0 + e_neg)))
 
 
 def discrete_gaussian_renyi_divergence(alpha: float, l2_sensitivity: float, sigma: float) -> float:
@@ -315,15 +351,9 @@ def discrete_gaussian_renyi_divergence(alpha: float, l2_sensitivity: float, sigm
     Evaluated in exact rational ratio arithmetic to prevent `sigma^2` overflow returning 0.0 and rounded
     conservatively upward to float64.
     """
-    if isinstance(alpha, bool) or isinstance(l2_sensitivity, bool) or isinstance(sigma, bool):
-        raise ValueError("Invalid Rényi params: booleans not allowed.")
-    a = float(alpha)
-    sens = float(l2_sensitivity)
-    sig = float(sigma)
-    _require(
-        math.isfinite(a) and a > 1.0 and math.isfinite(sens) and sens >= 0.0 and math.isfinite(sig) and sig > 0.0,
-        "Invalid Rényi params.",
-    )
+    a = require_finite_float(alpha, "alpha", min_value=1.0, strict_min=True)
+    sens = require_finite_float(l2_sensitivity, "l2_sensitivity", min_value=0.0)
+    sig = require_finite_float(sigma, "sigma", min_value=0.0, strict_min=True)
     if sens == 0.0:
         return 0.0
     ratio_q = Fraction(sens) / Fraction(sig)
@@ -365,6 +395,48 @@ class PrivateSSRSRelease:
     renyi_cap: float
     abstained: bool
     reason: str
+    max_historical_renyi_spent: float = 0.0
+
+
+def _frac_to_float_up(q: Fraction) -> float:
+    """Directed-upward binary64 enclosure for a non-negative Fraction (never rounds positive spend to 0.0)."""
+    if q <= 0:
+        return 0.0
+    try:
+        f = float(q)
+    except OverflowError:
+        return float("inf")
+    if not math.isfinite(f):
+        return float("inf")
+    if f == 0.0:
+        return math.nextafter(0.0, math.inf)
+    while Fraction(f) < q:
+        f = math.nextafter(f, math.inf)
+        if not math.isfinite(f):
+            return float("inf")
+    return f
+
+
+def _sqrt_frac_up(q: Fraction) -> float:
+    """Directed-upward binary64 square root of a non-negative Fraction (f^2 >= q)."""
+    if q <= 0:
+        return 0.0
+    with localcontext() as ctx:
+        ctx.prec = 64
+        r = (Decimal(q.numerator) / Decimal(q.denominator)).sqrt()
+        try:
+            f = float(r)
+        except OverflowError:
+            return float("inf")
+    if not math.isfinite(f):
+        return float("inf")
+    if f == 0.0:
+        f = math.nextafter(0.0, math.inf)
+    while Fraction(f) * Fraction(f) < q:
+        f = math.nextafter(f, math.inf)
+        if not math.isfinite(f):
+            return float("inf")
+    return f
 
 
 class ReversibleDPSufficientStatBank:
@@ -395,30 +467,25 @@ class ReversibleDPSufficientStatBank:
         renyi_mu_sq_cap: float = 0.055,
         proj_mat: Optional[np.ndarray] = None,
     ) -> None:
-        _require(int(feature_dim) >= 1 and int(num_classes) >= 2, "Invalid dimensions.")
-        _require(int(feature_scale) >= 16, "feature_scale must be >= 16.")
-        _require(math.isfinite(tenant_l2_clip) and tenant_l2_clip > 0.0, "tenant_l2_clip > 0.")
-        _require(math.isfinite(renyi_mu_sq_cap) and renyi_mu_sq_cap > 0.0, "renyi_mu_sq_cap > 0.")
-
-        self.raw_dim = int(feature_dim)
-        self.num_classes = int(num_classes)
-        self.feature_scale = int(feature_scale)
-        self.tenant_l2_clip = float(tenant_l2_clip)
-        self.renyi_mu_sq_cap = float(renyi_mu_sq_cap)
+        self.raw_dim = require_strict_int(feature_dim, "feature_dim", min_value=1)
+        self.num_classes = require_strict_int(num_classes, "num_classes", min_value=2)
+        self.feature_scale = require_strict_int(feature_scale, "feature_scale", min_value=16)
+        self.tenant_l2_clip = require_finite_float(tenant_l2_clip, "tenant_l2_clip", min_value=0.0, strict_min=True)
+        self.renyi_mu_sq_cap = require_finite_float(renyi_mu_sq_cap, "renyi_mu_sq_cap", min_value=0.0, strict_min=True)
         self._renyi_cap_q: Fraction = Fraction(self.renyi_mu_sq_cap)
 
         if proj_mat is not None:
-            pm = np.asarray(proj_mat, dtype=np.float64)
-            _require(pm.ndim == 2 and pm.shape[0] == self.raw_dim and pm.shape[1] >= 1, "proj_mat shape mismatch.")
-            _require(bool(np.all(np.isfinite(pm))), "proj_mat must be finite.")
+            pm = require_finite_array(proj_mat, "proj_mat", ndim=2, dtype=np.float64)
+            _require(pm.shape[0] == self.raw_dim and pm.shape[1] >= 1, "proj_mat shape mismatch.")
             self.proj_mat: Optional[np.ndarray] = pm.copy()
             self.eff_dim = int(pm.shape[1])
         else:
             self.proj_mat = None
             self.eff_dim = self.raw_dim
 
-        # Use exact Python arbitrary-precision ints whenever int64 Gram squaring could wrap (C01-13)
-        max_q_bound = int(math.ceil(self.tenant_l2_clip * float(self.feature_scale))) + 2
+        # Use exact Python arbitrary-precision ints whenever int64 Gram squaring could wrap (C01-13, W2-04-S05-F09)
+        max_q_frac = Fraction(self.tenant_l2_clip) * Fraction(self.feature_scale, 1)
+        max_q_bound = ((max_q_frac.numerator + max_q_frac.denominator - 1) // max_q_frac.denominator) + 2
         self._use_bigint_ledger: bool = (max_q_bound * max_q_bound * max(self.eff_dim, self.num_classes)) >= (1 << 58)
         ledger_dtype = object if self._use_bigint_ledger else np.int64
         self._gram_sum = np.zeros((self.eff_dim, self.eff_dim), dtype=ledger_dtype)
@@ -431,52 +498,74 @@ class ReversibleDPSufficientStatBank:
         self.release_counter: int = 0
 
     @staticmethod
-    def _inward_clip_exact_int_matrix(mat_py: List[List[int]], cap_real: float, *, symmetric: bool) -> List[List[int]]:
-        """Inward-truncate an integer matrix onto ||M||_F <= cap_real with exact integer verification (C01-12)."""
+    def _inward_clip_exact_int_matrix(
+        mat_py: List[List[int]],
+        cap_real: Optional[float],
+        *,
+        symmetric: bool,
+        cap_sq_int: Optional[int] = None,
+    ) -> List[List[int]]:
+        """O(rows*cols) exact integer inward projection onto ||M||_F^2 <= cap_sq_int (C01-12, W2-04-S05-F01/F07)."""
         rows = len(mat_py)
         cols = len(mat_py[0]) if rows > 0 else 0
-        cap_sq_q = Fraction(cap_real) * Fraction(cap_real)
+        if cap_sq_int is not None:
+            cap_sq_lim = int(cap_sq_int)
+        else:
+            if cap_real is None:
+                raise ValueError("cap_real or cap_sq_int must be provided.")
+            cap_f = require_finite_float(cap_real, "cap_real", min_value=0.0)
+            cap_sq_q = Fraction(cap_f) * Fraction(cap_f)
+            cap_sq_lim = cap_sq_q.numerator // cap_sq_q.denominator
+        if cap_sq_lim <= 0:
+            return [[0] * cols for _ in range(rows)]
         norm_sq_int = sum(v * v for row in mat_py for v in row)
-        if Fraction(norm_sq_int, 1) <= cap_sq_q:
+        if norm_sq_int <= cap_sq_lim:
             return mat_py
-        norm_f = math.sqrt(float(norm_sq_int))
-        scale = cap_real / norm_f
-        clipped = [[int(math.trunc(float(v) * scale)) for v in row] for row in mat_py]
+        # Exact O(rows*cols) inward truncation: floor(sqrt(v^2 * cap_sq_lim / norm_sq_int)) guarantees sum(c^2) <= cap_sq_lim!
+        clipped: List[List[int]] = []
+        for row in mat_py:
+            out_row: List[int] = []
+            for v in row:
+                if v == 0:
+                    out_row.append(0)
+                else:
+                    mag = math.isqrt((v * v * cap_sq_lim) // norm_sq_int)
+                    out_row.append(mag if v > 0 else -mag)
+            clipped.append(out_row)
         if symmetric:
             for i in range(rows):
                 for j in range(i + 1, cols):
-                    # Take smaller-magnitude entry to stay strictly inward & symmetric
                     a, b = clipped[i][j], clipped[j][i]
                     chosen = a if abs(a) <= abs(b) else b
                     clipped[i][j] = chosen
                     clipped[j][i] = chosen
-        # Final exact integer Frobenius check: step inward by 1 on largest entry until strictly <= cap_real^2
-        norm_sq_int = sum(v * v for row in clipped for v in row)
-        while Fraction(norm_sq_int, 1) > cap_sq_q:
-            best_i, best_j, best_abs = 0, 0, -1
-            for i in range(rows):
-                for j in range(cols):
-                    av = abs(clipped[i][j])
-                    if av > best_abs:
-                        best_abs = av
-                        best_i, best_j = i, j
-            if best_abs <= 0:
-                break
-            old = clipped[best_i][best_j]
-            new = old - 1 if old > 0 else old + 1
-            clipped[best_i][best_j] = new
-            norm_sq_int += (new * new) - (old * old)
-            if symmetric and best_i != best_j:
-                clipped[best_j][best_i] = new
-                norm_sq_int += (new * new) - (old * old)
         return clipped
 
     def _project_and_clip_tenant(self, X: np.ndarray, y: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        xv = np.asarray(X, dtype=np.float64)
-        yv = np.asarray(y, dtype=np.int64)
-        _require(xv.ndim == 2 and xv.shape[1] == self.raw_dim and xv.shape[0] == yv.shape[0] and xv.shape[0] > 0, "Bad X/y.")
-        _require(bool(np.all(np.isfinite(xv))), "X must be finite.")
-        _require(bool(np.all((yv >= 0) & (yv < self.num_classes))), "y out of range.")
+        xv = require_finite_array(X, "X", ndim=2, non_empty=True, dtype=np.float64)
+        _require(xv.shape[1] == self.raw_dim, "Bad X shape.")
+        n_rows = int(xv.shape[0])
+        if isinstance(y, np.ma.MaskedArray):
+            raise ValueError("y must not be a MaskedArray.")
+        if isinstance(y, np.ndarray):
+            if y.ndim != 1 or y.shape != (n_rows,):
+                raise ValueError(f"y must be a 1D integer array of shape ({n_rows},), got shape {y.shape}.")
+            if y.dtype == np.bool_ or y.dtype.kind not in ("i", "u"):
+                raise ValueError(f"y must have strict integer dtype, got {y.dtype}.")
+            if n_rows > 0:
+                y_min = int(np.min(y))
+                y_max = int(np.max(y))
+                _require(0 <= y_min and y_max < self.num_classes, "y out of range.")
+            yv = np.ascontiguousarray(y, dtype=np.int64)
+        else:
+            if not isinstance(y, Sequence) or isinstance(y, (str, bytes, bytearray)):
+                raise ValueError("y must be a 1D sequence of strict integer class labels.")
+            _require(len(y) == n_rows, f"y length mismatch: expected {n_rows}, got {len(y)}.")
+            y_list = [
+                require_strict_int(el, f"y[{idx}]", min_value=0, max_value=self.num_classes - 1)
+                for idx, el in enumerate(y)
+            ]
+            yv = np.array(y_list, dtype=np.int64)
         # Exact power-of-two (dyadic) scaling on X rows and P columns introduces ZERO rounding error (R4A-03),
         # with exact Fraction fallback for any row showing cancellation, dynamic-range underflow, or overflow!
         n_rows = xv.shape[0]
@@ -587,11 +676,14 @@ class ReversibleDPSufficientStatBank:
                     for j in range(self.eff_dim):
                         gi[j] += qi * qr[j]
 
-        # Exact inward Frobenius clip onto integer ball (fixes C01-12!)
-        g_cap = float(self.feature_scale * self.feature_scale) * (self.tenant_l2_clip ** 2)
-        m_cap = float(self.feature_scale) * self.tenant_l2_clip
-        g_clipped = self._inward_clip_exact_int_matrix(g_py, g_cap, symmetric=True)
-        m_clipped = self._inward_clip_exact_int_matrix(m_py, m_cap, symmetric=False)
+        # Exact inward Frobenius clip onto exact Fraction integer ball matching release_private_ridge (C01-12, W2-04-S05-F01)
+        s_q = Fraction(self.feature_scale, 1)
+        g_cap_q = (s_q * s_q) * (clip_q * clip_q)
+        m_cap_q = s_q * clip_q
+        g_int_sq_cap = (g_cap_q.numerator * g_cap_q.numerator) // (g_cap_q.denominator * g_cap_q.denominator)
+        m_int_sq_cap = (m_cap_q.numerator * m_cap_q.numerator) // (m_cap_q.denominator * m_cap_q.denominator)
+        g_clipped = self._inward_clip_exact_int_matrix(g_py, None, symmetric=True, cap_sq_int=g_int_sq_cap)
+        m_clipped = self._inward_clip_exact_int_matrix(m_py, None, symmetric=False, cap_sq_int=m_int_sq_cap)
 
         out_dtype = object if self._use_bigint_ledger else np.int64
         if not self._use_bigint_ledger:
@@ -672,23 +764,31 @@ class ReversibleDPSufficientStatBank:
         (`V6M28` / `V9M35`). Budget enforcement uses exact rational (`Fraction`) comparison
         with zero additive tolerance slack (C01-14).
         """
-        _require(math.isfinite(ridge_lambda) and ridge_lambda > 0.0, "ridge_lambda must be > 0.")
-        _require(math.isfinite(mu_release) and mu_release > 0.0, "mu_release must be > 0.")
-        mu_q = Fraction(float(mu_release))
+        ridge_lam_f = require_finite_float(ridge_lambda, "ridge_lambda", min_value=0.0, strict_min=True)
+        mu_rel_f = require_finite_float(mu_release, "mu_release", min_value=0.0, strict_min=True)
+        if type(retire_exhausted_tenants) is not bool:
+            raise ValueError(
+                f"retire_exhausted_tenants must be a literal bool, got {type(retire_exhausted_tenants).__name__}."
+            )
+        seed_i: Optional[int] = None if rng_seed is None else require_strict_int(rng_seed, "rng_seed")
+        mu_q = Fraction(mu_rel_f)
         step_mu_sq_q = mu_q * mu_q
-        step_mu_sq = float(step_mu_sq_q)
 
-        # Exact rational per-tenant Rényi filter (`V6-M28`) or auto-retire (`V9-M35`) — zero tolerance slack!
+        # Exact rational per-tenant Rényi filter (`V6-M28`) or auto-retire (`V9-M35`) — stage excisions atomically (F05, W2-04-S05-F05)!
         exhausted = [
             tid
             for tid in sorted(self._tenants.keys())
             if self._tenant_mu_sq_spent_q.get(tid, Fraction(0, 1)) + step_mu_sq_q > self._renyi_cap_q
         ]
+        pending_retire: List[str] = []
         if exhausted:
             if retire_exhausted_tenants:
-                for tid in exhausted:
-                    self.excise_tenant(tid)
-                if not self._tenants:
+                exhausted_set = set(exhausted)
+                surviving_ids = [tid for tid in sorted(self._tenants.keys()) if tid not in exhausted_set]
+                if not surviving_ids:
+                    for tid in exhausted:
+                        self.excise_tenant(tid)
+                    hist_max_q = max(self._tenant_mu_sq_spent_q.values(), default=Fraction(0, 1))
                     return PrivateSSRSRelease(
                         release_counter=self.release_counter,
                         weights=np.zeros((self.eff_dim, self.num_classes), dtype=np.float64),
@@ -696,78 +796,133 @@ class ReversibleDPSufficientStatBank:
                         mu_release=0.0,
                         sigma_noise=float("inf"),
                         auroc_gdp_ceiling=0.5,
-                        max_tenant_renyi_spent=self.renyi_mu_sq_cap,
+                        max_tenant_renyi_spent=0.0,
                         renyi_cap=self.renyi_mu_sq_cap,
                         abstained=True,
                         reason="ABSTAIN_ALL_TENANTS_RETIRED",
+                        max_historical_renyi_spent=_frac_to_float_up(hist_max_q),
                     )
+                pending_retire = exhausted
             else:
-                max_sp = max((self._tenant_mu_sq_spent.get(k, 0.0) for k in self._tenants), default=0.0)
+                live_max_q = max((self._tenant_mu_sq_spent_q.get(k, Fraction(0, 1)) for k in self._tenants), default=Fraction(0, 1))
+                live_max_f = _frac_to_float_up(live_max_q)
+                hist_max_q = max(self._tenant_mu_sq_spent_q.values(), default=Fraction(0, 1))
                 return PrivateSSRSRelease(
                     release_counter=self.release_counter,
                     weights=np.zeros((self.eff_dim, self.num_classes), dtype=np.float64),
                     bias=np.zeros(self.num_classes, dtype=np.float64),
                     mu_release=0.0,
                     sigma_noise=float("inf"),
-                    auroc_gdp_ceiling=gdp_auroc_ceiling(math.sqrt(max(0.0, max_sp))),
-                    max_tenant_renyi_spent=float(max_sp),
+                    auroc_gdp_ceiling=gdp_auroc_ceiling(math.sqrt(max(0.0, live_max_f))),
+                    max_tenant_renyi_spent=live_max_f,
                     renyi_cap=self.renyi_mu_sq_cap,
                     abstained=True,
                     reason="ABSTAIN_RENYI_ODOMETER_EXHAUSTED",
+                    max_historical_renyi_spent=_frac_to_float_up(hist_max_q),
                 )
 
-        # Charge ONLY currently live tenants (deleted tenants incur 0 future divergence!)
-        for tid in sorted(self._tenants.keys()):
-            new_q = self._tenant_mu_sq_spent_q.get(tid, Fraction(0, 1)) + step_mu_sq_q
-            self._tenant_mu_sq_spent_q[tid] = new_q
-            self._tenant_mu_sq_spent[tid] = float(new_q)
-        self.release_counter += 1
+        # Preflight whitened joint Gaussian sensitivity & scale BEFORE mutating counter, retiring, or debiting any tenant!
+        clip_q = Fraction(self.tenant_l2_clip)
+        s_q = Fraction(self.feature_scale, 1)
+        g_cap_q = (s_q * s_q) * (clip_q * clip_q)
+        m_cap_q = s_q * clip_q
+        g_int_sq_cap = (g_cap_q.numerator * g_cap_q.numerator) // (g_cap_q.denominator * g_cap_q.denominator)
+        m_int_sq_cap = (m_cap_q.numerator * m_cap_q.numerator) // (m_cap_q.denominator * m_cap_q.denominator)
+        whitened_sens_sq_q = (
+            Fraction(g_int_sq_cap, 2 * (self.feature_scale ** 4))
+            + Fraction(m_int_sq_cap, self.feature_scale ** 2)
+        )
+        if whitened_sens_sq_q <= 0:
+            whitened_sens_sq_q = (clip_q ** 4) / Fraction(2, 1) + (clip_q ** 2)
+        sigma = _sqrt_frac_up(whitened_sens_sq_q / (mu_q * mu_q))
+        if not math.isfinite(sigma) or sigma <= 0.0:
+            raise ValueError(
+                f"Noise standard deviation overflows or underflows float64 (mu_release={mu_rel_f}, clip={self.tenant_l2_clip})."
+            )
 
-        # Fresh per-release RNG (NEVER reuses noise across releases!)
-        if rng_seed is None:
-            rng = np.random.default_rng()
+        # Stage residual ledger sums without mutating self._tenants/_tombstones until w_pub is verified finite
+        if pending_retire:
+            staged_gram = self._gram_sum.astype(object).copy()
+            staged_moment = self._moment_sum.astype(object).copy()
+            for tid in pending_retire:
+                dep = self._tenants[tid]
+                staged_gram = staged_gram - dep.gram_int.astype(object)
+                staged_moment = staged_moment - dep.moment_int.astype(object)
         else:
-            # Mix release_counter so even a fixed caller base seed produces strictly fresh draws per release!
-            mix = hashlib.sha256(f"{int(rng_seed)}:{self.release_counter}".encode("utf-8")).digest()
-            rng = np.random.default_rng(int.from_bytes(mix[:8], "little"))
-
-        # Joint L2 sensitivity of normalized `(G, M)` is sqrt(clip^4 + clip^2)
-        g_sens = self.tenant_l2_clip ** 2
-        m_sens = self.tenant_l2_clip
-        joint_sens = math.sqrt(g_sens * g_sens + m_sens * m_sens)
-        sigma = joint_sens / float(mu_release)
+            staged_gram = self._gram_sum
+            staged_moment = self._moment_sum
 
         inv_s2 = 1.0 / float(self.feature_scale * self.feature_scale)
         inv_s = 1.0 / float(self.feature_scale)
-        g_clean = self._gram_sum.astype(np.float64) * inv_s2
-        m_clean = self._moment_sum.astype(np.float64) * inv_s
+        with np.errstate(over="ignore", invalid="ignore"):
+            g_clean = staged_gram.astype(np.float64) * inv_s2
+            m_clean = staged_moment.astype(np.float64) * inv_s
+        if not (np.all(np.isfinite(g_clean)) and np.all(np.isfinite(m_clean))):
+            raise ValueError("Ledger sufficient statistics are not representable in float64.")
 
-        # Symmetric Gaussian noise on Gram + independent Gaussian noise on Moments
-        g_noise_raw = rng.normal(0.0, sigma, size=g_clean.shape)
-        g_noise = 0.5 * (g_noise_raw + g_noise_raw.T) * math.sqrt(2.0)
-        m_noise = rng.normal(0.0, sigma, size=m_clean.shape)
+        # Stage fresh per-release RNG draw & Ridge solve BEFORE debiting any tenant or advancing release_counter (F04)!
+        next_counter = self.release_counter + 1
+        if seed_i is None:
+            rng = np.random.default_rng()
+        else:
+            # Mix next_counter so even a fixed caller base seed produces strictly fresh draws per release!
+            mix = hashlib.sha256(f"{seed_i}:{next_counter}".encode("utf-8")).digest()
+            rng = np.random.default_rng(int.from_bytes(mix[:8], "little"))
 
-        # Post-process noisy sufficient statistics into Ridge head (multi-lambda probes are FREE post-processing!)
-        g_pub = g_clean + g_noise
-        # Project symmetric noisy Gram to PSD cone before adding ridge_lambda * I
-        eigvals, eigvecs = np.linalg.eigh(g_pub)
-        g_psd = (eigvecs * np.maximum(eigvals, 0.0)) @ eigvecs.T
-        a_mat = g_psd + float(ridge_lambda) * np.eye(self.eff_dim, dtype=np.float64)
-        w_pub = np.linalg.solve(a_mat, m_clean + m_noise)
+        with np.errstate(over="ignore", invalid="ignore"):
+            g_noise_raw = rng.normal(0.0, sigma, size=g_clean.shape)
+            g_noise = 0.5 * (g_noise_raw + g_noise_raw.T) * math.sqrt(2.0)
+            m_noise = rng.normal(0.0, sigma, size=m_clean.shape)
+            g_pub = g_clean + g_noise
+            m_pub = m_clean + m_noise
+        if not (
+            np.all(np.isfinite(g_noise))
+            and np.all(np.isfinite(m_noise))
+            and np.all(np.isfinite(g_pub))
+            and np.all(np.isfinite(m_pub))
+        ):
+            raise ValueError("Private ridge noise draw overflowed float64; no privacy budget was debited.")
+
+        try:
+            with np.errstate(over="ignore", invalid="ignore"):
+                eigvals, eigvecs = np.linalg.eigh(g_pub)
+                if not (np.all(np.isfinite(eigvals)) and np.all(np.isfinite(eigvecs))):
+                    raise ValueError("Non-finite eigendecomposition during private ridge release.")
+                g_psd = (eigvecs * np.maximum(eigvals, 0.0)) @ eigvecs.T
+                a_mat = g_psd + ridge_lam_f * np.eye(self.eff_dim, dtype=np.float64)
+                w_pub = np.linalg.solve(a_mat, m_pub)
+        except np.linalg.LinAlgError as exc:
+            raise ValueError(f"Private ridge linear solve failed: {exc}") from exc
+        if not np.all(np.isfinite(w_pub)):
+            raise ValueError("Private ridge weights are non-finite; no privacy budget was debited.")
         bias_pub = np.zeros(self.num_classes, dtype=np.float64)
 
-        max_sp = max((self._tenant_mu_sq_spent.get(k, 0.0) for k in self._tenants), default=step_mu_sq)
+        # Commit pending retirements and exact rational debits atomically ONLY after all outputs are verified finite!
+        for tid in pending_retire:
+            self.excise_tenant(tid)
+        for tid in sorted(self._tenants.keys()):
+            new_q = self._tenant_mu_sq_spent_q.get(tid, Fraction(0, 1)) + step_mu_sq_q
+            self._tenant_mu_sq_spent_q[tid] = new_q
+            self._tenant_mu_sq_spent[tid] = _frac_to_float_up(new_q)
+        self.release_counter = next_counter
+
+        # Live maximum is 0.0 on empty bank (never falls back to proposed step; F03); expose historical max separately.
+        live_max_q = max((self._tenant_mu_sq_spent_q.get(k, Fraction(0, 1)) for k in self._tenants), default=Fraction(0, 1))
+        live_max_f = _frac_to_float_up(live_max_q)
+        hist_max_q = max(self._tenant_mu_sq_spent_q.values(), default=Fraction(0, 1))
+        hist_max_f = _frac_to_float_up(hist_max_q)
         return PrivateSSRSRelease(
             release_counter=self.release_counter,
             weights=w_pub,
             bias=bias_pub,
-            mu_release=float(mu_release),
+            mu_release=mu_rel_f,
             sigma_noise=float(sigma),
-            auroc_gdp_ceiling=gdp_auroc_ceiling(math.sqrt(max(0.0, max_sp))),
-            max_tenant_renyi_spent=float(max_sp),
+            auroc_gdp_ceiling=gdp_auroc_ceiling(math.sqrt(max(0.0, live_max_f))),
+            max_tenant_renyi_spent=live_max_f,
             renyi_cap=self.renyi_mu_sq_cap,
             abstained=False,
             reason="RELEASED_FRESH_ANALYTIC_GAUSSIAN",
+            max_historical_renyi_spent=hist_max_f,
         )
 
 

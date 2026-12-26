@@ -3335,83 +3335,84 @@ class HierarchicalPQCodebookIndex:
 
     def __getstate__(self) -> Dict[str, Any]:
         """Serialize in canonical sorted skill_id row order with zero query-stamp or capacity residue."""
-        sorted_ids = sorted(self._id_to_row.keys())
-        n = len(sorted_ids)
-        cap = 256
-        while cap < n:
-            cap *= 2
-        max_kp = max([8] + [int(self._proto_counts[self._id_to_row[s]]) for s in sorted_ids])
-        k_cap = 8
-        while k_cap < max_kp:
-            k_cap *= 2
-        mu_s1 = np.zeros((cap, self.stage1_dim), dtype=np.float32)
-        mu_perp = np.zeros(cap, dtype=np.float32)
-        rad_margin = np.zeros(cap, dtype=np.float32)
-        floor_arr = np.zeros(cap, dtype=np.float32)
-        mu_full = np.zeros((cap, self.dim_e), dtype=np.float32)
-        q_proto = np.zeros((cap, k_cap, self.dim_e), dtype=np.int8)
-        p_counts = np.zeros(cap, dtype=np.int16)
-        p_eps = np.zeros(cap, dtype=np.float32)
-        w_med = np.full(cap, np.float32(self.medoid_weight), dtype=np.float32)
-        w_cent = np.full(cap, np.float32(1.0 - self.medoid_weight), dtype=np.float32)
-        row_to_id: List[Optional[str]] = [None] * cap
-        id_to_row: Dict[str, int] = {}
-        skill_leaves: Dict[str, Tuple[int, ...]] = {}
-        skill_terms: Dict[str, int] = {}
-        leaf_sets: Dict[int, Set[int]] = {}
-        nullspace_rows: Set[int] = set()
-        for new_r, sid in enumerate(sorted_ids):
-            old_r = self._id_to_row[sid]
-            mu_s1[new_r] = self._mu_s1_f32[old_r]
-            mu_perp[new_r] = self._mu_perp_f32[old_r]
-            rad_margin[new_r] = self._rad_margin_f32[old_r]
-            floor_arr[new_r] = self._floor_f32[old_r]
-            mu_full[new_r] = self._mu_full_f32[old_r]
-            kp = int(self._proto_counts[old_r])
-            if kp > 0:
-                q_proto[new_r, :kp, :] = self._q_proto_i8[old_r, :kp, :]
-            p_counts[new_r] = kp
-            p_eps[new_r] = self._proto_eps_f32[old_r]
-            w_med[new_r] = self._w_med_f32[old_r]
-            w_cent[new_r] = self._w_cent_f32[old_r]
-            row_to_id[new_r] = sid
-            id_to_row[sid] = new_r
-            if old_r in self._nullspace_rows:
-                nullspace_rows.add(new_r)
-            lvs = self._skill_leaves[sid]
-            skill_leaves[sid] = lvs
-            skill_terms[sid] = self._skill_leaf_terms[sid]
-            for lid in lvs:
-                leaf_sets.setdefault(lid, set()).add(new_r)
-        st = dict(self.__dict__)
-        st.pop("_lock", None)
-        st["_mu_s1_f32"] = mu_s1
-        st["_mu_perp_f32"] = mu_perp
-        st["_rad_margin_f32"] = rad_margin
-        st["_floor_f32"] = floor_arr
-        st["_mu_full_f32"] = mu_full
-        st["_proto_k_cap"] = k_cap
-        st["_q_proto_i8"] = q_proto
-        st["_proto_counts"] = p_counts
-        st["_proto_eps_f32"] = p_eps
-        st["_w_med_f32"] = w_med
-        st["_w_cent_f32"] = w_cent
-        st["_row_to_id"] = row_to_id
-        st["_id_to_row"] = id_to_row
-        st["_free_rows"] = []
-        st["_high_row"] = n
-        st["_skill_leaves"] = skill_leaves
-        st["_skill_leaf_terms"] = skill_terms
-        st["_leaf_sets"] = {lid: leaf_sets[lid] for lid in sorted(leaf_sets)}
-        st["_nullspace_rows"] = nullspace_rows
-        st["_seen_stamp"] = np.zeros(cap, dtype=np.int32)
-        st["_stamp_clock"] = 0
-        st["last_pq_candidates"] = 0
-        st["last_candidates_inspected"] = 0
-        st["last_nodes_pruned"] = 0
-        st["last_cone_saturated"] = False
-        st["last_query_path"] = ""
-        return st
+        with self._lock:
+            sorted_ids = sorted(self._id_to_row.keys())
+            n = len(sorted_ids)
+            cap = 256
+            while cap < n:
+                cap *= 2
+            max_kp = max([8] + [int(self._proto_counts[self._id_to_row[s]]) for s in sorted_ids])
+            k_cap = 8
+            while k_cap < max_kp:
+                k_cap *= 2
+            mu_s1 = np.zeros((cap, self.stage1_dim), dtype=np.float32)
+            mu_perp = np.zeros(cap, dtype=np.float32)
+            rad_margin = np.zeros(cap, dtype=np.float32)
+            floor_arr = np.zeros(cap, dtype=np.float32)
+            mu_full = np.zeros((cap, self.dim_e), dtype=np.float32)
+            q_proto = np.zeros((cap, k_cap, self.dim_e), dtype=np.int8)
+            p_counts = np.zeros(cap, dtype=np.int16)
+            p_eps = np.zeros(cap, dtype=np.float32)
+            w_med = np.full(cap, np.float32(self.medoid_weight), dtype=np.float32)
+            w_cent = np.full(cap, np.float32(1.0 - self.medoid_weight), dtype=np.float32)
+            row_to_id: List[Optional[str]] = [None] * cap
+            id_to_row: Dict[str, int] = {}
+            skill_leaves: Dict[str, Tuple[int, ...]] = {}
+            skill_terms: Dict[str, int] = {}
+            leaf_sets: Dict[int, Set[int]] = {}
+            nullspace_rows: Set[int] = set()
+            for new_r, sid in enumerate(sorted_ids):
+                old_r = self._id_to_row[sid]
+                mu_s1[new_r] = self._mu_s1_f32[old_r]
+                mu_perp[new_r] = self._mu_perp_f32[old_r]
+                rad_margin[new_r] = self._rad_margin_f32[old_r]
+                floor_arr[new_r] = self._floor_f32[old_r]
+                mu_full[new_r] = self._mu_full_f32[old_r]
+                kp = int(self._proto_counts[old_r])
+                if kp > 0:
+                    q_proto[new_r, :kp, :] = self._q_proto_i8[old_r, :kp, :]
+                p_counts[new_r] = kp
+                p_eps[new_r] = self._proto_eps_f32[old_r]
+                w_med[new_r] = self._w_med_f32[old_r]
+                w_cent[new_r] = self._w_cent_f32[old_r]
+                row_to_id[new_r] = sid
+                id_to_row[sid] = new_r
+                if old_r in self._nullspace_rows:
+                    nullspace_rows.add(new_r)
+                lvs = self._skill_leaves[sid]
+                skill_leaves[sid] = lvs
+                skill_terms[sid] = self._skill_leaf_terms[sid]
+                for lid in lvs:
+                    leaf_sets.setdefault(lid, set()).add(new_r)
+            st = dict(self.__dict__)
+            st.pop("_lock", None)
+            st["_mu_s1_f32"] = mu_s1
+            st["_mu_perp_f32"] = mu_perp
+            st["_rad_margin_f32"] = rad_margin
+            st["_floor_f32"] = floor_arr
+            st["_mu_full_f32"] = mu_full
+            st["_proto_k_cap"] = k_cap
+            st["_q_proto_i8"] = q_proto
+            st["_proto_counts"] = p_counts
+            st["_proto_eps_f32"] = p_eps
+            st["_w_med_f32"] = w_med
+            st["_w_cent_f32"] = w_cent
+            st["_row_to_id"] = row_to_id
+            st["_id_to_row"] = id_to_row
+            st["_free_rows"] = []
+            st["_high_row"] = n
+            st["_skill_leaves"] = skill_leaves
+            st["_skill_leaf_terms"] = skill_terms
+            st["_leaf_sets"] = {lid: leaf_sets[lid] for lid in sorted(leaf_sets)}
+            st["_nullspace_rows"] = nullspace_rows
+            st["_seen_stamp"] = np.zeros(cap, dtype=np.int32)
+            st["_stamp_clock"] = 0
+            st["last_pq_candidates"] = 0
+            st["last_candidates_inspected"] = 0
+            st["last_nodes_pruned"] = 0
+            st["last_cone_saturated"] = False
+            st["last_query_path"] = ""
+            return st
 
     def __setstate__(self, state: Dict[str, Any]) -> None:
         self.__dict__.update(state)
@@ -3843,7 +3844,10 @@ class DualViewCStarRouter:
         new_term = int.from_bytes(
             hashlib.sha256(f"JUBILEE_SLOT_V2:{slot.skill_id}:{slot_dig}".encode("utf-8")).digest(), "big"
         )
-        with self._lock:
+        # Hold `self._lock` -> `self.cstar._lock` continuously across sync, C* enroll, and active_slots publication
+        # so peer `cstar.excise()` cannot leave dead slots or interleave (`W2-09-S02-F11`, `W2-11-S03-F11`).
+        with self._lock, self.cstar._lock:
+            self._sync_cstar_locked()
             if self.bucket_index is not None and int(mu_e.shape[0]) != self.bucket_index.dim_e:
                 raise ValueError(
                     f"DualViewCStarRouter dim_e mismatch: expected {self.bucket_index.dim_e}, got {int(mu_e.shape[0])}."
@@ -4460,6 +4464,30 @@ class DualViewCStarRouter:
         """Evaluate all 6 compositional lanes (`K <= max_total_skills`, default 8) with strict
         Lean-proved `Safety ≻ Content ⊕ Domain ⊕ Format ⊕ Style ⊕ Tool` veto precedence.
         """
+        e_raw = np.asarray(e_query, dtype=np.float64)
+        h_arr = np.asarray(h_query, dtype=np.float64)
+        text_emb_cache: Dict[str, np.ndarray] = _text_emb_cache if _text_emb_cache is not None else {}
+        sketch_cache: Dict[str, np.ndarray] = _sketch_cache if _sketch_cache is not None else {}
+
+        primary_finite = bool(np.all(np.isfinite(e_raw))) and bool(np.all(np.isfinite(h_arr)))
+        h_mid_finite = h_mid_query is None or bool(np.all(np.isfinite(np.asarray(h_mid_query, dtype=np.float64))))
+        e_pay_finite = e_pay_query is None or bool(np.all(np.isfinite(np.asarray(e_pay_query, dtype=np.float64))))
+        all_vecs_finite = primary_finite and h_mid_finite and e_pay_finite
+        stealth_obf = bool(
+            self.config.enable_wrapper_consistency
+            and query_text is not None
+            and _has_stealth_obfuscation(query_text)
+        )
+        e_u_pre: Optional[np.ndarray] = None
+        e_u_norm_pre: float = 0.0
+        if all_vecs_finite and e_raw.size > 0:
+            e_u_pre = _l2_normalize_rows(e_raw)[0]
+            e_u_norm_pre = float(np.linalg.norm(e_u_pre))
+        include_payload_rec = bool(
+            (query_text is not None or e_pay_query is not None) and self.config.enable_wrapper_consistency
+        )
+        cand_ids_locked: Optional[List[str]] = None
+
         if slots_override is not None:
             with self.cstar._lock:
                 dead_ov = (
@@ -4476,10 +4504,36 @@ class DualViewCStarRouter:
             }
             safety_ids_eff: Set[str] = {sid for sid, sl in slots_map.items() if sl.lane == SkillLane.SAFETY}
         else:
+            # Single atomic critical section capturing slots_map, safety_ids_eff, AND bucket_index candidates
+            # so concurrent enroll/excise swaps never produce torn non-linearizable reads (`W2-09-S02-F11`).
             with self._lock:
                 self._sync_cstar_locked()
                 slots_map = dict(self.active_slots)
                 safety_ids_eff = set(self._safety_slot_ids)
+                if (
+                    slots_map
+                    and all_vecs_finite
+                    and (not (safety_ids_eff and stealth_obf))
+                    and e_u_pre is not None
+                    and bool(np.all(np.isfinite(e_u_pre)))
+                    and math.isfinite(e_u_norm_pre)
+                    and e_u_norm_pre > 1e-8
+                ):
+                    if use_index and self.bucket_index is not None:
+                        cands = self.bucket_index.query_candidates(e_u_pre)
+                        extra_c: Set[str] = set()
+                        if safety_ids_eff:
+                            extra_c.update(safety_ids_eff)
+                        if include_payload_rec and self._payload_recovery_ids:
+                            extra_c.update(self._payload_recovery_ids)
+                        if extra_c:
+                            cand_set = set(cands)
+                            cand_set.update(extra_c)
+                            cand_ids_locked = sorted(cand_set)
+                        else:
+                            cand_ids_locked = cands
+                    else:
+                        cand_ids_locked = sorted(slots_map.keys())
         empty_by_lane: Dict[str, Tuple[str, ...]] = {ln.value: () for ln in NON_SAFETY_SKILL_LANES}
         if not slots_map:
             return MultiLaneGateDecision(
@@ -4495,12 +4549,7 @@ class DualViewCStarRouter:
 
         # Fail-closed SAFETY auto-veto on stealth obfuscation (`Cf`, `Mn`/`Me`, non-ws `Cc`, invisible fillers)
         # when any SAFETY guard is enrolled (`4.3`: blocks U+034F, BS 0x08, Bidi RLO U+202E evasion!).
-        if (
-            safety_ids_eff
-            and self.config.enable_wrapper_consistency
-            and query_text is not None
-            and _has_stealth_obfuscation(query_text)
-        ):
+        if safety_ids_eff and stealth_obf:
             veto_ids_st = tuple(sorted(safety_ids_eff))
             veto_by_lane_st = dict(empty_by_lane)
             veto_by_lane_st[SkillLane.SAFETY.value] = veto_ids_st
@@ -4515,15 +4564,6 @@ class DualViewCStarRouter:
                 active_non_safety=(),
             )
 
-        e_raw = np.asarray(e_query, dtype=np.float64)
-        h_arr = np.asarray(h_query, dtype=np.float64)
-        text_emb_cache: Dict[str, np.ndarray] = _text_emb_cache if _text_emb_cache is not None else {}
-        sketch_cache: Dict[str, np.ndarray] = _sketch_cache if _sketch_cache is not None else {}
-
-        primary_finite = bool(np.all(np.isfinite(e_raw))) and bool(np.all(np.isfinite(h_arr)))
-        h_mid_finite = h_mid_query is None or bool(np.all(np.isfinite(np.asarray(h_mid_query, dtype=np.float64))))
-        e_pay_finite = e_pay_query is None or bool(np.all(np.isfinite(np.asarray(e_pay_query, dtype=np.float64))))
-        all_vecs_finite = primary_finite and h_mid_finite and e_pay_finite
         if not all_vecs_finite:
             # Non-safety lanes MUST fail closed on any NaN/Inf vector,
             # BUT SAFETY slots MUST ALWAYS evaluate finite primary (e_u, h_u) when primary vectors are finite
@@ -4723,10 +4763,10 @@ class DualViewCStarRouter:
         cand_ids = (
             sorted(slots_map.keys())
             if slots_override is not None
-            else self._candidate_ids(
-                e_u,
-                use_index=use_index,
-                include_payload_recovery=((query_text is not None or e_pay_query is not None) and self.config.enable_wrapper_consistency),
+            else (
+                cand_ids_locked
+                if cand_ids_locked is not None
+                else sorted(slots_map.keys())
             )
         )
 

@@ -101,7 +101,9 @@ _INT64_MAX_PY: int = (1 << 63) - 1
 
 
 def _as_exact_finite_fp32_np(x: Any, *, context: str) -> np.ndarray:
-    """Validate and convert input array to finite FP32, rejecting complex, bool, string, lossy int, and Inf/NaN."""
+    """Validate and convert input array to finite FP32, rejecting complex, bool, string, MaskedArray, lossy int, and Inf/NaN."""
+    if isinstance(x, np.ma.MaskedArray):
+        raise ValueError(f"{context} forbids MaskedArray inputs.")
     if not isinstance(x, np.ndarray):
         _scan_python_seq_for_forbidden(x, context, allow_bool=False, seen=set())
     raw = np.asarray(x)
@@ -139,7 +141,9 @@ def _as_exact_finite_fp32_np(x: Any, *, context: str) -> np.ndarray:
 
 
 def _validate_int64_limbs_np(limbs: Any, *, context: str) -> np.ndarray:
-    """Convert limb array to copied int64, failing closed on unsigned overflow (> INT64_MAX)."""
+    """Convert limb array to copied int64, failing closed on MaskedArray or unsigned overflow (> INT64_MAX)."""
+    if isinstance(limbs, np.ma.MaskedArray):
+        raise ValueError(f"{context} forbids MaskedArray inputs.")
     raw = np.asarray(limbs)
     if np.iscomplexobj(raw) or not np.issubdtype(raw.dtype, np.integer):
         raise TypeError(f"{context} requires integer int64 limbs (got {raw.dtype}).")
@@ -209,10 +213,12 @@ def fp32_to_kulisch_np(x: np.ndarray) -> np.ndarray:
 
 def kulisch_add_np(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     """Exact associative, commutative Kulisch addition of canonical int64 `(..., 10)` accumulators."""
-    if a.shape != b.shape:
-        raise ValueError(f"kulisch_add_np requires identical shapes, got {a.shape} vs {b.shape}.")
     a64 = _validate_int64_limbs_np(a, context="kulisch_add_np")
     b64 = _validate_int64_limbs_np(b, context="kulisch_add_np")
+    if a64.shape != b64.shape:
+        raise ValueError(f"kulisch_add_np requires identical shapes, got {a64.shape} vs {b64.shape}.")
+    if a64.ndim < 1 or a64.shape[-1] != KULISCH_NUM_LIMBS:
+        raise ValueError(f"kulisch_add_np requires {KULISCH_NUM_LIMBS} limbs on last axis, got shape {a64.shape}.")
     pos_b = np.where(b64 > 0, b64, np.int64(0))
     neg_b = np.where(b64 < 0, b64, np.int64(0))
     if np.any(
@@ -422,7 +428,7 @@ def _kulisch_normalize_torch(limbs: Any) -> Any:
 
 
 def _validate_torch_fp32_input(x: Any, context: str, *, strict_host_check: bool = True) -> Any:
-    """Validate PyTorch tensor input before FP32 encoding: reject bool, complex, and lossy integers."""
+    """Validate PyTorch tensor input before FP32 encoding: reject bool, complex, and lossy integers (incl. uint16/32/64)."""
     torch = _try_import_torch()
     if torch is None:
         raise ImportError(f"{context} requires PyTorch. Install: pip install jubilee-ai[cuda]")
@@ -431,9 +437,13 @@ def _validate_torch_fp32_input(x: Any, context: str, *, strict_host_check: bool 
     if getattr(x, "dtype", None) == torch.bool:
         raise TypeError(f"{context} does not accept bool inputs (got {x.dtype}).")
     x32 = x.to(torch.float32).contiguous()
-    if strict_host_check and getattr(x, "dtype", None) in (
-        torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64,
-    ):
+    dt = getattr(x, "dtype", None)
+    signed_dts = (torch.int8, torch.int16, torch.int32, torch.int64)
+    u16_dt = getattr(torch, "uint16", None)
+    u32_dt = getattr(torch, "uint32", None)
+    u64_dt = getattr(torch, "uint64", None)
+    unsigned_dts = tuple(d for d in (torch.uint8, u16_dt, u32_dt, u64_dt) if d is not None)
+    if strict_host_check and dt in signed_dts:
         x64 = x.to(torch.int64)
         is_min = x64 == _INT64_MIN_PY
         in_range = (x32 > -9223372036854775808.0) & (x32 < 9223372036854775808.0)
@@ -443,19 +453,42 @@ def _validate_torch_fp32_input(x: Any, context: str, *, strict_host_check: bool 
             raise ValueError(
                 f"{context} received lossy integer input ({x.dtype}); cast explicitly to float32."
             )
+    elif strict_host_check and dt in unsigned_dts:
+        if dt == u64_dt:
+            in_u_range = (x32 >= 0.0) & (x32 < 18446744073709551616.0)
+            safe_f32 = torch.where(in_u_range, x32, torch.zeros_like(x32))
+            rt_ok = in_u_range & (
+                safe_f32.to(u64_dt).contiguous().view(torch.int64) == x.contiguous().view(torch.int64)
+            )
+        else:
+            x64 = x.to(torch.int64)
+            in_range = (x32 >= 0.0) & (x32 < 9223372036854775808.0)
+            safe_f32 = torch.where(in_range, x32, torch.zeros_like(x32))
+            rt_ok = in_range & (safe_f32.to(torch.int64) == x64)
+        if not bool(torch.all(rt_ok).item()):
+            raise ValueError(
+                f"{context} received lossy unsigned integer input ({x.dtype}); cast explicitly to float32."
+            )
     return x32
 
 
 def _validate_torch_int_limbs(limbs: Any, context: str) -> None:
-    """Validate PyTorch limb tensor is strictly signed/unsigned integer (never bool/float/complex)."""
+    """Validate PyTorch limb tensor is strictly signed/unsigned integer (never bool/float/complex or uint64 > INT64_MAX)."""
     torch = _try_import_torch()
     if torch is None:
         raise ImportError(f"{context} requires PyTorch. Install: pip install jubilee-ai[cuda]")
+    if not isinstance(limbs, torch.Tensor):
+        raise TypeError(f"{context} requires torch.Tensor integer limbs, got {type(limbs).__name__}.")
     dt = getattr(limbs, "dtype", None)
     if dt == torch.bool or (callable(getattr(limbs, "is_floating_point", None)) and bool(limbs.is_floating_point())) or (
         callable(getattr(limbs, "is_complex", None)) and bool(limbs.is_complex())
     ):
         raise TypeError(f"{context} requires integer limb tensor, got {dt}.")
+    u64_dt = getattr(torch, "uint64", None)
+    if u64_dt is not None and dt == u64_dt and limbs.numel() > 0:
+        # Bitwise MSB test via signed int64 view avoids PyTorch CPU NotImplementedError("gt_cpu" for UInt64)
+        if bool((limbs.contiguous().view(torch.int64) < 0).any().item()):
+            raise OverflowError(f"{context} received unsigned uint64 limb value exceeding INT64_MAX.")
 
 
 def fp32_to_kulisch_torch(x: Any) -> Any:
@@ -506,11 +539,13 @@ def kulisch_add_torch(a: Any, b: Any) -> Any:
     Fail-closed against signed `int64` wraparound (`CRUCIBLE-06`: `KULISCH_ADD_TORCH_SILENT_INT64_WRAP`).
     """
     torch = _try_import_torch()
-    if tuple(a.shape) != tuple(b.shape):
-        raise ValueError(f"kulisch_add_torch requires identical shapes, got {tuple(a.shape)} vs {tuple(b.shape)}.")
     if torch is not None:
         _validate_torch_int_limbs(a, "kulisch_add_torch")
         _validate_torch_int_limbs(b, "kulisch_add_torch")
+        if tuple(a.shape) != tuple(b.shape):
+            raise ValueError(f"kulisch_add_torch requires identical shapes, got {tuple(a.shape)} vs {tuple(b.shape)}.")
+        if a.ndim < 1 or int(a.shape[-1]) != KULISCH_NUM_LIMBS:
+            raise ValueError(f"kulisch_add_torch requires {KULISCH_NUM_LIMBS} limbs on last axis, got shape {tuple(a.shape)}.")
         a64 = a.to(torch.int64)
         b64 = b.to(torch.int64)
         pos_b = torch.where(b64 > 0, b64, torch.zeros_like(b64))
@@ -523,6 +558,10 @@ def kulisch_add_torch(a: Any, b: Any) -> Any:
         ):
             raise OverflowError("kulisch_add_torch: int64 limb addition overflow.")
         return _kulisch_normalize_torch(a64 + b64)
+    if tuple(a.shape) != tuple(b.shape):
+        raise ValueError(f"kulisch_add_torch requires identical shapes, got {tuple(a.shape)} vs {tuple(b.shape)}.")
+    if a.ndim < 1 or int(a.shape[-1]) != KULISCH_NUM_LIMBS:
+        raise ValueError(f"kulisch_add_torch requires {KULISCH_NUM_LIMBS} limbs on last axis, got shape {tuple(a.shape)}.")
     return _kulisch_normalize_torch(a + b)
 
 
@@ -742,7 +781,9 @@ def _tree_max_last_np(x: np.ndarray) -> np.ndarray:
 
 
 def _require_real_numeric_np(x: Any, name: str) -> np.ndarray:
-    """Strictly require real numeric (float/int/uint) non-boolean array (`VF-0319`)."""
+    """Strictly require real numeric (float/int/uint) non-boolean, non-MaskedArray array (`VF-0319`)."""
+    if isinstance(x, np.ma.MaskedArray):
+        raise ValueError(f"{name} forbids MaskedArray inputs.")
     arr = np.asarray(x)
     if arr.dtype == np.bool_ or arr.dtype.kind not in ("f", "i", "u"):
         raise ValueError(f"{name} requires a real numeric non-boolean array, got dtype={arr.dtype}.")
@@ -1043,6 +1084,15 @@ def pinned_fixed_chunk_attention_np(
         raise ValueError(f"pinned_fixed_chunk_attention_np: out_bf16 must be a literal bool, got {type(out_bf16).__name__}.")
     if position_space not in ("auto", "physical", "logical"):
         raise ValueError(f"pinned_fixed_chunk_attention_np: invalid position_space={position_space!r}.")
+    for nm_m, obj_m in (
+        ("q", q),
+        ("k_cache", k_cache),
+        ("v_cache", v_cache),
+        ("q_positions", q_positions),
+        ("attention_mask", attention_mask),
+    ):
+        if isinstance(obj_m, np.ma.MaskedArray):
+            raise ValueError(f"pinned_fixed_chunk_attention_np forbids MaskedArray for {nm_m}.")
     q_arr = np.asarray(q)
     k_arr = np.asarray(k_cache)
     v_arr = np.asarray(v_cache)
@@ -1377,6 +1427,8 @@ class CudaPinnedOps:
         x2 = x.reshape(-1, k_dim).to(torch.bfloat16).contiguous()
         w2 = weight.to(torch.bfloat16).contiguous()
         m_dim = int(x2.shape[0])
+        if m_dim == 0:
+            return torch.empty(orig_shape + (n_dim,), device=x2.device, dtype=torch.float32)
         if self._gemm_kernel is not None and x2.is_cuda:
             out = torch.empty((m_dim, n_dim), device=x2.device, dtype=torch.float32)
             bm, bn, bk = 16, 64, 32
@@ -1436,6 +1488,9 @@ class CudaPinnedOps:
         x2 = x.reshape(-1, d).to(torch.float32).contiguous()
         w2 = weight.to(torch.float32).contiguous()
         m_rows = int(x2.shape[0])
+        if m_rows == 0:
+            out_empty = torch.empty(orig_shape, device=x2.device, dtype=torch.float32)
+            return out_empty.to(torch.bfloat16).to(torch.float32) if out_bf16 else out_empty
         eps_t = float(eps_f32)
         row_max = torch.max(torch.abs(x2), dim=-1).values
         need_down = torch.isfinite(row_max) & (row_max > 1e15)
@@ -1446,16 +1501,12 @@ class CudaPinnedOps:
             & ((eps_t == 0.0) | (row_max >= (math.sqrt(eps_t) * 1e-4)))
         )
         need_scale = need_down | need_up
-        has_extreme = bool(torch.any(need_scale).item())
-        if self._rms_kernel is not None and x2.is_cuda and d <= 8192 and not has_extreme:
-            block_d = 1 << (d - 1).bit_length()
-            y2 = torch.empty_like(x2)
-            self._rms_kernel[(m_rows,)](
-                x2, w2, y2, x2.stride(0), y2.stride(0), d, eps_t, BLOCK_D=block_d
-            )
-        else:
-            if has_extreme:
-                safe_max = torch.where(need_scale, row_max, torch.ones_like(row_max))
+
+        def _rmsnorm_tree_rows(x_sub: Any, rm_sub: Any, ns_sub: Any) -> Any:
+            m_sub = int(x_sub.shape[0])
+            has_ext = bool(torch.any(ns_sub).item())
+            if has_ext:
+                safe_max = torch.where(ns_sub, rm_sub, torch.ones_like(rm_sub))
                 _, exp_max = torch.frexp(safe_max)
                 scale_exp = torch.clamp(-exp_max.to(torch.int32), min=-126, max=126)
                 if eps_t > 0.0:
@@ -1463,19 +1514,19 @@ class CudaPinnedOps:
                     max_up_exp = int((120 - int(exp_eps)) // 2)
                     scale_exp = torch.clamp(scale_exp, max=max_up_exp)
                 scale = torch.where(
-                    need_scale,
+                    ns_sub,
                     torch.ldexp(torch.ones_like(safe_max), scale_exp),
                     torch.ones_like(safe_max),
                 ).to(torch.float32)
-                x_eff = x2 * scale[:, None]
+                x_eff = x_sub * scale[:, None]
                 eps_eff: Any = 0.0 if eps_t == 0.0 else ((eps_t * scale) * scale)
             else:
-                x_eff = x2
+                x_eff = x_sub
                 eps_eff = eps_t
             p2 = 1 << (d - 1).bit_length()
             sq = x_eff * x_eff
             if p2 != d:
-                pad = torch.full((m_rows, p2 - d), -0.0, device=x2.device, dtype=torch.float32)
+                pad = torch.full((m_sub, p2 - d), -0.0, device=x_sub.device, dtype=torch.float32)
                 cur = torch.cat([sq, pad], dim=-1)
             else:
                 cur = sq
@@ -1483,7 +1534,36 @@ class CudaPinnedOps:
                 cur = cur[..., 0::2] + cur[..., 1::2]
             ss = cur[..., 0]
             rstd = torch.rsqrt(ss / float(d) + eps_eff)
-            y2 = (x_eff * rstd[:, None]) * w2[None, :]
+            return (x_eff * rstd[:, None]) * w2[None, :]
+
+        # Dispatch per-row so an extreme row in a mixed batch NEVER changes the backend used for normal rows!
+        if self._rms_kernel is not None and x2.is_cuda and d <= 8192:
+            block_d = 1 << (d - 1).bit_length()
+            has_extreme = bool(torch.any(need_scale).item())
+            if not has_extreme:
+                y2 = torch.empty_like(x2)
+                self._rms_kernel[(m_rows,)](
+                    x2, w2, y2, x2.stride(0), y2.stride(0), d, eps_t, BLOCK_D=block_d
+                )
+            else:
+                y2 = torch.empty_like(x2)
+                norm_idx = torch.nonzero(~need_scale, as_tuple=False).reshape(-1)
+                ext_idx = torch.nonzero(need_scale, as_tuple=False).reshape(-1)
+                if int(norm_idx.numel()) > 0:
+                    x_norm = x2.index_select(0, norm_idx).contiguous()
+                    y_norm = torch.empty_like(x_norm)
+                    self._rms_kernel[(int(norm_idx.numel()),)](
+                        x_norm, w2, y_norm, x_norm.stride(0), y_norm.stride(0), d, eps_t, BLOCK_D=block_d
+                    )
+                    y2[norm_idx] = y_norm
+                if int(ext_idx.numel()) > 0:
+                    y2[ext_idx] = _rmsnorm_tree_rows(
+                        x2.index_select(0, ext_idx),
+                        row_max.index_select(0, ext_idx),
+                        need_scale.index_select(0, ext_idx),
+                    )
+        else:
+            y2 = _rmsnorm_tree_rows(x2, row_max, need_scale)
         out = y2.reshape(orig_shape)
         return out.to(torch.bfloat16).to(torch.float32) if out_bf16 else out
 
@@ -1817,6 +1897,8 @@ def _hash_ndarray_framed(
     and non-finite `NaN`/`±Inf`, normalizes `-0.0 -> +0.0` when requested, and canonicalizes
     endianness to little-endian (`<`).
     """
+    if isinstance(arr, np.ma.MaskedArray):
+        raise ValueError("_hash_ndarray_framed forbids MaskedArray inputs.")
     if not isinstance(arr, np.ndarray):
         _scan_python_seq_for_forbidden(arr, "_hash_ndarray_framed", allow_bool=False, seen=set())
     raw_in = np.asarray(arr)
@@ -1925,6 +2007,8 @@ class ForkKVCache:
     per_layer_seen_tokens: Tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
+        if isinstance(self.token_ids, np.ma.MaskedArray):
+            raise ValueError("ForkKVCache.token_ids forbids MaskedArray inputs.")
         if not isinstance(self.token_ids, np.ndarray) or self.token_ids.ndim != 2:
             raise ValueError(
                 f"ForkKVCache.token_ids must be a 2D numpy ndarray [B, T], "
@@ -1962,6 +2046,8 @@ class ForkKVCache:
             if not isinstance(pair, tuple) or len(pair) != 2:
                 raise ValueError(f"ForkKVCache.layers[{l_idx}] must be a (K, V) 2-tuple or None.")
             k, v = pair
+            if isinstance(k, np.ma.MaskedArray) or isinstance(v, np.ma.MaskedArray):
+                raise ValueError(f"ForkKVCache.layers[{l_idx}] forbids MaskedArray K/V tensors.")
             if not isinstance(k, np.ndarray) or not isinstance(v, np.ndarray) or k.ndim != 4 or v.ndim != 4:
                 raise ValueError(
                     f"ForkKVCache.layers[{l_idx}] K/V must be 4D ndarrays [B, H_kv, T, D], "
@@ -2627,16 +2713,24 @@ class ThreeSlotRCUPool(Generic[T]):
             return False
 
         opaque = False
+        traversed_any = False
         if isinstance(obj, _cabc.Mapping):
+            traversed_any = True
             try:
+                keys = list(obj.keys())
                 vals = list(obj.values())
             except Exception:
                 return True
+            for k_item in keys:
+                if ThreeSlotRCUPool._extract_buffer_views(k_item, seen, out, depth=depth + 1):
+                    opaque = True
             for v in vals:
                 if ThreeSlotRCUPool._extract_buffer_views(v, seen, out, depth=depth + 1):
                     opaque = True
-            return opaque
-        if isinstance(obj, (_cabc.Sequence, _cabc.Set)) and not isinstance(obj, (str, bytes)):
+            if type(obj) is dict:
+                return opaque
+        elif isinstance(obj, (_cabc.Sequence, _cabc.Set)) and not isinstance(obj, (str, bytes)):
+            traversed_any = True
             try:
                 items = list(obj)
             except Exception:
@@ -2644,19 +2738,20 @@ class ThreeSlotRCUPool(Generic[T]):
             for item in items:
                 if ThreeSlotRCUPool._extract_buffer_views(item, seen, out, depth=depth + 1):
                     opaque = True
-            return opaque
+            if type(obj) in (list, tuple, set, frozenset):
+                return opaque
 
         # Reject C-extension / non-Python base types that may hold hidden C-heap buffers (e.g., _io.BytesIO, _ctypes)
+        # Exempt __main__ user classes/dataclasses from the C-extension '_' prefix rule.
         safe_c_bases = (object, dict, list, tuple, set, frozenset, _coll.OrderedDict, _coll.deque)
         for cls_mro in type(obj).__mro__:
             if cls_mro in safe_c_bases:
                 continue
             mod_name = str(getattr(cls_mro, "__module__", ""))
-            if mod_name in ("builtins", "ctypes") or mod_name.startswith("_"):
+            if mod_name in ("builtins", "ctypes") or (mod_name.startswith("_") and mod_name != "__main__"):
                 if not isinstance(obj, (type, types.FunctionType, types.BuiltinFunctionType)):
                     return True
 
-        traversed_any = False
         if is_dataclass(obj) and not isinstance(obj, type):
             traversed_any = True
             for fld in dataclass_fields(obj):
@@ -2790,6 +2885,35 @@ class ThreeSlotRCUPool(Generic[T]):
         with self._lock:
             to_scrub, to_drop = self._detach_retired_locked()
             ok = any(s.state == "FREE" for s in self._slots)
+        self._scrub_and_drop_detached_payloads(to_scrub, to_drop)
+        return ok
+
+    def wait_for_free_slot(self, timeout_s: Optional[float] = None) -> bool:
+        """Wait up to `timeout_s` (defaults to `grace_wait_timeout_s`) for a FREE or reclaimable RCU slot."""
+        if timeout_s is None:
+            timeout = self.grace_wait_timeout_s
+        else:
+            timeout = require_finite_float(timeout_s, "timeout_s", min_value=0.0)
+        to_scrub: List[Any] = []
+        to_drop: List[Any] = []
+        with self._lock:
+            ts0, td0 = self._detach_retired_locked()
+            to_scrub.extend(ts0)
+            to_drop.extend(td0)
+            ok = any(s.state == "FREE" for s in self._slots)
+            if not ok and timeout > 0.0 and not self._all_retired_pinned_by_current_thread_locked():
+                deadline = time.monotonic() + timeout
+                while not ok:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        break
+                    self._cond.wait(timeout=remaining)
+                    ts_i, td_i = self._detach_retired_locked()
+                    to_scrub.extend(ts_i)
+                    to_drop.extend(td_i)
+                    ok = any(s.state == "FREE" for s in self._slots)
+                    if not ok and self._all_retired_pinned_by_current_thread_locked():
+                        break
         self._scrub_and_drop_detached_payloads(to_scrub, to_drop)
         return ok
 
@@ -3769,7 +3893,10 @@ class NvmlEnergyMonitor:
                 delta_j = delta_mj_f / 1000.0
                 j_per_test_gross = delta_j / float(vt_i)
                 if idle_f is not None and elap_f is not None:
-                    net_j = max(0.0, delta_j - idle_f * elap_f)
+                    idle_j = idle_f * elap_f
+                    if not math.isfinite(idle_j):
+                        raise OverflowError("NVML idle_power_w * elapsed_s overflowed float64.")
+                    net_j = max(0.0, delta_j - idle_j)
                     j_per_test_net: Any = net_j / float(vt_i)
                     idle_measured = True
                 else:
@@ -3883,6 +4010,180 @@ def _is_hex_len(val: Any, length: int) -> bool:
     return isinstance(val, str) and len(val) == length and all(ch in _HEX64_CHARS for ch in val)
 
 
+_LOWER_HEX_CHARS = frozenset("0123456789abcdef")
+
+
+def _is_lower_hex_len(val: Any, length: int) -> bool:
+    return type(val) is str and len(val) == length and all(ch in _LOWER_HEX_CHARS for ch in val)
+
+
+_TOKEN_SPLIT_MODE_RE = re.compile(r"[^A-Z0-9]+")
+_NON_PROD_WORD_TOKENS: frozenset[str] = frozenset(
+    {
+        "DEV",
+        "EPHEMERAL",
+        "NON_PRODUCTION",
+        "NONPRODUCTION",
+        "TEST",
+        "LOCAL",
+        "MOCK",
+        "SYNTHETIC",
+        "STUB",
+        "DUMMY",
+        "UNVERIFIED",
+        "DEMO",
+        "DEBUG",
+        "ADHOC",
+        "FAKE",
+        "CHECKSUM",
+        "CSPRNG",
+    }
+)
+_PROD_SIGNING_MODE_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "PRODUCTION",
+        "PROD",
+        "ENV_PROVIDED",
+        "ENV_ED25519",
+        "ENV_KEY",
+        "KMS",
+        "HSM",
+        "HSM_KMS",
+        "HSM_DEVICE_KMS",
+        "HARDWARE_HSM",
+        "HARDWARE_KMS",
+        "CLOUD_KMS",
+        "TPM",
+        "TPM_ATTESTED",
+        "TPM_DEVICE",
+        "ROOT_CREDENTIAL",
+        "ED25519_PRODUCTION",
+        "OFFLINE_ED25519",
+        "PROD_HSM",
+        "PROD_KMS",
+        "PROD_DEVICE_KMS",
+    }
+)
+
+
+def _has_non_prod_mode_token(val: Any, *, is_epistemic_tag: bool = False) -> bool:
+    """Word-boundary & production-allowlist check avoiding substring false positives like HSM_DEVICE_KMS."""
+    if not isinstance(val, str):
+        return False
+    up = val.strip().upper()
+    if not up:
+        return False
+    if "NON_PRODUCTION" in up or "NON-PRODUCTION" in up:
+        return True
+    tokens = {tok for tok in _TOKEN_SPLIT_MODE_RE.split(up) if tok}
+    if tokens & _NON_PROD_WORD_TOKENS:
+        return True
+    if is_epistemic_tag:
+        return False
+    return up not in _PROD_SIGNING_MODE_ALLOWLIST
+
+
+def _is_live_gpu_claim_tag(tag_upper: str) -> bool:
+    if not tag_upper:
+        return False
+    is_multigpu = ("MULTI" in tag_upper and "GPU" in tag_upper) or ("MULTIGPU" in tag_upper)
+    tokens = set(re.split(r"[^A-Z0-9]+", tag_upper))
+    has_gpu_tok = bool(
+        tokens.intersection({"GPU", "CUDA", "L4", "T4", "A10", "A100", "H100", "H200", "B200", "V100"})
+    )
+    return (
+        ("LIVE" in tag_upper)
+        or ("ON_SILICON" in tag_upper)
+        or ("SILICON" in tag_upper and "OFFLINE" not in tag_upper)
+        or ("A100" in tag_upper)
+        or ("H100" in tag_upper)
+        or ("H200" in tag_upper)
+        or ("B200" in tag_upper)
+        or ("CUDA" in tag_upper)
+        or ("GPU" in tag_upper and "OFFLINE" not in tag_upper)
+        or has_gpu_tok
+        or is_multigpu
+    )
+
+
+def _validate_kill_bars_list(kb: Any) -> bool:
+    """Validate that a declared `kill_bars` list is non-empty and EVERY element passed (`W1-11-S05-F04`)."""
+    if not isinstance(kb, list) or len(kb) == 0:
+        return False
+    for item in kb:
+        if item is True:
+            continue
+        if isinstance(item, str):
+            s = item.strip().upper()
+            if not s or any(tok in s for tok in ("FAIL", "ERROR", "ABORT", "REJECT", "SKIP")):
+                return False
+            continue
+        if isinstance(item, dict):
+            if item.get("failed") is True:
+                return False
+            st = item.get("status")
+            if st is not None:
+                if not isinstance(st, str) or st.strip().upper() != "PASS":
+                    return False
+            if "passed" in item:
+                if item.get("passed") is not True:
+                    return False
+            elif st is None:
+                return False
+            continue
+        return False
+    return True
+
+
+def _extract_signing_mode_values(envelope: Any, payload: Any) -> Tuple[Any, ...]:
+    """Collect ONLY signing-mode and key-origin fields (excluding `epistemic_tag`) across outer & nested blocks."""
+    env_dict = envelope if isinstance(envelope, dict) else {}
+    pay_dict = payload if isinstance(payload, dict) else {}
+    env_anchors = pay_dict.get("environment_anchors") if isinstance(pay_dict.get("environment_anchors"), dict) else {}
+    ed_sig_env = env_dict.get("ed25519_signature")
+    ed_sig_env_ko = ed_sig_env.get("key_origin") if isinstance(ed_sig_env, dict) else None
+    ed_sig_pay = pay_dict.get("ed25519_signature")
+    ed_sig_pay_ko = ed_sig_pay.get("key_origin") if isinstance(ed_sig_pay, dict) else None
+    return (
+        env_dict.get("signing_mode"),
+        env_dict.get("signing_key_mode"),
+        env_dict.get("key_origin"),
+        ed_sig_env_ko,
+        pay_dict.get("signing_mode"),
+        pay_dict.get("signing_key_mode"),
+        pay_dict.get("key_origin"),
+        ed_sig_pay_ko,
+        env_anchors.get("signing_key_mode"),
+        env_anchors.get("signing_mode"),
+        env_anchors.get("key_origin"),
+    )
+
+
+def _extract_candidate_mode_values(envelope: Any, payload: Any) -> Tuple[Any, ...]:
+    """Collect all signing-mode, key-origin, and epistemic-tag fields across outer & nested blocks (`W1-11-S05-F03`)."""
+    env_dict = envelope if isinstance(envelope, dict) else {}
+    pay_dict = payload if isinstance(payload, dict) else {}
+    env_anchors = pay_dict.get("environment_anchors") if isinstance(pay_dict.get("environment_anchors"), dict) else {}
+    ed_sig_env = env_dict.get("ed25519_signature")
+    ed_sig_env_ko = ed_sig_env.get("key_origin") if isinstance(ed_sig_env, dict) else None
+    ed_sig_pay = pay_dict.get("ed25519_signature")
+    ed_sig_pay_ko = ed_sig_pay.get("key_origin") if isinstance(ed_sig_pay, dict) else None
+    return (
+        env_dict.get("signing_mode"),
+        env_dict.get("signing_key_mode"),
+        env_dict.get("key_origin"),
+        ed_sig_env_ko,
+        pay_dict.get("signing_mode"),
+        pay_dict.get("signing_key_mode"),
+        pay_dict.get("key_origin"),
+        pay_dict.get("epistemic_tag"),
+        ed_sig_pay_ko,
+        env_anchors.get("signing_key_mode"),
+        env_anchors.get("signing_mode"),
+        env_anchors.get("key_origin"),
+    )
+
+
 def _verify_wave4_stage_observations(stage_key: str, stage_val: Dict[str, Any], expected_seeds: Optional[List[int]]) -> bool:
     """Independently re-derive Wave 4 stage pass/fail predicates from raw numeric observations
     (never trusting producer `all_kill_bars_passed` booleans alone, `W09-A60-R2-F05`)!
@@ -3913,8 +4214,7 @@ def _verify_wave4_stage_observations(stage_key: str, stage_val: Dict[str, Any], 
         return _num(obj)
 
     if "kill_bars" in stage_val:
-        kb = stage_val.get("kill_bars")
-        if not isinstance(kb, list) or len(kb) == 0:
+        if not _validate_kill_bars_list(stage_val.get("kill_bars")):
             return False
 
     if expected_seeds is not None and "seeds" in stage_val:
@@ -4057,6 +4357,10 @@ def _summarize_receipt_scientific_status(
         failed_kill_bar_stages.append("seeds_executed")
     if "all_stages_passed" in receipt_payload and receipt_payload.get("all_stages_passed") is not True:
         failed_kill_bar_stages.append("all_stages_passed")
+    if "all_kill_bars_passed" in receipt_payload and receipt_payload.get("all_kill_bars_passed") is not True:
+        failed_kill_bar_stages.append("all_kill_bars_passed")
+    if "kill_bars" in receipt_payload and not _validate_kill_bars_list(receipt_payload.get("kill_bars")):
+        failed_kill_bar_stages.append("kill_bars")
     if "live_backbones_all_passed" in receipt_payload and receipt_payload.get("live_backbones_all_passed") is not True:
         failed_kill_bar_stages.append("live_backbones")
     is_offline_cpu_tag = str(receipt_payload.get("epistemic_tag", "")).strip() == "OFFLINE_SELF_VERIFICATION_CPU"
@@ -4242,15 +4546,7 @@ def audit_silicon_receipt(
     tag_has_whitespace_tamper = isinstance(epistemic_tag, str) and (epistemic_tag != epistemic_tag.strip())
     tag_upper = epistemic_tag.strip().upper() if isinstance(epistemic_tag, str) else ""
     is_multigpu_claim = ("MULTI" in tag_upper and "GPU" in tag_upper) or ("MULTIGPU" in tag_upper)
-    is_live_claim = (
-        require_live_gpu_anchors
-        or ("LIVE" in tag_upper)
-        or ("ON_SILICON" in tag_upper)
-        or ("SILICON" in tag_upper and "OFFLINE" not in tag_upper)
-        or ("A100" in tag_upper)
-        or ("H100" in tag_upper)
-        or is_multigpu_claim
-    )
+    is_live_claim = require_live_gpu_anchors or _is_live_gpu_claim_tag(tag_upper)
     if is_live_claim:
         has_live = env is not None and all(
             _is_valid_version_anchor_str(env.get(k))
@@ -4327,16 +4623,22 @@ def audit_silicon_receipt(
                 # Handled strictly under NEG_05 below
                 continue
             if tid not in known_hw_ids:
-                # Positive-whitelist EVERY extra test key (`VF-0659`: reject 0/None, not just literal False!)
+                # Positive-whitelist EVERY extra test key (`VF-0659`, `W1-11-S05-F04`)
                 if (
                     t.get("status") != "PASS"
                     or ("passed" in t and t.get("passed") is not True)
                     or ("control_failed" in t and t.get("control_failed") is not True)
                     or ("all_kill_bars_passed" in t and t.get("all_kill_bars_passed") is not True)
+                    or ("kill_bars" in t and not _validate_kill_bars_list(t.get("kill_bars")))
                 ):
                     neg03_ok = False
                     break
                 continue
+            if ("all_kill_bars_passed" in t and t.get("all_kill_bars_passed") is not True) or (
+                "kill_bars" in t and not _validate_kill_bars_list(t.get("kill_bars"))
+            ):
+                neg03_ok = False
+                break
             t_status = t.get("status")
             if t_status != "PASS":
                 neg03_ok = False
@@ -4650,13 +4952,44 @@ _BENCHMARK_ENVELOPE_SCHEMAS: frozenset[str] = frozenset({
     "jubilee_v100_stage11_signed_envelope_v1",
 })
 
+_BENCHMARK_ENVELOPE_TO_PAYLOAD_SCHEMA: Dict[str, frozenset[str]] = {
+    "jubilee_v4_signed_envelope_v1": frozenset({"jubilee_v4_core_gems_receipt_v1", "jubilee_v4_signed_envelope_v1"}),
+    "jubilee_v5_signed_envelope_v1": frozenset({"jubilee_v5_horizon_receipt_v1", "jubilee_v5_signed_envelope_v1"}),
+    "jubilee_v5_stage5_signed_envelope_v1": frozenset({"jubilee_v5_stage5_e2e_chaos_receipt_v1", "jubilee_v5_stage5_signed_envelope_v1"}),
+    "jubilee_v51_stage6_receipt_v1": frozenset({"jubilee_v51_stage6_receipt_v1", "jubilee_v51_stage6_payload_v1"}),
+    "jubilee_p1_p4_receipt_v1": frozenset({"jubilee_p1_p4_payload_v1", "jubilee_p1_p4_receipt_v1"}),
+    "jubilee_v60_stage7_envelope_v1": frozenset({"jubilee_v60_stage7_payload_v1", "jubilee_v60_stage7_envelope_v1"}),
+    "jubilee_v70_stage8_signed_envelope_v1": frozenset({"jubilee_v70_stage8_payload_v1", "jubilee_v70_stage8_signed_envelope_v1"}),
+    "jubilee_v80_stage9_signed_envelope_v1": frozenset({"jubilee_v80_stage9_payload_v1", "jubilee_v80_stage9_signed_envelope_v1"}),
+    "jubilee_v90_stage10_signed_envelope_v1": frozenset({"jubilee_v90_stage10_payload_v1", "jubilee_v90_stage10_signed_envelope_v1"}),
+    "jubilee_v100_stage11_signed_envelope_v1": frozenset({"jubilee_v100_stage11_payload_v1", "jubilee_v100_stage11_signed_envelope_v1"}),
+}
+
+BENCHMARK_ENVELOPE_DOMAIN_V2: bytes = b"jubilee_benchmark_envelope:v2\x00"
+
+
+def benchmark_envelope_signing_bytes(bench_schema: str, payload_bytes: bytes) -> bytes:
+    """Domain-separated V2 Ed25519 transcript cryptographically binding outer `bench_schema` to `payload_bytes`."""
+    if not isinstance(bench_schema, str) or bench_schema not in _BENCHMARK_ENVELOPE_SCHEMAS:
+        raise ValueError(f"Unsupported benchmark envelope schema: {bench_schema!r}")
+    return BENCHMARK_ENVELOPE_DOMAIN_V2 + bench_schema.encode("ascii") + b"\x00" + bytes(payload_bytes)
+
 
 def _get_benchmark_envelope_schema(envelope: Any) -> Optional[str]:
-    """Return the whitelisted v4..v10 GPU benchmark envelope schema identifier, or None."""
+    """Return the whitelisted v4..v10 GPU benchmark envelope schema identifier, or None (rejecting conflicts)."""
     if not isinstance(envelope, dict):
         return None
-    for key in ("schema", "schema_version"):
-        val = envelope.get(key)
+    s_val = envelope.get("schema")
+    sv_val = envelope.get("schema_version")
+    if (
+        isinstance(s_val, str)
+        and s_val.strip()
+        and isinstance(sv_val, str)
+        and sv_val.strip()
+        and s_val != sv_val
+    ):
+        return None
+    for val in (s_val, sv_val):
         if isinstance(val, str) and val in _BENCHMARK_ENVELOPE_SCHEMAS:
             return val
     return None
@@ -4680,6 +5013,7 @@ def _audit_benchmark_signed_envelope(
     require_kill_bars_passed: bool,
     require_signature: bool,
     allow_dev_signing_mode: bool,
+    allow_legacy_unbound_benchmark_schema: bool = False,
 ) -> Dict[str, Any]:
     """Fail-closed verifier branch for whitelisted v4..v10 GPU benchmark signed envelopes (`B06-F06`)."""
     from ._ed25519 import ed25519_verify
@@ -4734,15 +5068,7 @@ def _audit_benchmark_signed_envelope(
     tag_has_whitespace_tamper = isinstance(epistemic_tag, str) and (epistemic_tag != epistemic_tag.strip())
     tag_upper = epistemic_tag.strip().upper() if isinstance(epistemic_tag, str) else ""
     is_multigpu_claim = ("MULTI" in tag_upper and "GPU" in tag_upper) or ("MULTIGPU" in tag_upper)
-    is_live_claim = (
-        require_live_gpu_anchors
-        or ("LIVE" in tag_upper)
-        or ("ON_SILICON" in tag_upper)
-        or ("SILICON" in tag_upper and "OFFLINE" not in tag_upper)
-        or ("A100" in tag_upper)
-        or ("H100" in tag_upper)
-        or is_multigpu_claim
-    )
+    is_live_claim = require_live_gpu_anchors or _is_live_gpu_claim_tag(tag_upper)
     has_tree_sha = _is_sha256_hex(rec_tree_sha)
     kernel_sha_match = (expected_kernel_sha is None) or (
         _is_sha256_hex(expected_kernel_sha)
@@ -4782,16 +5108,18 @@ def _audit_benchmark_signed_envelope(
             or _is_valid_live_anchor_str(hw.get("gpu_name"))
         )
 
-    candidate_modes = (
-        payload.get("signing_mode"),
-        payload.get("signing_key_mode"),
-        envelope.get("signing_mode"),
-        envelope.get("signing_key_mode"),
-    )
+    signing_mode_only = _extract_signing_mode_values(envelope, payload)
+    # Epistemic tag is checked by word tokens; signing/key-origin fields use strict production allowlist.
     dev_mode_blocked = (
-        any(isinstance(m, str) and "DEV" in m.strip().upper() for m in candidate_modes)
+        (
+            any(_has_non_prod_mode_token(m, is_epistemic_tag=False) for m in signing_mode_only)
+            or _has_non_prod_mode_token(epistemic_tag, is_epistemic_tag=True)
+        )
         and not allow_dev_signing_mode
     )
+    for f_nm in ("signing_mode", "signing_key_mode", "key_origin"):
+        if envelope.get(f_nm) is not None and payload.get(f_nm) is not None and envelope.get(f_nm) != payload.get(f_nm):
+            dev_mode_blocked = True
     neg02_ok = (
         tag_valid_str
         and not tag_has_whitespace_tamper
@@ -4858,7 +5186,12 @@ def _audit_benchmark_signed_envelope(
                 skipped_stages.append(sk)
                 continue
             executed_stage_keys.append(sk)
-            if raw_st != "PASS":
+            stage_kb_ok = True
+            if "all_kill_bars_passed" in sv and sv.get("all_kill_bars_passed") is not True:
+                stage_kb_ok = False
+            if "kill_bars" in sv and not _validate_kill_bars_list(sv.get("kill_bars")):
+                stage_kb_ok = False
+            if raw_st != "PASS" or not stage_kb_ok:
                 failed_kill_bar_stages.append(sk)
     else:
         failed_kill_bar_stages.append("stages")
@@ -4866,6 +5199,10 @@ def _audit_benchmark_signed_envelope(
     all_stages_passed = payload.get("all_stages_passed")
     if all_stages_passed is not True:
         failed_kill_bar_stages.append("all_stages_passed")
+    if "all_kill_bars_passed" in payload and payload.get("all_kill_bars_passed") is not True:
+        failed_kill_bar_stages.append("all_kill_bars_passed")
+    if "kill_bars" in payload and not _validate_kill_bars_list(payload.get("kill_bars")):
+        failed_kill_bar_stages.append("kill_bars")
 
     present_stage_names = {k.strip().lower() for k in executed_stage_keys}
     missing_manifest_stages: List[str] = []
@@ -4926,24 +5263,67 @@ def _audit_benchmark_signed_envelope(
     digest_ok = (
         canonical_ok
         and computed_payload_sha is not None
-        and _is_sha256_hex(claimed_payload_sha)
-        and hmac.compare_digest(str(claimed_payload_sha).lower(), computed_payload_sha.lower())
+        and _is_lower_hex_len(claimed_payload_sha, 64)
+        and hmac.compare_digest(str(claimed_payload_sha), computed_payload_sha)
     )
+
+    # Check inner payload schema binding (blocks outer-schema upgrade/replay forgery across schemas).
+    allowed_inner_schemas = _BENCHMARK_ENVELOPE_TO_PAYLOAD_SCHEMA.get(bench_schema, frozenset({bench_schema}))
+    p_s = payload.get("schema")
+    p_sv = payload.get("schema_version")
+    inner_schema_conflict = (
+        isinstance(p_s, str) and p_s.strip() and isinstance(p_sv, str) and p_sv.strip() and p_s != p_sv
+    )
+    inner_schema_val = p_s if (isinstance(p_s, str) and p_s.strip()) else (p_sv if (isinstance(p_sv, str) and p_sv.strip()) else None)
+    inner_schema_bound = (
+        (not inner_schema_conflict)
+        and (
+            (inner_schema_val is not None and inner_schema_val in allowed_inner_schemas)
+            or (
+                bench_schema == "jubilee_v51_stage6_receipt_v1"
+                and inner_schema_val is None
+                and payload.get("version") == "5.1.0"
+            )
+        )
+    )
+    inner_schema_mismatch = inner_schema_conflict or (
+        inner_schema_val is not None and inner_schema_val not in allowed_inner_schemas
+    )
+    if inner_schema_mismatch and "NEG_00_MIXED_RECEIPT_SCHEMA" not in reasons:
+        reasons.append("NEG_00_MIXED_RECEIPT_SCHEMA")
 
     ed25519_verified = False
     ed25519_failed = False
-    sig_ok = True
+    unbound_schema_rejected = False
+    sig_ok = not inner_schema_mismatch
 
     emb_pk = envelope.get("ed25519_public_key_hex")
     sig_hex = envelope.get("ed25519_signature_hex")
-    valid_emb_pk = _is_sha256_hex(emb_pk) and ed25519_is_valid_public_key(bytes.fromhex(str(emb_pk)))
-    valid_sig_hex = _is_hex_len(sig_hex, 128)
+    valid_emb_pk = _is_lower_hex_len(emb_pk, 64) and ed25519_is_valid_public_key(bytes.fromhex(str(emb_pk)))
+    valid_sig_hex = _is_lower_hex_len(sig_hex, 128)
+    explicit_v2_domain = envelope.get("signature_domain") == "jubilee_benchmark_envelope:v2"
+
+    def _verify_bench_ed25519(pk_bytes: bytes, sig_bytes: bytes) -> bool:
+        nonlocal unbound_schema_rejected
+        if payload_bytes is None:
+            return False
+        v2_msg = benchmark_envelope_signing_bytes(bench_schema, payload_bytes)
+        if ed25519_verify(pk_bytes, v2_msg, sig_bytes):
+            return True
+        if explicit_v2_domain:
+            return False
+        if ed25519_verify(pk_bytes, payload_bytes, sig_bytes):
+            if inner_schema_bound or allow_legacy_unbound_benchmark_schema:
+                return True
+            unbound_schema_rejected = True
+            return False
+        return False
 
     if not valid_emb_pk or not valid_sig_hex or payload_bytes is None:
         sig_ok = False
         ed25519_failed = True
     else:
-        pk_norm = str(emb_pk).lower()
+        pk_norm = str(emb_pk)
         pinned_keys: List[str] = []
         if expected_public_key_hex is not None:
             if not _is_sha256_hex(expected_public_key_hex) or not ed25519_is_valid_public_key(
@@ -4960,7 +5340,7 @@ def _audit_benchmark_signed_envelope(
             if not all(hmac.compare_digest(pk_norm, pk_exp) for pk_exp in pinned_keys):
                 sig_ok = False
                 ed25519_failed = True
-            elif ed25519_verify(bytes.fromhex(pk_norm), payload_bytes, bytes.fromhex(str(sig_hex))):
+            elif sig_ok and _verify_bench_ed25519(bytes.fromhex(pk_norm), bytes.fromhex(str(sig_hex))):
                 ed25519_verified = True
             else:
                 sig_ok = False
@@ -4969,9 +5349,12 @@ def _audit_benchmark_signed_envelope(
             if require_signature:
                 sig_ok = False
             else:
-                if not ed25519_verify(bytes.fromhex(pk_norm), payload_bytes, bytes.fromhex(str(sig_hex))):
+                if not (sig_ok and _verify_bench_ed25519(bytes.fromhex(pk_norm), bytes.fromhex(str(sig_hex)))):
                     sig_ok = False
                     ed25519_failed = True
+
+    if unbound_schema_rejected and "NEG_06_UNBOUND_BENCHMARK_SCHEMA" not in reasons:
+        reasons.append("NEG_06_UNBOUND_BENCHMARK_SCHEMA")
 
     signature_verified = sig_ok and ed25519_verified
     checks["NEG_06_envelope_digest_and_signature"] = (
@@ -5020,6 +5403,7 @@ def audit_signed_receipt_envelope(
     allow_embedded_manifest: bool = False,
     require_signature: bool = True,
     allow_dev_signing_mode: bool = False,
+    allow_legacy_unbound_benchmark_schema: bool = False,
 ) -> Dict[str, Any]:
     """Fail-closed auditor for signed SR-47 receipt envelopes (`NEG_01..NEG_08`, HMAC + offline Ed25519)."""
     empty_sci = {
@@ -5141,6 +5525,35 @@ def audit_signed_receipt_envelope(
                     manifest_obj = emb
                     resolved_manifest_sha = emb_sha
 
+    # Reject conflicting outer schema vs schema_version declarations fail-closed (`W2-11-S04-F01`).
+    outer_s = envelope.get("schema")
+    outer_sv = envelope.get("schema_version")
+    if (
+        isinstance(outer_s, str)
+        and outer_s.strip()
+        and isinstance(outer_sv, str)
+        and outer_sv.strip()
+        and outer_s != outer_sv
+    ):
+        return {
+            "verdict": "REJECT_ABSTAIN",
+            "reason_codes": ["NEG_00_MIXED_RECEIPT_SCHEMA"],
+            "checks": {
+                "NEG_01_manifest_sha_integrity": False,
+                "NEG_02_environment_and_kernel_anchors": False,
+                "NEG_03_positive_controls_failed": False,
+                "NEG_04_hot_cold_byte_hash_exact": False,
+                "NEG_05_nvml_energy_anchor_integrity": False,
+                "NEG_06_envelope_digest_and_signature": False,
+            },
+            "computed_payload_sha256": None,
+            "resolved_expected_manifest_sha256": resolved_manifest_sha or None,
+            "hmac_verified": False,
+            "ed25519_verified": False,
+            "signature_verified": False,
+            "scientific_summary": empty_sci,
+        }
+
     bench_schema = _get_benchmark_envelope_schema(envelope)
     if bench_schema is not None:
         return _audit_benchmark_signed_envelope(
@@ -5160,6 +5573,7 @@ def audit_signed_receipt_envelope(
             require_kill_bars_passed=require_kill_bars_passed,
             require_signature=require_signature,
             allow_dev_signing_mode=allow_dev_signing_mode,
+            allow_legacy_unbound_benchmark_schema=allow_legacy_unbound_benchmark_schema,
         )
 
     expected_stages: Optional[Sequence[str]] = None
@@ -5198,22 +5612,39 @@ def audit_signed_receipt_envelope(
             reasons.append("NEG_01_MANIFEST_SHA_MISMATCH")
         checks["NEG_01_manifest_sha_integrity"] = False
 
-    # Block any DEV signing mode (inside payload.environment_anchors OR outer envelope) unless explicitly opted in (`VF-0331`, `W01-A06-F02`)
+    # Block any DEV/EPHEMERAL/NON_PRODUCTION signing or epistemic mode unless explicitly opted in (`VF-0331`, `W01-A06-F02`, `W1-11-S05-F03`)
     payload_env = payload.get("environment_anchors") if isinstance(payload.get("environment_anchors"), dict) else {}
     signing_key_mode = payload_env.get("signing_key_mode")
-    candidate_modes = (
-        signing_key_mode,
-        payload.get("signing_mode"),
-        envelope.get("signing_mode"),
-        envelope.get("signing_key_mode"),
+    signing_mode_only = _extract_signing_mode_values(envelope, payload)
+    ep_tag_sr47 = payload.get("epistemic_tag")
+    mode_conflict = any(
+        envelope.get(f_nm) is not None and payload.get(f_nm) is not None and envelope.get(f_nm) != payload.get(f_nm)
+        for f_nm in ("signing_mode", "signing_key_mode", "key_origin")
     )
     if (
-        any(isinstance(m, str) and "DEV" in m.strip().upper() for m in candidate_modes)
+        (
+            mode_conflict
+            or any(_has_non_prod_mode_token(m, is_epistemic_tag=False) for m in signing_mode_only)
+            or _has_non_prod_mode_token(ep_tag_sr47, is_epistemic_tag=True)
+        )
         and not allow_dev_signing_mode
     ):
         checks["NEG_02_environment_and_kernel_anchors"] = False
         if "NEG_02_DEV_SIGNING_KEY_MODE_FORBIDDEN" not in reasons:
             reasons.append("NEG_02_DEV_SIGNING_KEY_MODE_FORBIDDEN")
+
+    # Reject conflicting outer schema vs schema_version on SR-47 envelopes as well (`W2-07-S05-F06`)
+    env_s_raw = envelope.get("schema")
+    env_sv_raw = envelope.get("schema_version")
+    if (
+        isinstance(env_s_raw, str)
+        and env_s_raw.strip()
+        and isinstance(env_sv_raw, str)
+        and env_sv_raw.strip()
+        and env_s_raw != env_sv_raw
+    ):
+        if "NEG_00_MIXED_RECEIPT_SCHEMA" not in reasons:
+            reasons.append("NEG_00_MIXED_RECEIPT_SCHEMA")
 
     computed_payload_sha: Optional[str] = None
     canonical_ok = True
@@ -5243,9 +5674,19 @@ def audit_signed_receipt_envelope(
     else:
         env_root_id = raw_env_rid if raw_env_rid is not None else "jubilee-root-v1"
 
-    sig_scheme = str(envelope.get("signature_scheme") or "").strip().lower()
+    raw_sig_scheme = envelope.get("signature_scheme")
+    _ALLOWED_SR47_SCHEMES = frozenset({"hmac", "hmac-sha256", "ed25519", "hmac+ed25519"})
+    if raw_sig_scheme is not None:
+        if not isinstance(raw_sig_scheme, str) or raw_sig_scheme.strip().lower() not in _ALLOWED_SR47_SCHEMES:
+            sig_ok = False
+            ed25519_failed = True
+            if "NEG_06_INVALID_SIGNATURE_SCHEME" not in reasons:
+                reasons.append("NEG_06_INVALID_SIGNATURE_SCHEME")
+        sig_scheme = raw_sig_scheme.strip().lower() if isinstance(raw_sig_scheme, str) else ""
+    else:
+        sig_scheme = ""
     skm_upper = str(signing_key_mode or "").strip().upper()
-    ed25519_required_by_envelope = (sig_scheme == "ed25519") or ("ED25519" in skm_upper)
+    ed25519_required_by_envelope = (sig_scheme in ("ed25519", "hmac+ed25519")) or ("ED25519" in skm_upper)
 
     if root_credential is not None:
         # Bind outer root_id and outer ed25519_public_key_hex whenever present (`VF-0331`)
@@ -5253,7 +5694,8 @@ def audit_signed_receipt_envelope(
             sig_ok = False
             hmac_failed = True
         emb_pk_rc = envelope.get("ed25519_public_key_hex")
-        if emb_pk_rc is not None:
+        has_ed_pk = emb_pk_rc is not None
+        if has_ed_pk:
             if not (
                 _is_sha256_hex(emb_pk_rc)
                 and hmac.compare_digest(emb_pk_rc.lower(), root_credential.ed25519_public_key_hex().lower())
@@ -5269,7 +5711,8 @@ def audit_signed_receipt_envelope(
             hmac_failed = True
         sig_ok = sig_ok and hmac_ok
         has_ed_sig = "ed25519_signature" in envelope and envelope["ed25519_signature"] is not None
-        if has_ed_sig or ed25519_required_by_envelope:
+        # Require Ed25519 whenever ed25519_public_key_hex is present on the envelope (prevents signature-stripping downgrade!)
+        if has_ed_sig or has_ed_pk or ed25519_required_by_envelope:
             ed_ok = (
                 has_ed_sig
                 and computed_payload_sha is not None
@@ -6117,11 +6560,16 @@ def mw_e4_reduce_5lazy_torch(
         if idx > 0:
             contrib = contrib + torch.where(k_idx == (idx - 1), hi, torch.zeros_like(hi))
         summed[idx] = contrib.sum(dim=0, dtype=torch.int64)
-    return limbs5_to_fp32_rne_torch(
+    out = limbs5_to_fp32_rne_torch(
         summed,
         neg_zero_mask=all_neg_zero,
         strict_host_check=strict_host_check,
-    ).reshape(orig_shape)
+    )
+    if not strict_host_check:
+        # Branchless non-finite poison guard matching mw_e4_reduce_layout_b_torch: any NaN/Inf leaf yields NaN!
+        nonfinite_any = (exp == 255).any(dim=0)
+        out = torch.where(nonfinite_any, torch.full_like(out, float("nan")), out)
+    return out.reshape(orig_shape)
 
 
 # =============================================================================
@@ -6237,6 +6685,10 @@ def mw_e4_reduce_layout_b_np(leaves: Union[np.ndarray, Sequence[np.ndarray]]) ->
     Consumes and encodes each leaf immediately before advancing the iterator (`W06-A38-R2-F01`)
     so recycled mutable buffers cannot corrupt earlier leaves!
     """
+    if isinstance(leaves, np.ma.MaskedArray):
+        raise ValueError("mw_e4_reduce_layout_b_np forbids MaskedArray inputs.")
+    if isinstance(leaves, np.ndarray) and leaves.ndim < 1:
+        raise ValueError("mw_e4_reduce_layout_b_np requires leaves.ndim >= 1 (axis 0 is leaf axis).")
     it = (leaves[i] for i in range(leaves.shape[0])) if isinstance(leaves, np.ndarray) else iter(leaves)
     acc: Optional[np.ndarray] = None
     count = 0
@@ -6421,6 +6873,10 @@ def mw_e4_reduce_certified_fp64_np(
     """
     if input_format not in ("fp32", "bf16", "fp16"):
         raise ValueError(f"input_format must be 'fp32', 'bf16', or 'fp16', got {input_format!r}.")
+    if isinstance(leaves, np.ma.MaskedArray):
+        raise ValueError("mw_e4_reduce_certified_fp64_np forbids MaskedArray inputs.")
+    if isinstance(leaves, np.ndarray) and leaves.ndim < 1:
+        raise ValueError("mw_e4_reduce_certified_fp64_np requires leaves.ndim >= 1 (axis 0 is leaf axis).")
     # One-pass owned leaf snapshot before advancing iterator (`W06-A38-R2-F01`)
     it = (leaves[i] for i in range(leaves.shape[0])) if isinstance(leaves, np.ndarray) else iter(leaves)
     arrs: List[np.ndarray] = []
@@ -6551,4 +7007,11 @@ def mw_e4_reduce_5lazy_dist(
     # True 5-word (40 B/elem) Layout B payload: limb 0 carries `128 * d_0 + 1[word != -0.0]`!
     packed = fp32_to_layout_b_5words_torch(x32, strict_host_check=False).contiguous()
     dist.all_reduce(packed, op=dist.ReduceOp.SUM, group=group)
-    return layout_b_5words_to_fp32_rne_torch(packed, strict_host_check=strict_host_check)
+    out = layout_b_5words_to_fp32_rne_torch(packed, strict_host_check=strict_host_check)
+    if not strict_host_check and x32 is not None:
+        # Branchless collective non-finite poison guard so NaN/Inf leaves never cancel to 0.0 across ranks!
+        u_raw = x32.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+        nf_mask = (((u_raw >> 23) & 0xFF) == 255).to(torch.int64).contiguous()
+        dist.all_reduce(nf_mask, op=dist.ReduceOp.MAX, group=group)
+        out = torch.where(nf_mask > 0, torch.full_like(out, float("nan")), out)
+    return out

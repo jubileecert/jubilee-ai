@@ -21,7 +21,7 @@ together with Open Frontiers V10-D04 and V10-D10:
   ``transport_statistics`` provides float64 algebraic transport subject to standard
   IEEE-754 floating-point rounding.
 
-- ``CompilationFeasibilityCertifier`` (``V10-D04``, Part V):
+- ``CompilationFeasibilityCertifier`` (``V10-D04``, cross-audit Part V):
   Exact clocked-stripe affine Gaussian minimax relative MSE ``((n - B) S + n^2) / (n (S + n))``
   (``B = min(n, qK, w, p)``, ``S = (N * mu * rho / kappa)^2``), evaluated without
   catastrophic cancellation using exact rational arithmetic on boundary decisions.
@@ -914,9 +914,12 @@ class LinearPortGenerationTransporter:
             raise ValueError(f"Expected sum_x shape ({self.d_old},), got {sx.shape}")
         if not np.all(np.isfinite(sx)):
             raise ValueError("sum_x contains non-finite values")
+        sx_new = self.T @ sx
+        if not np.all(np.isfinite(sx_new)):
+            raise ValueError("sum_x_new overflowed to non-finite values in float64 transport")
         out: Dict[str, object] = {
             "count": count,
-            "sum_x_new": self.T @ sx,
+            "sum_x_new": sx_new,
         }
         if sum_xxT is not None:
             _reject_byte_like(sum_xxT, "sum_xxT")
@@ -926,7 +929,10 @@ class LinearPortGenerationTransporter:
                 raise ValueError(f"Expected sum_xxT shape ({self.d_old}, {self.d_old}), got {G.shape}")
             if not np.all(np.isfinite(G)):
                 raise ValueError("sum_xxT contains non-finite values")
-            out["sum_xxT_new"] = self.T @ G @ self.T.T
+            g_new = self.T @ G @ self.T.T
+            if not np.all(np.isfinite(g_new)):
+                raise ValueError("sum_xxT_new overflowed to non-finite values in float64 transport")
+            out["sum_xxT_new"] = g_new
         if sum_xyT is not None:
             _reject_byte_like(sum_xyT, "sum_xyT")
             _reject_nested_bools(sum_xyT, "sum_xyT")
@@ -935,7 +941,10 @@ class LinearPortGenerationTransporter:
                 raise ValueError(f"Expected sum_xyT first dim {self.d_old}, got {Cxy.shape}")
             if not np.all(np.isfinite(Cxy)):
                 raise ValueError("sum_xyT contains non-finite values")
-            out["sum_xyT_new"] = self.T @ Cxy
+            cxy_new = self.T @ Cxy
+            if not np.all(np.isfinite(cxy_new)):
+                raise ValueError("sum_xyT_new overflowed to non-finite values in float64 transport")
+            out["sum_xyT_new"] = cxy_new
         return out
 
     def transport_exact_rational_statistics(
@@ -1088,7 +1097,7 @@ class CompilationFeasibilityReport:
 
 
 class CompilationFeasibilityCertifier:
-    """Quantitative Compilation Theorem certifier (V10-D04, Part V).
+    """Quantitative Compilation Theorem certifier (V10-D04, cross-audit Part V).
 
     Computes the exact affine Gaussian minimax relative MSE for clocked-stripe compilers
     without catastrophic cancellation:
@@ -1144,7 +1153,10 @@ class CompilationFeasibilityCertifier:
 
         mse = float(mse_q)
         rms = math.sqrt(max(0.0, mse))
-        S_val = float(S_q)
+        try:
+            S_val = float(S_q)
+        except OverflowError:
+            S_val = math.inf
 
         # Denominator d_q = n * eta^2 - (n - B) = B - n * (1 - eta^2)
         denom_q = n_q * eta_sq_q - (n_q - B_q)
@@ -1152,24 +1164,21 @@ class CompilationFeasibilityCertifier:
             mu_req = float("inf")
         else:
             s_req_q = (n_q * n_q * (Fraction(1, 1) - eta_sq_q)) / denom_q
-            # mu_req = sqrt(s_req) * kappa / (N * rho), certified strictly feasible in exact Fraction (A14!)
-            mu_req = math.sqrt(float(s_req_q)) * float(kap_q / (N_q * rho_q))
-            if not math.isfinite(mu_req):
-                mu_req = float("inf")
-            else:
+            # Exact rational squared threshold eliminates float underflow & planetary OverflowError (`W2-02-S06-F07`)!
+            mu_req_sq_q = s_req_q * ((kap_q / (N_q * rho_q)) ** 2)
+            mu_req = _sqrt_ratio_ceil_float(mu_req_sq_q.numerator, mu_req_sq_q.denominator)
+            if math.isfinite(mu_req):
                 factor_q = (N_q * rho_q) / kap_q
-                # Advance upward until exact rational feasibility holds, and step down if predecessor also suffices
+
                 def _is_mu_feasible(mu_cand: float) -> bool:
                     if not math.isfinite(mu_cand) or mu_cand <= 0.0:
                         return False
                     s_c = (factor_q * Fraction(mu_cand)) ** 2
                     return ((n_q - B_q) * s_c + n_q * n_q) <= eta_sq_q * n_q * (s_c + n_q)
 
-                for _ in range(16):
-                    if _is_mu_feasible(mu_req):
-                        break
+                while math.isfinite(mu_req) and not _is_mu_feasible(mu_req):
                     mu_req = math.nextafter(mu_req, math.inf)
-                for _ in range(16):
+                while mu_req > 0.0:
                     prev = math.nextafter(mu_req, 0.0)
                     if prev > 0.0 and _is_mu_feasible(prev):
                         mu_req = prev
@@ -1193,12 +1202,16 @@ class CompilationFeasibilityCertifier:
         alignment_rho: float = 0.1,
         kappa: float = 1.0,
     ) -> float:
-        """Raw private signal capacity S_raw = (N * mu * rho / kappa)^2 (V10-D04)."""
+        """Raw private signal capacity S_raw = (N * mu * rho / kappa)^2 (V10-D04, overflow-safe)."""
         N = _require_pos_int(cohort_size_N, "cohort_size_N")
         m = _require_pos_float(mu, "mu")
         rho = _require_pos_float(alignment_rho, "alignment_rho")
         kap = _require_pos_float(kappa, "kappa")
-        return (float(N) * m * rho / kap) ** 2
+        try:
+            q = (Fraction(N, 1) * Fraction(m) * Fraction(rho)) / Fraction(kap)
+            return float(q * q)
+        except OverflowError:
+            return math.inf
 
 
 __all__ = [

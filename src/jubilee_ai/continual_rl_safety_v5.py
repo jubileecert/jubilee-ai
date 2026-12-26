@@ -17,6 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from fractions import Fraction
 import math
+import sys
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -34,9 +35,15 @@ def _require(ok: bool, msg: str) -> None:
 # ============================================================================
 
 
+def _require_real_finite_array(x: np.ndarray, name: str, *, ndim: Optional[int] = None) -> np.ndarray:
+    arr = require_finite_array(x, name, ndim=ndim)
+    _require(not np.iscomplexobj(arr), f"{name} must be real-valued (not complex)")
+    return np.asarray(arr, dtype=np.float64)
+
+
 def groupsort2(x: np.ndarray) -> np.ndarray:
     """Exact norm-preserving pairwise GroupSort-2 activation (`V5-M25`, `||gs(x)||_2 == ||x||_2`)."""
-    arr = require_finite_array(x, "x")
+    arr = _require_real_finite_array(x, "x")
     _require(arr.ndim >= 1 and arr.shape[-1] >= 2 and arr.shape[-1] % 2 == 0, "groupsort2 requires even last dimension >= 2")
     paired = arr.reshape(*arr.shape[:-1], arr.shape[-1] // 2, 2)
     lo = np.minimum(paired[..., 0], paired[..., 1])
@@ -45,15 +52,15 @@ def groupsort2(x: np.ndarray) -> np.ndarray:
 
 
 def paired_relu(x: np.ndarray) -> np.ndarray:
-    """Exact energy-preserving Paired-ReLU `(relu(x), relu(-x))` (`V5-M26`: 0% dead pairs!)."""
-    arr = require_finite_array(x, "x")
-    _require(arr.ndim >= 1, "paired_relu requires ndim >= 1")
+    """Exact energy-preserving Paired-ReLU `(relu(x), relu(-x))` (1-Lipschitz; 0% dead pairs on nonzero preactivations)."""
+    arr = _require_real_finite_array(x, "x")
+    _require(arr.ndim >= 1 and arr.shape[-1] >= 1, "paired_relu requires ndim >= 1 and last dimension >= 1")
     return np.concatenate([np.maximum(arr, 0.0), np.maximum(-arr, 0.0)], axis=-1)
 
 
 def paired_relu_decode(phi: np.ndarray) -> np.ndarray:
     """Exact linear inverse `phi_+ - phi_- == x` (`V5-M26` `pair_recover`)."""
-    arr = require_finite_array(phi, "phi")
+    arr = _require_real_finite_array(phi, "phi")
     _require(arr.ndim >= 1 and arr.shape[-1] >= 2 and arr.shape[-1] % 2 == 0, "paired_relu output must have even last dimension >= 2")
     half = arr.shape[-1] // 2
     return arr[..., :half] - arr[..., half:]
@@ -61,23 +68,48 @@ def paired_relu_decode(phi: np.ndarray) -> np.ndarray:
 
 def cayley_orthogonal_step(W: np.ndarray, skew_A: np.ndarray, eta: float = 0.05) -> np.ndarray:
     """Apply exact Cayley orthogonal update `Q = (I - eta A)^-1 (I + eta A)` to frame `W` (`V5-M26`)."""
-    W_arr = require_finite_array(W, "W")
-    A_arr = require_finite_array(skew_A, "skew_A", ndim=2)
+    W_arr = _require_real_finite_array(W, "W")
+    A_arr = _require_real_finite_array(skew_A, "skew_A", ndim=2)
     eta_f = require_finite_float(eta, "eta")
     _require(W_arr.ndim in (1, 2) and W_arr.shape[0] >= 1, "W must be 1D or 2D non-empty")
     d = W_arr.shape[0]
     _require(A_arr.shape == (d, d), "skew_A must be (d, d)")
-    A_skew = 0.5 * (A_arr - A_arr.T)
+    if eta_f == 0.0:
+        return W_arr.copy()
+    # Exponent-aware skew extraction & scaling (`W1-10-S04-F11`):
+    # avoid both overflow on (A - A.T) and subnormal underflow on (0.5 * A) * eta.
+    if np.array_equal(A_arr, -A_arr.T):
+        B = eta_f * A_arr
+    else:
+        max_a = float(np.max(np.abs(A_arr)))
+        if max_a == 0.0:
+            B = np.zeros_like(A_arr)
+        else:
+            _ma, e_a = math.frexp(max_a)
+            m_eta, e_eta = math.frexp(eta_f)
+            A_norm = np.ldexp(A_arr, -e_a)
+            skew_norm = 0.5 * (A_norm - A_norm.T)
+            B = np.ldexp(m_eta * skew_norm, e_a + e_eta)
+    _require(bool(np.all(np.isfinite(B))), "cayley_orthogonal_step produced non-finite scaled skew")
     I = np.eye(d, dtype=np.float64)
-    Q = np.linalg.solve(I - eta_f * A_skew, I + eta_f * A_skew)
+    Q = np.linalg.solve(I - B, I + B)
+    _require(bool(np.all(np.isfinite(Q))), "cayley_orthogonal_step produced non-finite Q")
+    gram_err = float(np.max(np.abs(Q.T @ Q - I)))
+    _require(math.isfinite(gram_err) and gram_err <= 1e-6, f"cayley_orthogonal_step ill-conditioned (Gram err={gram_err:.3e})")
+    rhs = I + B
+    fwd_scale = max(1.0, float(np.max(np.abs(rhs))))
+    fwd_err = float(np.max(np.abs((I - B) @ Q - rhs))) / fwd_scale
+    _require(math.isfinite(fwd_err) and fwd_err <= 1e-6, f"cayley_orthogonal_step forward residual too large ({fwd_err:.3e})")
+    sign_det, _logdet = np.linalg.slogdet(Q)
+    _require(sign_det > 0.0, "cayley_orthogonal_step produced improper reflection (det <= 0)")
     out = Q @ W_arr
     _require(bool(np.all(np.isfinite(out))), "cayley_orthogonal_step produced non-finite output")
     return out
 
 
 def polar_reorthonormalize(W: np.ndarray) -> np.ndarray:
-    """Exact polar projection onto the Stiefel manifold `W^T W = I_k` (`V5-M26`)."""
-    W_arr = require_finite_array(W, "W", ndim=2)
+    """Exact polar projection onto the Stiefel manifold `W^T W = I_k` (`rows >= cols`) or row-orthonormal factor."""
+    W_arr = _require_real_finite_array(W, "W", ndim=2)
     _require(W_arr.shape[0] >= 1 and W_arr.shape[1] >= 1, "W must be non-empty")
     U, _s, Vt = np.linalg.svd(W_arr, full_matrices=False)
     out = U @ Vt
@@ -173,7 +205,8 @@ class ComposedM49M14SafetyShield:
         sensor_e: int = 2,
         disturb_d: int = 0,
         u_cap: int = 164,
-        cost_mult: int = 6,
+        cost_mult: Optional[int] = None,
+        enforce_m27_passivity: bool = True,
     ) -> None:
         tc = require_strict_int(tank_cap, "tank_cap", min_value=0)
         it = require_strict_int(initial_tank, "initial_tank", min_value=0)
@@ -183,9 +216,15 @@ class ComposedM49M14SafetyShield:
         se = require_strict_int(sensor_e, "sensor_e", min_value=0)
         dd = require_strict_int(disturb_d, "disturb_d", min_value=0)
         uc = require_strict_int(u_cap, "u_cap", min_value=0)
-        cm = require_strict_int(cost_mult, "cost_mult", min_value=0)
+        _require(type(enforce_m27_passivity) is bool, "enforce_m27_passivity must be bool")
+        cm = gmax if cost_mult is None else require_strict_int(cost_mult, "cost_mult", min_value=0)
         _require(0 <= it <= tc, "initial_tank out of bounds")
         _require(0 < gmin <= gmax and w > se + dd, "invalid plant bounds")
+        if enforce_m27_passivity:
+            _require(
+                cm >= gmax,
+                f"M27 passivity storage inequality requires cost_mult ({cm}) >= g_max ({gmax})",
+            )
         self._cap = tc
         self._tank = it
         self._spent = 0
@@ -223,9 +262,7 @@ class ComposedM49M14SafetyShield:
         y = require_strict_int(reading_y, "reading_y")
         pu = require_strict_int(proposed_u, "proposed_u")
         f = require_strict_int(fill, "fill", min_value=0)
-        if f > 0:
-            self.refill(f)
-        b_before = self._tank
+        # Validate barrier interval BEFORE applying refill so rejected readings never credit tank (`20-11`)!
         u_lo, u_hi = maximal_robust_barrier_interval(
             y,
             wall_w=self._wall_w,
@@ -236,6 +273,9 @@ class ComposedM49M14SafetyShield:
             u_cap=self._u_cap,
         )
         _require(u_lo <= u_hi, f"UNSAFE_EMPTY_BARRIER_INTERVAL: no safe command exists for reading_y={y}")
+        if f > 0:
+            self.refill(f)
+        b_before = self._tank
         shielded_u = max(u_lo, min(u_hi, pu))
         clipped = shielded_u != pu
         cost = self._cost_mult * abs(shielded_u)
@@ -315,10 +355,14 @@ class OnlineGainIntervalShrinker:
         yp = require_strict_int(y_prev, "y_prev")
         up = require_strict_int(u_prev, "u_prev")
         yn = require_strict_int(y_next, "y_next")
-        if up == 0:
-            return self.bounds
         slack = 2 * self._e + self._d
         dy = yn - yp
+        if up == 0:
+            # Zero-command observation inconsistent with |dy| <= 2E + D resets to conservative envelope (`20-10`)
+            if abs(dy) > slack:
+                self._g_min = self._g_min_init
+                self._g_max = self._g_max_init
+            return self.bounds
         if up < 0:
             up = -up
             dy = -dy
@@ -342,6 +386,69 @@ class OnlineGainIntervalShrinker:
 # ============================================================================
 
 
+_BELLMAN_MAX_FLOAT_FRAC = Fraction.from_float(sys.float_info.max)
+_BELLMAN_MIN_SUBNORMAL_FRAC = Fraction(1, 1 << 1074)
+_BELLMAN_GRID_BITS = 2560
+_BELLMAN_GRID_SCALE = 1 << _BELLMAN_GRID_BITS
+
+
+def _ceil_float_from_positive_frac(q: Fraction) -> float:
+    """Return the smallest finite binary64 >= q without OverflowError on huge reduced Fractions."""
+    if q <= 0:
+        return 0.0
+    if q > _BELLMAN_MAX_FLOAT_FRAC:
+        raise ValueError("moving_target_bellman_bound overflowed")
+    if q <= _BELLMAN_MIN_SUBNORMAL_FRAC:
+        return math.nextafter(0.0, math.inf)
+    num, den = q.numerator, q.denominator
+    exp = num.bit_length() - den.bit_length()
+    if exp >= 0:
+        if num < (den << exp):
+            exp -= 1
+    else:
+        if (num << (-exp)) < den:
+            exp -= 1
+    ulp_exp = max(-1074, exp - 52)
+    if ulp_exp <= 0:
+        m = ((num << (-ulp_exp)) + den - 1) // den
+    else:
+        denom_s = den << ulp_exp
+        m = (num + denom_s - 1) // denom_s
+    f = math.ldexp(float(m), ulp_exp)
+    if not math.isfinite(f):
+        raise ValueError("moving_target_bellman_bound overflowed")
+    if Fraction.from_float(f) < q:
+        f = math.nextafter(f, math.inf)
+        if not math.isfinite(f):
+            raise ValueError("moving_target_bellman_bound overflowed")
+    return f
+
+
+def _enclose_rational_power_dyadic(r_q: Fraction, n: int) -> Tuple[int, int]:
+    """Rigorous directed-rounding dyadic enclosure `[lo, hi]` with `lo/S <= r_q^n <= hi/S` (`S = 2^2560`)."""
+    S = _BELLMAN_GRID_SCALE
+    P = _BELLMAN_GRID_BITS
+    p, q = r_q.numerator, r_q.denominator
+    base_lo = (p << P) // q
+    base_hi = ((p << P) + q - 1) // q
+    res_lo = S
+    res_hi = S
+    rem = n
+    while rem > 0:
+        if rem & 1:
+            res_lo = (res_lo * base_lo) >> P
+            res_hi = ((res_hi * base_hi) + S - 1) >> P
+        rem >>= 1
+        if rem > 0:
+            base_lo = (base_lo * base_lo) >> P
+            base_hi = ((base_hi * base_hi) + S - 1) >> P
+    if res_hi < 1:
+        res_hi = 1
+    if res_hi > S:
+        res_hi = S
+    return res_lo, res_hi
+
+
 def moving_target_bellman_bound(
     initial_err: float,
     step_alpha: float,
@@ -350,7 +457,12 @@ def moving_target_bellman_bound(
     target_drift: float,
     steps: int,
 ) -> float:
-    """Exact O(1) `V5-M28` relaxed Bellman tracking bound with contraction `rho = 1 - alpha*(1 - gamma)`."""
+    """Exact certified outward-rounded `V5-M28` relaxed Bellman tracking bound with `rho = 1 - alpha*(1 - gamma)`.
+
+    Evaluates `B_n = e_0 * rho^n + (c / h) * (1 - rho^n)` via exact rational arithmetic (small horizons)
+    and 2560-bit directed dyadic interval powering (arbitrary horizons, zero log/exp rounding shortfall,
+    zero premature intermediate overflow, zero positive underflow; `W1-10-S04-F01/F08/F10`).
+    """
     e0 = require_finite_float(initial_err, "initial_err", min_value=0.0)
     a = require_finite_float(step_alpha, "step_alpha")
     g = require_finite_float(discount_gamma, "discount_gamma")
@@ -358,34 +470,51 @@ def moving_target_bellman_bound(
     td = require_finite_float(target_drift, "target_drift", min_value=0.0)
     n = require_strict_int(steps, "steps", min_value=0)
     _require(0.0 < a <= 1.0 and 0.0 <= g < 1.0, "invalid Bellman params")
-    forcing = a * sb + td
-    _require(math.isfinite(forcing), "moving_target_bellman_bound forcing overflowed")
+    # Return validated zero-step bound before touching unused forcing (`W1-10-S04-F08`).
     if n == 0:
         return e0
-    gap = a * (1.0 - g)
-    if gap >= 1.0:
-        return float(forcing)
-    if gap == 0.0:
-        try:
-            val = e0 + forcing * float(n)
-        except OverflowError as exc:
-            raise ValueError("moving_target_bellman_bound overflowed") from exc
-        _require(math.isfinite(val), "moving_target_bellman_bound overflowed")
-        return float(val)
-    # Retain contraction gap g = alpha * (1 - gamma) directly via log1p / expm1 so tiny g
-    # never cancels in 1 - (1 - g) and divides by zero (`B05-31`).
-    log_rho = math.log1p(-gap)
-    try:
-        n_f = float(n)
-        n_log_rho = n_f * log_rho
-        rho_n = math.exp(n_log_rho)
-        geom_sum = -math.expm1(n_log_rho) / gap
-    except OverflowError:
-        rho_n = 0.0
-        geom_sum = 1.0 / gap
-    val = rho_n * e0 + forcing * geom_sum
-    _require(math.isfinite(val), "moving_target_bellman_bound overflowed")
-    return float(val)
+    e0_q = Fraction.from_float(e0)
+    a_q = Fraction.from_float(a)
+    g_q = Fraction.from_float(g)
+    sb_q = Fraction.from_float(sb)
+    td_q = Fraction.from_float(td)
+    forcing_q = a_q * sb_q + td_q
+    gap_q = a_q * (Fraction(1) - g_q)
+    rho_q = Fraction(1) - gap_q
+    if n == 1:
+        return _ceil_float_from_positive_frac(rho_q * e0_q + forcing_q)
+    if rho_q <= 0:
+        return _ceil_float_from_positive_frac(forcing_q)
+    if e0_q == 0 and forcing_q == 0:
+        return 0.0
+
+    # Exact rational closed form for short horizons where bit-width stays tiny
+    r_bits = max(rho_q.numerator.bit_length(), rho_q.denominator.bit_length())
+    if n <= 64 and n * r_bits <= 8192:
+        r_n = rho_q ** n
+        bound_q = e0_q * r_n + forcing_q * (Fraction(1) - r_n) / gap_q
+        return _ceil_float_from_positive_frac(bound_q)
+
+    # Arbitrary horizon: cap exponent at ceil(2000 / gap_q) since (1 - gap_q)^n <= exp(-2000) < 2^-2885
+    # and monotonicity gives 0 <= rho^n <= rho^(n_cap), guaranteeing <= ~1140 squarings and >1400-bit precision.
+    cap_num = 2000 * gap_q.denominator
+    n_cap = (cap_num + gap_q.numerator - 1) // gap_q.numerator
+    if n <= n_cap:
+        r_lo_int, r_hi_int = _enclose_rational_power_dyadic(rho_q, n)
+    else:
+        _unused_lo, r_hi_int = _enclose_rational_power_dyadic(rho_q, n_cap)
+        r_lo_int = 0
+
+    S = _BELLMAN_GRID_SCALE
+    steady_q = forcing_q / gap_q
+    diff_q = e0_q - steady_q
+    if diff_q >= 0:
+        # B_n = steady_q + diff_q * rho^n is non-decreasing in rho^n -> evaluate at upper endpoint r_hi_int / S
+        bound_q = steady_q + diff_q * Fraction(r_hi_int, S)
+    else:
+        # B_n is decreasing in rho^n -> evaluate at lower endpoint r_lo_int / S
+        bound_q = steady_q + diff_q * Fraction(r_lo_int, S)
+    return _ceil_float_from_positive_frac(bound_q)
 
 
 class Q20ActuatorLatch:
@@ -444,6 +573,9 @@ class Q20ActuatorLatch:
             ffe = require_strict_int(frame_full_epoch, "frame_full_epoch", min_value=0)
             if ffe != self._epoch:
                 return False, 0
+        elif self._epoch >= 256:
+            # Fail closed on 8-bit epoch wraparound unless full epoch counter is verified (W1-10-S06-F09).
+            return False, 0
         if done_cycles is not None:
             dc = require_strict_int(done_cycles, "done_cycles", min_value=0)
             if dc > 1:

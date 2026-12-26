@@ -728,7 +728,6 @@ class TestTrack2OwnRouteV3(unittest.TestCase):
         self.assertEqual(cllm_v3.class_w_anchor.sha256(), anchor_sha_ep0)
         self.assertEqual(cllm_v3.class_w_anchor.pinned_epoch_id, 0)
 
-        # Non-graduating sleep-epoch checkpoint keeps all 5 lanes live with bit-exact Hot == Cold!
         survivors_5 = [f"sk_{ln.value}" for ln in NON_SAFETY_SKILL_LANES]
         hc = cllm_v3.verify_hot_eq_cold(survivors=survivors_5)
         self.assertTrue(hc.passed, f"Post-sleep v3 Hot == Cold failed: {hc.checks}")

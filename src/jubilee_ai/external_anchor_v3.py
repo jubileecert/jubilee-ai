@@ -17,16 +17,19 @@ in `ExternalAnchorF3.lean` and `JubileeV3Capstone.lean`:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
+import json
 import os
 import secrets
+import stat
 import struct
 import threading
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from jubilee_ai._ed25519 import (
     ed25519_is_valid_public_key,
@@ -36,7 +39,9 @@ from jubilee_ai._ed25519 import (
 )
 from jubilee_ai._guards import require_strict_int, require_utf8_str
 from jubilee_ai.audit_ledger import (
+    DEFAULT_MAX_JSON_BYTES,
     GENESIS_HASH,
+    _interprocess_dir_lock,
     canonical_json_bytes,
     loads_strict_json,
     sha256_bytes,
@@ -207,9 +212,9 @@ class SignedAnchorCheckpoint:
             "schema_version": self.schema_version,
             "witness_id": self.witness_id,
             "store_key": self.store_key,
-            "log_index": int(self.log_index),
-            "snapshot_epoch": int(self.snapshot_epoch),
-            "commit_epoch": int(self.commit_epoch),
+            "log_index": self.log_index,
+            "snapshot_epoch": self.snapshot_epoch,
+            "commit_epoch": self.commit_epoch,
             "tip_digest": self.tip_digest,
             "prev_log_hash": self.prev_log_hash,
             "entry_hash": self.entry_hash,
@@ -416,15 +421,8 @@ def verify_local_against_external_witness(
         }
 
     eff_store_key = expected_store_key if expected_store_key is not None else local_store_key
-    if expected_store_key is not None and local_store_key is not None and expected_store_key != local_store_key:
-        return {
-            "verdict": "REJECT_INVALID_WITNESS",
-            "reason_code": "WALL_F3_LOCAL_STORE_KEY_MISMATCH",
-            "witness_verified": False,
-            "local_epoch": local_epoch,
-            "external_epoch": None,
-        }
 
+    # 1. Authenticate the external witness against expected_store_key FIRST (matching Lean ExternalAnchorF3.lean:222-240).
     ok, reason, cp = _parse_and_verify_signed_checkpoint(
         checkpoint,
         expected_public_key_hex=expected_public_key_hex,
@@ -451,6 +449,7 @@ def verify_local_against_external_witness(
             "external_epoch": cp.commit_epoch,
         }
 
+    # 2. Unconditionally classify stale/equivocating local claims as REJECT_ROLLBACK before local integrity/store-key checks.
     if loc_ep < cp.commit_epoch:
         return {
             "verdict": "REJECT_ROLLBACK",
@@ -472,10 +471,21 @@ def verify_local_against_external_witness(
                 "external_tip_digest": cp.tip_digest,
             }
 
+    # 3. Reject corrupt local disk state or mismatched local store_key as REJECT_CORRUPT_LOCAL (`W1-11-S03-F06`).
     if not isinstance(local_integrity_ok, bool) or not local_integrity_ok:
         return {
             "verdict": "REJECT_CORRUPT_LOCAL",
             "reason_code": "WALL_F3_LOCAL_INTEGRITY_FAILED",
+            "witness_verified": True,
+            "local_epoch": loc_ep,
+            "external_epoch": cp.commit_epoch,
+            "external_tip_digest": cp.tip_digest,
+        }
+
+    if expected_store_key is not None and local_store_key is not None and expected_store_key != local_store_key:
+        return {
+            "verdict": "REJECT_CORRUPT_LOCAL",
+            "reason_code": "WALL_F3_LOCAL_STORE_KEY_MISMATCH",
             "witness_verified": True,
             "local_epoch": loc_ep,
             "external_epoch": cp.commit_epoch,
@@ -537,8 +547,108 @@ class ExternalMonotonicAnchor:
         self._lock: threading.RLock = threading.RLock()
         self._logs: Dict[str, List[SignedAnchorCheckpoint]] = {}
         self._log_path: Optional[Path] = Path(log_path) if log_path is not None else None
-        if self._log_path is not None and self._log_path.exists():
-            self._load_persisted_log_locked()
+        if self._log_path is not None:
+            self._verify_safe_log_path(self._log_path, must_exist=False)
+            with self._log_io_lock():
+                if self._log_path.exists():
+                    self._load_persisted_log_locked()
+
+    @staticmethod
+    def _verify_safe_log_path(log_path: Path, *, must_exist: bool = False) -> Optional[os.stat_result]:
+        """Reject symlinks, NTFS directory junctions / reparse points, hardlinks, non-regular files & oversized logs (`W1-11-S06-F05`)."""
+        abs_p = Path(os.path.abspath(str(log_path)))
+        cur = abs_p.parent
+        visited: set[str] = set()
+        while True:
+            cur_s = str(cur)
+            if cur_s in visited:
+                break
+            visited.add(cur_s)
+            try:
+                pst = os.lstat(cur)
+            except FileNotFoundError:
+                pst = None
+            except OSError as exc:
+                raise ExternalAnchorError(f"Unsafe external anchor parent path {cur_s!r}: {exc}") from exc
+            if pst is not None:
+                if stat.S_ISLNK(pst.st_mode):
+                    raise ExternalAnchorError(f"Unsafe symlink in external anchor parent directory: {cur_s!r}.")
+                if os.name == "nt" and bool(getattr(pst, "st_file_attributes", 0) & 0x0400):
+                    if cur.parent != cur:
+                        raise ExternalAnchorError(
+                            f"Unsafe Windows junction/reparse point in external anchor parent directory: {cur_s!r}."
+                        )
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+
+        try:
+            st = os.lstat(abs_p)
+        except FileNotFoundError:
+            if must_exist:
+                raise ExternalAnchorError(f"External anchor log missing: {abs_p.name!r}.")
+            return None
+        except OSError as exc:
+            raise ExternalAnchorError(f"Cannot stat external anchor log {abs_p.name!r}: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ExternalAnchorError(f"Unsafe symlink or non-regular external anchor log: {abs_p.name!r}.")
+        if os.name == "nt" and bool(getattr(st, "st_file_attributes", 0) & 0x0400):
+            raise ExternalAnchorError(f"Unsafe Windows reparse point on external anchor log: {abs_p.name!r}.")
+        if st.st_nlink > 1:
+            raise ExternalAnchorError(
+                f"Unsafe hardlinked external anchor log {abs_p.name!r} (nlink={st.st_nlink})."
+            )
+        if st.st_size > DEFAULT_MAX_JSON_BYTES:
+            raise ExternalAnchorError(
+                f"External anchor log {abs_p.name!r} exceeds max size ({st.st_size} > {DEFAULT_MAX_JSON_BYTES})."
+            )
+        return st
+
+    @classmethod
+    def _read_log_bytes_safe(cls, log_path: Path) -> bytes:
+        """Bounded, fd-verified read rejecting symlinks, junctions, hardlinks, and > DEFAULT_MAX_JSON_BYTES."""
+        cls._verify_safe_log_path(log_path, must_exist=True)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(str(log_path), flags)
+        except OSError as exc:
+            raise ExternalAnchorError(f"Cannot safely open external anchor log: {exc}") from exc
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode) or fst.st_nlink > 1:
+                raise ExternalAnchorError(
+                    f"Unsafe non-regular or hardlinked external anchor log (nlink={fst.st_nlink})."
+                )
+            if fst.st_size > DEFAULT_MAX_JSON_BYTES:
+                raise ExternalAnchorError(
+                    f"External anchor log exceeds max size ({fst.st_size} > {DEFAULT_MAX_JSON_BYTES})."
+                )
+            chunks: List[bytes] = []
+            total = 0
+            while True:
+                rem = DEFAULT_MAX_JSON_BYTES - total + 1
+                chunk = os.read(fd, min(rem, 1024 * 1024))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > DEFAULT_MAX_JSON_BYTES:
+                    raise ExternalAnchorError(
+                        f"External anchor log exceeded max size ({DEFAULT_MAX_JSON_BYTES} bytes) during read."
+                    )
+                chunks.append(chunk)
+            return b"".join(chunks)
+        finally:
+            os.close(fd)
+
+    @contextlib.contextmanager
+    def _log_io_lock(self) -> Iterator[None]:
+        if self._log_path is None:
+            yield
+            return
+        self._verify_safe_log_path(self._log_path, must_exist=False)
+        self._log_path.parent.mkdir(parents=True, exist_ok=True)
+        with _interprocess_dir_lock(self._log_path.parent):
+            yield
 
     @classmethod
     def generate(
@@ -577,7 +687,11 @@ class ExternalMonotonicAnchor:
     def _load_persisted_log_locked(self) -> None:
         if self._log_path is None:
             return
-        doc = loads_strict_json(self._log_path.read_bytes())
+        raw_bytes = self._read_log_bytes_safe(self._log_path)
+        try:
+            doc = loads_strict_json(raw_bytes)
+        except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+            raise ExternalAnchorError(f"Persisted external transparency log is malformed JSON: {exc}") from exc
         if not isinstance(doc, dict) or doc.get("schema_version") != ANCHOR_SCHEMA_VERSION:
             raise ExternalAnchorError("Persisted external transparency log has invalid schema.")
         if doc.get("witness_id") != self._witness_id or not _const_time_hex_eq(
@@ -604,11 +718,25 @@ class ExternalMonotonicAnchor:
             if not ok:
                 raise ExternalAnchorError(f"Persisted transparency log verification failed for {skey!r}: {reason}")
             loaded[skey] = [SignedAnchorCheckpoint.from_dict(e) for e in raw_entries]
+        for skey, mem_entries in self._logs.items():
+            if not mem_entries:
+                continue
+            disk_entries = loaded.get(skey)
+            if not disk_entries or len(disk_entries) < len(mem_entries):
+                raise ExternalAnchorRollbackError(
+                    f"ANTI_ROLLBACK_VIOLATION: persisted anchor log regressed for store {skey!r}."
+                )
+            for idx, m_cp in enumerate(mem_entries):
+                if disk_entries[idx].entry_hash != m_cp.entry_hash:
+                    raise ExternalAnchorRollbackError(
+                        f"EQUIVOCATION_CONFLICT: persisted anchor log diverged at index {idx} for store {skey!r}."
+                    )
         self._logs = loaded
 
     def _persist_log_locked(self) -> None:
         if self._log_path is None:
             return
+        self._verify_safe_log_path(self._log_path, must_exist=False)
         self._log_path.parent.mkdir(parents=True, exist_ok=True)
         doc = {
             "schema_version": ANCHOR_SCHEMA_VERSION,
@@ -637,15 +765,31 @@ class ExternalMonotonicAnchor:
     def latest_checkpoint(self, store_key: str) -> Optional[SignedAnchorCheckpoint]:
         skey = require_utf8_str(store_key, "store_key", allow_empty=False, max_bytes=512)
         with self._lock:
-            entries = self._logs.get(skey)
-            if not entries:
-                return None
-            return entries[-1]
+            with self._log_io_lock():
+                if self._log_path is not None:
+                    if self._log_path.exists():
+                        self._load_persisted_log_locked()
+                    elif any(self._logs.values()):
+                        raise ExternalAnchorRollbackError(
+                            "ANTI_ROLLBACK_VIOLATION: persisted external anchor log was deleted from disk."
+                        )
+                entries = self._logs.get(skey)
+                if not entries:
+                    return None
+                return entries[-1]
 
     def export_log(self, store_key: str) -> List[Dict[str, Any]]:
         skey = require_utf8_str(store_key, "store_key", allow_empty=False, max_bytes=512)
         with self._lock:
-            return [cp.to_dict() for cp in self._logs.get(skey, [])]
+            with self._log_io_lock():
+                if self._log_path is not None:
+                    if self._log_path.exists():
+                        self._load_persisted_log_locked()
+                    elif any(self._logs.values()):
+                        raise ExternalAnchorRollbackError(
+                            "ANTI_ROLLBACK_VIOLATION: persisted external anchor log was deleted from disk."
+                        )
+                return [cp.to_dict() for cp in self._logs.get(skey, [])]
 
     def publish_checkpoint(
         self,
@@ -663,77 +807,86 @@ class ExternalMonotonicAnchor:
         tip_s = _validate_tip_digest(tip_digest, "tip_digest")
 
         with self._lock:
-            existed = skey in self._logs
-            entries = self._logs.get(skey, [])
-            if entries:
-                prev = entries[-1]
-                if comm_ep < prev.commit_epoch or snap_ep < prev.snapshot_epoch:
-                    raise ExternalAnchorRollbackError(
-                        f"ANTI_ROLLBACK_VIOLATION: external anchor cannot regress from "
-                        f"({prev.snapshot_epoch}, {prev.commit_epoch}) to ({snap_ep}, {comm_ep})."
-                    )
-                if comm_ep == prev.commit_epoch:
-                    if not _const_time_hex_eq(tip_s, prev.tip_digest, length=64):
+            with self._log_io_lock():
+                # Reload and verify latest disk state under interprocess lock BEFORE monotonicity check (`W1-11-S06-F05`, `W2-07-S05-F09`)!
+                if self._log_path is not None:
+                    if self._log_path.exists():
+                        self._load_persisted_log_locked()
+                    elif any(self._logs.values()):
                         raise ExternalAnchorRollbackError(
-                            f"EQUIVOCATION_CONFLICT: conflicting tip_digest at already-anchored epoch {comm_ep}."
+                            "ANTI_ROLLBACK_VIOLATION: persisted external anchor log was deleted from disk."
                         )
-                    if snap_ep == prev.snapshot_epoch:
-                        return prev
-                log_index = prev.log_index + 1
-                prev_hash = prev.entry_hash
-            else:
-                log_index = 0
-                prev_hash = GENESIS_HASH
-
-            entry_hash = _compute_entry_hash(
-                schema_version=ANCHOR_SCHEMA_VERSION,
-                witness_id=self._witness_id,
-                store_key=skey,
-                log_index=log_index,
-                snapshot_epoch=snap_ep,
-                commit_epoch=comm_ep,
-                tip_digest=tip_s,
-                prev_log_hash=prev_hash,
-            )
-            msg = _signing_message_for_checkpoint(
-                schema_version=ANCHOR_SCHEMA_VERSION,
-                witness_id=self._witness_id,
-                store_key=skey,
-                log_index=log_index,
-                snapshot_epoch=snap_ep,
-                commit_epoch=comm_ep,
-                tip_digest=tip_s,
-                prev_log_hash=prev_hash,
-                entry_hash=entry_hash,
-            )
-            sig_hex = ed25519_sign(self._seed32, msg).hex()
-            cp = SignedAnchorCheckpoint(
-                schema_version=ANCHOR_SCHEMA_VERSION,
-                witness_id=self._witness_id,
-                store_key=skey,
-                log_index=log_index,
-                snapshot_epoch=snap_ep,
-                commit_epoch=comm_ep,
-                tip_digest=tip_s,
-                prev_log_hash=prev_hash,
-                entry_hash=entry_hash,
-                witness_public_key_hex=self._pub_hex,
-                witness_ed25519_signature=sig_hex,
-            )
-            # Atomic commit: roll back in-memory state if disk persistence fails (kills W01-A05-F06!)
-            if not existed:
-                self._logs[skey] = [cp]
-            else:
-                entries.append(cp)
-            try:
-                self._persist_log_locked()
-            except Exception:
-                if not existed:
-                    self._logs.pop(skey, None)
+                existed = skey in self._logs
+                entries = self._logs.get(skey, [])
+                if entries:
+                    prev = entries[-1]
+                    if comm_ep < prev.commit_epoch or snap_ep < prev.snapshot_epoch:
+                        raise ExternalAnchorRollbackError(
+                            f"ANTI_ROLLBACK_VIOLATION: external anchor cannot regress from "
+                            f"({prev.snapshot_epoch}, {prev.commit_epoch}) to ({snap_ep}, {comm_ep})."
+                        )
+                    if comm_ep == prev.commit_epoch:
+                        if not _const_time_hex_eq(tip_s, prev.tip_digest, length=64):
+                            raise ExternalAnchorRollbackError(
+                                f"EQUIVOCATION_CONFLICT: conflicting tip_digest at already-anchored epoch {comm_ep}."
+                            )
+                        if snap_ep == prev.snapshot_epoch:
+                            return prev
+                    log_index = prev.log_index + 1
+                    prev_hash = prev.entry_hash
                 else:
-                    entries.pop()
-                raise
-            return cp
+                    log_index = 0
+                    prev_hash = GENESIS_HASH
+
+                entry_hash = _compute_entry_hash(
+                    schema_version=ANCHOR_SCHEMA_VERSION,
+                    witness_id=self._witness_id,
+                    store_key=skey,
+                    log_index=log_index,
+                    snapshot_epoch=snap_ep,
+                    commit_epoch=comm_ep,
+                    tip_digest=tip_s,
+                    prev_log_hash=prev_hash,
+                )
+                msg = _signing_message_for_checkpoint(
+                    schema_version=ANCHOR_SCHEMA_VERSION,
+                    witness_id=self._witness_id,
+                    store_key=skey,
+                    log_index=log_index,
+                    snapshot_epoch=snap_ep,
+                    commit_epoch=comm_ep,
+                    tip_digest=tip_s,
+                    prev_log_hash=prev_hash,
+                    entry_hash=entry_hash,
+                )
+                sig_hex = ed25519_sign(self._seed32, msg).hex()
+                cp = SignedAnchorCheckpoint(
+                    schema_version=ANCHOR_SCHEMA_VERSION,
+                    witness_id=self._witness_id,
+                    store_key=skey,
+                    log_index=log_index,
+                    snapshot_epoch=snap_ep,
+                    commit_epoch=comm_ep,
+                    tip_digest=tip_s,
+                    prev_log_hash=prev_hash,
+                    entry_hash=entry_hash,
+                    witness_public_key_hex=self._pub_hex,
+                    witness_ed25519_signature=sig_hex,
+                )
+                # Atomic commit: roll back in-memory state if disk persistence fails (kills W01-A05-F06!)
+                if not existed:
+                    self._logs[skey] = [cp]
+                else:
+                    entries.append(cp)
+                try:
+                    self._persist_log_locked()
+                except Exception:
+                    if not existed:
+                        self._logs.pop(skey, None)
+                    else:
+                        entries.pop()
+                    raise
+                return cp
 
     # --- ExternalAnchorBackend protocol compatibility (`jubilee_ai.audit_ledger`) ---
 

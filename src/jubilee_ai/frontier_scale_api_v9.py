@@ -23,6 +23,7 @@ Zero `assert` statements (`python -O -B` safe). Zero top-level heavy imports.
 from __future__ import annotations
 
 from collections import OrderedDict
+import contextlib
 from dataclasses import dataclass
 from fractions import Fraction
 import hashlib
@@ -30,9 +31,11 @@ import math
 import struct
 import time
 import unicodedata
-from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
+
+from ._guards import require_finite_float, require_strict_int, require_utf8_str
 
 
 def _require(cond: bool, msg: str) -> None:
@@ -148,24 +151,97 @@ def per_row_syml1_guard(
 class PartitionedPacedLRUGate:
     """Per-tenant partitioned LRU cache + quantized pacing eliminating timing side-channels (`V9-M32`)."""
 
-    def __init__(self, *, per_tenant_capacity: int = 16, pacing_bucket_us: float = 250.0) -> None:
-        _require(per_tenant_capacity >= 1 and pacing_bucket_us > 0.0, "Invalid LRU capacity or pacing bucket")
-        self.per_tenant_capacity = int(per_tenant_capacity)
-        self.pacing_bucket_us = float(pacing_bucket_us)
-        self._caches: Dict[str, OrderedDict[str, bytes]] = {}
+    def __init__(
+        self,
+        *,
+        per_tenant_capacity: int = 16,
+        pacing_bucket_us: float = 250.0,
+        max_tenants: int = 1024,
+        max_value_bytes: int = 16 * 1024 * 1024,
+        max_total_bytes: int = 128 * 1024 * 1024,
+    ) -> None:
+        self.per_tenant_capacity = require_strict_int(per_tenant_capacity, "per_tenant_capacity", min_value=1)
+        self.pacing_bucket_us = require_finite_float(pacing_bucket_us, "pacing_bucket_us", min_value=0.0)
+        _require(self.pacing_bucket_us > 0.0, "pacing_bucket_us must be strictly > 0")
+        self.max_tenants = require_strict_int(max_tenants, "max_tenants", min_value=1)
+        self.max_value_bytes = require_strict_int(max_value_bytes, "max_value_bytes", min_value=0)
+        self.max_total_bytes = require_strict_int(max_total_bytes, "max_total_bytes", min_value=0)
+        self._caches: OrderedDict[str, OrderedDict[str, bytes]] = OrderedDict()
         self._evictions: Dict[str, int] = {}
+        self._tenant_bytes: Dict[str, int] = {}
+        self._total_bytes: int = 0
+
+    @property
+    def total_bytes(self) -> int:
+        return int(self._total_bytes)
+
+    @property
+    def tenant_count(self) -> int:
+        return len(self._caches)
 
     def put(self, tenant_id: str, key: str, value: bytes) -> None:
-        tid = str(tenant_id)
-        cache = self._caches.setdefault(tid, OrderedDict())
-        if key in cache:
-            cache.move_to_end(key)
-            cache[key] = bytes(value)
+        tid = require_utf8_str(tenant_id, "tenant_id")
+        k = require_utf8_str(key, "key")
+        if not isinstance(value, (bytes, bytearray, memoryview)):
+            raise TypeError(
+                f"value must be bytes-like (bytes, bytearray, memoryview), got {type(value).__name__}"
+            )
+        raw = bytes(value)
+        raw_len = len(raw)
+        if raw_len > self.max_value_bytes:
+            raise ValueError(f"VALUE_TOO_LARGE: {raw_len} bytes exceeds max_value_bytes={self.max_value_bytes}")
+        if raw_len > self.max_total_bytes:
+            raise ValueError(f"MAX_TOTAL_BYTES_EXCEEDED: {raw_len} bytes exceeds max_total_bytes={self.max_total_bytes}")
+
+        cache = self._caches.get(tid)
+        if cache is None:
+            if len(self._caches) >= self.max_tenants:
+                raise ValueError(f"MAX_TENANTS_EXCEEDED: tenant_count={len(self._caches)} >= max_tenants={self.max_tenants}")
+            cache = OrderedDict()
+            self._caches[tid] = cache
+            self._tenant_bytes[tid] = 0
+        else:
+            self._caches.move_to_end(tid)
+
+        old_val = cache.get(k)
+        old_len = len(old_val) if old_val is not None else 0
+        # Enforce byte budget strictly inside tenant's own partition (never cross-evict another tenant!)
+        needed_delta = raw_len - old_len
+        if self._total_bytes + needed_delta > self.max_total_bytes:
+            # First evict oldest OTHER keys belonging strictly to `tid`
+            other_keys = [ok for ok in cache.keys() if ok != k]
+            evict_idx = 0
+            while self._total_bytes + needed_delta > self.max_total_bytes and evict_idx < len(other_keys):
+                ek = other_keys[evict_idx]
+                evict_idx += 1
+                ev_bytes = cache.pop(ek)
+                el = len(ev_bytes)
+                self._total_bytes -= el
+                self._tenant_bytes[tid] -= el
+                self._evictions[tid] = self._evictions.get(tid, 0) + 1
+            if self._total_bytes + needed_delta > self.max_total_bytes:
+                if len(cache) == 0:
+                    self._caches.pop(tid, None)
+                    self._tenant_bytes.pop(tid, None)
+                raise ValueError(
+                    f"MAX_TOTAL_BYTES_EXCEEDED: total_bytes={self._total_bytes + needed_delta} > max_total_bytes={self.max_total_bytes}"
+                )
+
+        if k in cache:
+            cache.move_to_end(k)
+            cache[k] = raw
+            self._total_bytes += raw_len - old_len
+            self._tenant_bytes[tid] += raw_len - old_len
             return
         if len(cache) >= self.per_tenant_capacity:
-            cache.popitem(last=False)
+            _ek, ev_bytes = cache.popitem(last=False)
+            el = len(ev_bytes)
+            self._total_bytes -= el
+            self._tenant_bytes[tid] -= el
             self._evictions[tid] = self._evictions.get(tid, 0) + 1
-        cache[key] = bytes(value)
+        cache[k] = raw
+        self._total_bytes += raw_len
+        self._tenant_bytes[tid] += raw_len
 
     def get(
         self,
@@ -185,19 +261,20 @@ class PartitionedPacedLRUGate:
         multi-bucket hit/miss timing leaks).
         """
         t0_ns = time.perf_counter_ns()
-        tid = str(tenant_id)
+        tid = require_utf8_str(tenant_id, "tenant_id")
+        k = require_utf8_str(key, "key")
+        if raw_latency_us is not None:
+            obs_us = require_finite_float(raw_latency_us, "raw_latency_us", min_value=0.0)
+        else:
+            obs_us = (time.perf_counter_ns() - t0_ns) / 1000.0
         cache = self._caches.get(tid)
         val: Optional[bytes] = None
-        if cache is not None and key in cache:
-            cache.move_to_end(key)
-            val = cache[key]
-        if raw_latency_us is not None:
-            if isinstance(raw_latency_us, bool) or not isinstance(raw_latency_us, (int, float)):
-                raise ValueError("raw_latency_us must be a finite non-negative float")
-            obs_us = float(raw_latency_us)
-            if not math.isfinite(obs_us) or obs_us < 0.0:
-                raise ValueError(f"raw_latency_us must be finite and >= 0, got {raw_latency_us!r}")
-        else:
+        if cache is not None:
+            self._caches.move_to_end(tid)
+            if k in cache:
+                cache.move_to_end(k)
+                val = cache[k]
+        if raw_latency_us is None:
             obs_us = (time.perf_counter_ns() - t0_ns) / 1000.0
         if strict_constant_bucket and obs_us > self.pacing_bucket_us:
             raise ValueError(
@@ -212,8 +289,20 @@ class PartitionedPacedLRUGate:
                     time.sleep(rem_s * 0.5)
         return val, float(paced_us)
 
+    def evict_tenant(self, tenant_id: str) -> bool:
+        """Explicitly retire a tenant partition and reclaim its bytes & metadata."""
+        tid = require_utf8_str(tenant_id, "tenant_id")
+        cache = self._caches.pop(tid, None)
+        t_bytes = self._tenant_bytes.pop(tid, 0)
+        self._evictions.pop(tid, None)
+        if cache is None:
+            return False
+        self._total_bytes = max(0, self._total_bytes - t_bytes)
+        return True
+
     def tenant_evictions(self, tenant_id: str) -> int:
-        return int(self._evictions.get(str(tenant_id), 0))
+        tid = require_utf8_str(tenant_id, "tenant_id")
+        return int(self._evictions.get(tid, 0))
 
 
 # =============================================================================
@@ -224,36 +313,117 @@ class PartitionedPacedLRUGate:
 class TwoTierScopedPrefixKVCache:
     """Layer-`l*` content-addressed prefix KV cache with sticky cold-start TOCTOU guard (`V9-M33`)."""
 
-    def __init__(self, *, cut_layer: int) -> None:
-        _require(cut_layer >= 1, "cut_layer l* must be >= 1")
-        self.cut_layer = int(cut_layer)
-        self._tier0_base: Dict[str, np.ndarray] = {}
-        self._tier1_scoped: Dict[Tuple[str, str, str], np.ndarray] = {}
+    def __init__(
+        self,
+        *,
+        cut_layer: int,
+        max_tier0_entries: int = 1024,
+        max_tier1_entries: int = 4096,
+        max_total_bytes: int = 256 * 1024 * 1024,
+        max_tombstones: int = 65536,
+    ) -> None:
+        self.cut_layer = require_strict_int(cut_layer, "cut_layer", min_value=1)
+        self.max_tier0_entries = require_strict_int(max_tier0_entries, "max_tier0_entries", min_value=1)
+        self.max_tier1_entries = require_strict_int(max_tier1_entries, "max_tier1_entries", min_value=1)
+        self.max_total_bytes = require_strict_int(max_total_bytes, "max_total_bytes", min_value=1)
+        self.max_tombstones = require_strict_int(max_tombstones, "max_tombstones", min_value=1)
+        self._tier0_base: OrderedDict[str, np.ndarray] = OrderedDict()
+        self._tier1_scoped: OrderedDict[Tuple[str, str, str], np.ndarray] = OrderedDict()
         self._tier1_skill_sets: Dict[Tuple[str, str, str], FrozenSet[str]] = {}
+        self._skill_to_tier1_keys: Dict[str, Set[Tuple[str, str, str]]] = {}
         self._tombstoned_skills: Set[str] = set()
+        self._total_bytes: int = 0
+
+    @property
+    def total_bytes(self) -> int:
+        return int(self._total_bytes)
+
+    @staticmethod
+    def _validate_kv_tensor(kv_tensor: Any) -> np.ndarray:
+        if isinstance(kv_tensor, np.ma.MaskedArray):
+            raise ValueError("kv_tensor forbids MaskedArray inputs")
+        if isinstance(kv_tensor, (str, bytes, bytearray, memoryview, bool, np.bool_)):
+            raise ValueError(f"kv_tensor must be a numeric array, got {type(kv_tensor).__name__}")
+        arr = np.asarray(kv_tensor)
+        if arr.dtype == np.bool_ or arr.dtype.hasobject or arr.dtype.kind not in ("f", "i", "u"):
+            raise ValueError(f"kv_tensor must have finite real/integer numeric dtype, got {arr.dtype}")
+        if np.issubdtype(arr.dtype, np.floating) and not bool(np.all(np.isfinite(arr))):
+            raise ValueError("kv_tensor must contain only finite values")
+        return np.array(arr, copy=True, order="C")
 
     @staticmethod
     def active_set_digest(active_skills: Iterable[str]) -> str:
         # Injective 8-byte length-framed encoding eliminates comma-delimiter collisions (R3B-F02)
-        ordered = sorted(set(str(x) for x in active_skills))
+        ordered = sorted(set(require_utf8_str(x, "active_skills[]") for x in active_skills))
         return _hash_length_framed_strings(b"jubilee:v9:kv_tier1:v2:", ordered)
 
+    def _remove_tier1_key(self, key: Tuple[str, str, str]) -> bool:
+        arr = self._tier1_scoped.pop(key, None)
+        sset = self._tier1_skill_sets.pop(key, None)
+        if sset is not None:
+            for s in sset:
+                bucket = self._skill_to_tier1_keys.get(s)
+                if bucket is not None:
+                    bucket.discard(key)
+                    if not bucket:
+                        self._skill_to_tier1_keys.pop(s, None)
+        if arr is None:
+            return False
+        self._total_bytes = max(0, self._total_bytes - int(arr.nbytes))
+        return True
+
+    def _evict_for_bytes(self, needed_bytes: int, *, prefer_tier: int) -> None:
+        if needed_bytes > self.max_total_bytes:
+            raise ValueError(f"KV_TENSOR_TOO_LARGE: {needed_bytes} bytes > max_total_bytes={self.max_total_bytes}")
+        while self._total_bytes + needed_bytes > self.max_total_bytes:
+            if prefer_tier == 0 and self._tier0_base:
+                _k0, arr0 = self._tier0_base.popitem(last=False)
+                self._total_bytes = max(0, self._total_bytes - int(arr0.nbytes))
+            elif prefer_tier == 1 and self._tier1_scoped:
+                oldest_k1 = next(iter(self._tier1_scoped))
+                self._remove_tier1_key(oldest_k1)
+            elif self._tier1_scoped:
+                oldest_k1 = next(iter(self._tier1_scoped))
+                self._remove_tier1_key(oldest_k1)
+            elif self._tier0_base:
+                _k0, arr0 = self._tier0_base.popitem(last=False)
+                self._total_bytes = max(0, self._total_bytes - int(arr0.nbytes))
+            else:
+                break
+
     def excise_skill(self, skill_id: str) -> None:
-        """Sticky tombstone + active Tier-1 purge prevents ghost KV resurrection (`V9-M33`, R3B-F02)."""
-        sid = str(skill_id)
+        """Sticky tombstone + O(deg(skill)) active Tier-1 purge prevents ghost KV resurrection (`V9-M33`, R3B-F02)."""
+        sid = require_utf8_str(skill_id, "skill_id")
+        if sid not in self._tombstoned_skills and len(self._tombstoned_skills) >= self.max_tombstones:
+            raise ValueError(f"MAX_TOMBSTONES_EXCEEDED: {len(self._tombstoned_skills)} >= {self.max_tombstones}")
         self._tombstoned_skills.add(sid)
-        stale_keys = [k for k, sset in self._tier1_skill_sets.items() if sid in sset]
+        stale_keys = list(self._skill_to_tier1_keys.pop(sid, ()))
         for k in stale_keys:
-            self._tier1_scoped.pop(k, None)
-            self._tier1_skill_sets.pop(k, None)
+            self._remove_tier1_key(k)
 
     def put_tier0_base(self, prefix_hash: str, kv_tensor: np.ndarray) -> None:
         """Store untouched frozen base layers `0..l*-1` (safely shareable across tenants)."""
-        self._tier0_base[str(prefix_hash)] = np.asarray(kv_tensor, dtype=np.float64).copy()
+        ph = require_utf8_str(prefix_hash, "prefix_hash")
+        arr = self._validate_kv_tensor(kv_tensor)
+        if int(arr.nbytes) > self.max_total_bytes:
+            raise ValueError(f"KV_TENSOR_TOO_LARGE: {arr.nbytes} bytes > max_total_bytes={self.max_total_bytes}")
+        old = self._tier0_base.pop(ph, None)
+        if old is not None:
+            self._total_bytes = max(0, self._total_bytes - int(old.nbytes))
+        while len(self._tier0_base) >= self.max_tier0_entries:
+            _k0, ev0 = self._tier0_base.popitem(last=False)
+            self._total_bytes = max(0, self._total_bytes - int(ev0.nbytes))
+        self._evict_for_bytes(int(arr.nbytes), prefer_tier=0)
+        self._tier0_base[ph] = arr
+        self._total_bytes += int(arr.nbytes)
 
     def get_tier0_base(self, prefix_hash: str) -> Optional[np.ndarray]:
-        v = self._tier0_base.get(str(prefix_hash))
-        return None if v is None else v.copy()
+        ph = require_utf8_str(prefix_hash, "prefix_hash")
+        v = self._tier0_base.get(ph)
+        if v is None:
+            return None
+        self._tier0_base.move_to_end(ph)
+        return v.copy()
 
     def put_tier1_scoped(
         self,
@@ -264,12 +434,26 @@ class TwoTierScopedPrefixKVCache:
         kv_tensor: np.ndarray,
     ) -> bool:
         """Commit Tier-1 (`>= l*`) KV only if NO active skill was tombstoned during in-flight load."""
-        skill_set = frozenset(str(s) for s in active_skills)
+        tid = require_utf8_str(tenant_id, "tenant_id")
+        ph = require_utf8_str(prefix_hash, "prefix_hash")
+        skill_set = frozenset(require_utf8_str(s, "active_skills[]") for s in active_skills)
         if skill_set.intersection(self._tombstoned_skills):
             return False
-        key = (str(tenant_id), self.active_set_digest(skill_set), str(prefix_hash))
-        self._tier1_scoped[key] = np.asarray(kv_tensor, dtype=np.float64).copy()
+        arr = self._validate_kv_tensor(kv_tensor)
+        if int(arr.nbytes) > self.max_total_bytes:
+            raise ValueError(f"KV_TENSOR_TOO_LARGE: {arr.nbytes} bytes > max_total_bytes={self.max_total_bytes}")
+        key = (tid, self.active_set_digest(skill_set), ph)
+        if key in self._tier1_scoped:
+            self._remove_tier1_key(key)
+        while len(self._tier1_scoped) >= self.max_tier1_entries:
+            oldest_k1 = next(iter(self._tier1_scoped))
+            self._remove_tier1_key(oldest_k1)
+        self._evict_for_bytes(int(arr.nbytes), prefer_tier=1)
+        self._tier1_scoped[key] = arr
         self._tier1_skill_sets[key] = skill_set
+        for s in skill_set:
+            self._skill_to_tier1_keys.setdefault(s, set()).add(key)
+        self._total_bytes += int(arr.nbytes)
         return True
 
     def get_tier1_scoped(
@@ -279,12 +463,34 @@ class TwoTierScopedPrefixKVCache:
         active_skills: Iterable[str],
         prefix_hash: str,
     ) -> Optional[np.ndarray]:
-        skill_set = frozenset(str(s) for s in active_skills)
+        tid = require_utf8_str(tenant_id, "tenant_id")
+        ph = require_utf8_str(prefix_hash, "prefix_hash")
+        skill_set = frozenset(require_utf8_str(s, "active_skills[]") for s in active_skills)
         if skill_set.intersection(self._tombstoned_skills):
             return None
-        key = (str(tenant_id), self.active_set_digest(skill_set), str(prefix_hash))
+        key = (tid, self.active_set_digest(skill_set), ph)
         v = self._tier1_scoped.get(key)
-        return None if v is None else v.copy()
+        if v is None:
+            return None
+        self._tier1_scoped.move_to_end(key)
+        return v.copy()
+
+    def evict_tier0(self, prefix_hash: str) -> bool:
+        ph = require_utf8_str(prefix_hash, "prefix_hash")
+        arr = self._tier0_base.pop(ph, None)
+        if arr is None:
+            return False
+        self._total_bytes = max(0, self._total_bytes - int(arr.nbytes))
+        return True
+
+    def clear(self, *, clear_tombstones: bool = False) -> None:
+        self._tier0_base.clear()
+        self._tier1_scoped.clear()
+        self._tier1_skill_sets.clear()
+        self._skill_to_tier1_keys.clear()
+        self._total_bytes = 0
+        if clear_tombstones:
+            self._tombstoned_skills.clear()
 
 
 # =============================================================================
@@ -302,10 +508,18 @@ class GeoLeaseDecision:
 class GeoReplicatedTombstoneLease:
     """Join-semilattice multi-region `C*` union & half-open `[tc, tc + delta)` erasure lease fence (`V9-M34`)."""
 
-    def __init__(self, *, max_lease_delta_s: float = 5.0) -> None:
-        _require(max_lease_delta_s >= 0.0 and math.isfinite(max_lease_delta_s), "Invalid max_lease_delta_s")
-        self.max_lease_delta_s = float(max_lease_delta_s)
-        self._regions: Dict[str, Set[str]] = {}
+    def __init__(
+        self,
+        *,
+        max_lease_delta_s: float = 5.0,
+        max_regions: int = 256,
+        max_tombstones: int = 65536,
+    ) -> None:
+        self.max_lease_delta_s = require_finite_float(max_lease_delta_s, "max_lease_delta_s", min_value=0.0)
+        self.max_regions = require_strict_int(max_regions, "max_regions", min_value=1)
+        self.max_tombstones = require_strict_int(max_tombstones, "max_tombstones", min_value=1)
+        # Share immutable FrozenSet[str] across merged regions to avoid O(R * |T|) set duplication (`W2-10-S05-F15`)
+        self._regions: Dict[str, FrozenSet[str]] = {}
         self._region_lease_expiry: Dict[str, float] = {}
         self._region_last_sync: Dict[str, float] = {}
 
@@ -324,29 +538,42 @@ class GeoReplicatedTombstoneLease:
     def sync_region(self, region_id: str, tombstones: Iterable[str], *, now_s: float) -> FrozenSet[str]:
         """Monotone join-semilattice sync (`A cup B`, immune to clock-skew LWW resurrection)."""
         t = self._validate_now_s(now_s)
-        rid = str(region_id)
-        cur = self._regions.setdefault(rid, set())
-        cur.update(str(tb) for tb in tombstones)
+        rid = require_utf8_str(region_id, "region_id")
+        if rid not in self._regions and len(self._regions) >= self.max_regions:
+            raise ValueError(f"MAX_REGIONS_EXCEEDED: {len(self._regions)} >= {self.max_regions}")
+        cur = self._regions.get(rid, frozenset())
+        incoming = frozenset(require_utf8_str(tb, "tombstones[]") for tb in tombstones)
+        merged = cur | incoming
+        if len(merged) > self.max_tombstones:
+            raise ValueError(f"MAX_TOMBSTONES_EXCEEDED: {len(merged)} > {self.max_tombstones}")
+        self._regions[rid] = merged
         self._region_last_sync[rid] = max(t, self._region_last_sync.get(rid, t))
         self._region_lease_expiry[rid] = t + self.max_lease_delta_s
-        return frozenset(cur)
+        return merged
 
     def merge_regions(self, region_a: str, region_b: str, *, now_s: float) -> FrozenSet[str]:
         t = self._validate_now_s(now_s)
-        ra, rb = str(region_a), str(region_b)
-        merged = self._regions.get(ra, set()).union(self._regions.get(rb, set()))
-        self._regions[ra] = set(merged)
-        self._regions[rb] = set(merged)
+        ra = require_utf8_str(region_a, "region_a")
+        rb = require_utf8_str(region_b, "region_b")
+        new_regions = (0 if ra in self._regions else 1) + (0 if (rb in self._regions or rb == ra) else 1)
+        if len(self._regions) + new_regions > self.max_regions:
+            raise ValueError(f"MAX_REGIONS_EXCEEDED: {len(self._regions) + new_regions} > {self.max_regions}")
+        merged = self._regions.get(ra, frozenset()) | self._regions.get(rb, frozenset())
+        if len(merged) > self.max_tombstones:
+            raise ValueError(f"MAX_TOMBSTONES_EXCEEDED: {len(merged)} > {self.max_tombstones}")
+        # Share the exact same immutable FrozenSet reference across both regions
+        self._regions[ra] = merged
+        self._regions[rb] = merged
         self._region_last_sync[ra] = max(t, self._region_last_sync.get(ra, t))
         self._region_last_sync[rb] = max(t, self._region_last_sync.get(rb, t))
         self._region_lease_expiry[ra] = t + self.max_lease_delta_s
         self._region_lease_expiry[rb] = t + self.max_lease_delta_s
-        return frozenset(merged)
+        return merged
 
     def check_serve(self, region_id: str, skill_id: str, *, now_s: float) -> GeoLeaseDecision:
         """Fail closed on non-finite timestamp, backward clock skew, unsynced region, expired lease (`now_s >= expiry`), or tombstone (`V9-M34`, R3B-F05/R4B-F05/B07-H07)."""
         rid = str(region_id)
-        tombs = self._regions.get(rid, set())
+        tombs = self._regions.get(rid, frozenset())
         if isinstance(now_s, (bool, np.bool_)) or not isinstance(now_s, (int, float, np.floating, np.integer)):
             return GeoLeaseDecision(False, "INVALID_TIMESTAMP_FAIL_CLOSED", len(tombs))
         try:
@@ -617,33 +844,69 @@ class StreamingSSELookaheadGate:
 class StreamEpochLeaseFence:
     """Pins each streaming SSE response to a single epoch lease (`epoch_lease_linearizable`, `V9-M40`)."""
 
-    def __init__(self, *, initial_epoch: int = 1, active_skills: Iterable[str] = ()) -> None:
-        self._current_epoch = int(initial_epoch)
-        self._active_skills: FrozenSet[str] = frozenset(str(s) for s in active_skills)
+    def __init__(
+        self,
+        *,
+        initial_epoch: int = 1,
+        active_skills: Iterable[str] = (),
+        max_active_streams: int = 4096,
+    ) -> None:
+        self._current_epoch = require_strict_int(initial_epoch, "initial_epoch", min_value=0)
+        self.max_active_streams = require_strict_int(max_active_streams, "max_active_streams", min_value=1)
+        self._active_skills: FrozenSet[str] = frozenset(require_utf8_str(s, "active_skills[]") for s in active_skills)
         self._leases: Dict[str, Tuple[int, str]] = {}
 
+    @property
+    def active_stream_count(self) -> int:
+        return len(self._leases)
+
     def control_plane_digest(self) -> str:
-        # Length-framed encoding prevents comma-delimiter collisions between skill IDs (R3B-F02)
-        prefix = b"jubilee:v9:cp:v2:" + struct.pack(">q", self._current_epoch)
+        # Length-framed arbitrary-precision epoch + skills digest (overflow-free & collision-free, `W2-10-S05-F10`)
+        ep_bytes = str(self._current_epoch).encode("ascii")
+        prefix = b"jubilee:v9:cp:v3:" + struct.pack(">Q", len(ep_bytes)) + ep_bytes
         return _hash_length_framed_strings(prefix, sorted(self._active_skills))
 
     def open_stream(self, stream_id: str) -> Tuple[int, str]:
-        sid = str(stream_id)
+        sid = require_utf8_str(stream_id, "stream_id")
+        if sid in self._leases:
+            raise ValueError(f"STREAM_ALREADY_OPEN: stream_id {sid!r} already holds an active lease")
+        if len(self._leases) >= self.max_active_streams:
+            raise ValueError(
+                f"MAX_ACTIVE_STREAMS_EXCEEDED: active={len(self._leases)} >= max_active_streams={self.max_active_streams}"
+            )
         lease = (self._current_epoch, self.control_plane_digest())
         self._leases[sid] = lease
         return lease
 
+    def close_stream(self, stream_id: str) -> bool:
+        """Explicitly release a stream's epoch lease (`W2-10-S05-F10`)."""
+        sid = require_utf8_str(stream_id, "stream_id")
+        return self._leases.pop(sid, None) is not None
+
+    @contextlib.contextmanager
+    def stream_lease(self, stream_id: str) -> Iterator[Tuple[int, str]]:
+        """Context manager guaranteeing lease release on exit or exception."""
+        lease = self.open_stream(stream_id)
+        try:
+            yield lease
+        finally:
+            self.close_stream(stream_id)
+
     def advance_epoch(self, new_active_skills: Iterable[str]) -> int:
         self._current_epoch += 1
-        self._active_skills = frozenset(str(s) for s in new_active_skills)
+        self._active_skills = frozenset(require_utf8_str(s, "new_active_skills[]") for s in new_active_skills)
         return self._current_epoch
 
     def verify_chunk_epoch(self, stream_id: str, chunk_epoch: int, chunk_digest: str) -> bool:
         """Reject torn-epoch splicing mid-stream."""
-        lease = self._leases.get(str(stream_id))
+        if not isinstance(stream_id, str) or not isinstance(chunk_digest, str):
+            return False
+        if isinstance(chunk_epoch, (bool, np.bool_)) or not isinstance(chunk_epoch, (int, np.integer)):
+            return False
+        lease = self._leases.get(stream_id)
         if lease is None:
             return False
-        return lease == (int(chunk_epoch), str(chunk_digest))
+        return lease == (int(chunk_epoch), chunk_digest)
 
 
 # =============================================================================
@@ -662,22 +925,31 @@ class CanonicalIngestRecord:
 class StatelessAutoIngestLedger:
     """Stateless `ai.learn(raw_text)` extraction ledger ensuring `Hot == Cold` and `k!` prompt order (`V9-M41`)."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_records: int = 65536, max_revoked_ids: int = 65536) -> None:
+        self.max_records = require_strict_int(max_records, "max_records", min_value=1)
+        self.max_revoked_ids = require_strict_int(max_revoked_ids, "max_revoked_ids", min_value=1)
         self._records: Dict[str, CanonicalIngestRecord] = {}
         self._revoked_ids: Set[str] = set()
 
     def learn(self, record_id: str, *, scope: str, canonical_fact: str) -> CanonicalIngestRecord:
-        rid = str(record_id)
-        sc = str(scope).strip()
-        fact = " ".join(str(canonical_fact).split())
+        rid = require_utf8_str(record_id, "record_id")
+        sc = require_utf8_str(scope, "scope").strip()
+        fact = " ".join(require_utf8_str(canonical_fact, "canonical_fact").split())
         _require(len(rid) >= 1 and len(sc) >= 1 and len(fact) >= 1, "record_id, scope, and canonical_fact required")
+        # Sticky C* fail-closed guard BEFORE allocating/writing `_records` (blocks zombie heap leak `W2-10-S05-F11`)
+        if rid in self._revoked_ids:
+            raise ValueError(f"RECORD_REVOKED: cannot re-ingest excised record_id {rid!r}")
+        if rid not in self._records and len(self._records) >= self.max_records:
+            raise ValueError(f"MAX_RECORDS_EXCEEDED: {len(self._records)} >= {self.max_records}")
         digest = _hash_length_framed_strings(b"jubilee:v9:ingest:rec:v2:", (rid, sc, fact))
         rec = CanonicalIngestRecord(rid, sc, fact, digest)
         self._records[rid] = rec
         return rec
 
     def excise(self, record_id: str) -> None:
-        rid = str(record_id)
+        rid = require_utf8_str(record_id, "record_id")
+        if rid not in self._revoked_ids and len(self._revoked_ids) >= self.max_revoked_ids:
+            raise ValueError(f"MAX_REVOKED_IDS_EXCEEDED: {len(self._revoked_ids)} >= {self.max_revoked_ids}")
         self._revoked_ids.add(rid)
         self._records.pop(rid, None)
 

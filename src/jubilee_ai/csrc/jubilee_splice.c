@@ -352,7 +352,7 @@ API int splice_c_build_cold(
         *out_root = SPLICE_NONE;
         return 0;
     }
-    if (!keys32 || !vals32 || !nodes || !order_scratch || count > (arena_cap >> 1)) {
+    if (!keys32 || !vals32 || !nodes || !order_scratch || count > 0x7ffffffeu || (u64)arena_cap < (u64)count * 2ULL) {
         return -1;
     }
     for (i = 0u; i < count; i++) order_scratch[i] = i;
@@ -546,6 +546,14 @@ API int splice_c_verify(
     return eq32(sealed, deleted_root32_opt);
 }
 
+static void zero_node(SpliceNode *nd) {
+    volatile u8 *p = (volatile u8 *)nd;
+    u32 i;
+    for (i = 0u; i < (u32)sizeof(SpliceNode); i++) {
+        p[i] = 0u;
+    }
+}
+
 static u32 delete_one_rec(
     SpliceNode *nodes,
     u32 cur,
@@ -559,6 +567,7 @@ static u32 delete_one_rec(
     if (nd->bit >= 256u) {
         if (eq32(nd->lo, key32)) {
             if (out_val32) copy32(out_val32, nd->val);
+            zero_node(nd);
             *deleted = 1;
             return SPLICE_NONE;
         }
@@ -567,12 +576,20 @@ static u32 delete_one_rec(
     if (key_get_bit(key32, nd->bit)) {
         u32 nr = delete_one_rec(nodes, nd->right, key32, out_val32, deleted);
         if (!(*deleted)) return cur;
-        if (nr == SPLICE_NONE) return nd->left;
+        if (nr == SPLICE_NONE) {
+            u32 keep = nd->left;
+            zero_node(nd);
+            return keep;
+        }
         nd->right = nr;
     } else {
         u32 nl = delete_one_rec(nodes, nd->left, key32, out_val32, deleted);
         if (!(*deleted)) return cur;
-        if (nl == SPLICE_NONE) return nd->right;
+        if (nl == SPLICE_NONE) {
+            u32 keep = nd->right;
+            zero_node(nd);
+            return keep;
+        }
         nd->left = nl;
     }
     copy32(nd->lo, nodes[nd->left].lo);
@@ -712,6 +729,7 @@ static u32 delete_batch_rec(
             u32 m = lo_i + ((hi_i - lo_i) >> 1);
             int cmp = cmp32(keys32 + (u64)sorted_idx[m] * 32ULL, nd->lo);
             if (cmp == 0) {
+                zero_node(nd);
                 (*del_cnt)++;
                 return SPLICE_NONE;
             }
@@ -754,8 +772,14 @@ static u32 delete_batch_rec(
         u32 nl = delete_batch_rec(nodes, nd->left, keys32, sorted_idx, sub_a, mid, del_cnt);
         u32 nr = delete_batch_rec(nodes, nd->right, keys32, sorted_idx, mid, sub_b, del_cnt);
         if (*del_cnt == before) return cur;
-        if (nl == SPLICE_NONE) return nr;
-        if (nr == SPLICE_NONE) return nl;
+        if (nl == SPLICE_NONE) {
+            zero_node(nd);
+            return nr;
+        }
+        if (nr == SPLICE_NONE) {
+            zero_node(nd);
+            return nl;
+        }
         nd->left = nl;
         nd->right = nr;
         copy32(nd->lo, nodes[nl].lo);
@@ -763,6 +787,64 @@ static u32 delete_batch_rec(
         splice_c_fork_hash((u8)bit, nodes[nl].h, nodes[nr].h, nd->h);
         return cur;
     }
+}
+
+static u32 compact_rec(
+    const SpliceNode *src,
+    u32 cur,
+    SpliceNode *dst,
+    u32 *io_dst_used,
+    u32 dst_cap,
+    int *err
+) {
+    u32 nl, nr, out_id;
+    if (cur == SPLICE_NONE) return SPLICE_NONE;
+    if (src[cur].bit == 256u) {
+        if (*io_dst_used >= dst_cap) { *err = -2; return SPLICE_NONE; }
+        out_id = (*io_dst_used)++;
+        dst[out_id] = src[cur];
+        return out_id;
+    }
+    nl = compact_rec(src, src[cur].left, dst, io_dst_used, dst_cap, err);
+    if (*err != 0) return SPLICE_NONE;
+    nr = compact_rec(src, src[cur].right, dst, io_dst_used, dst_cap, err);
+    if (*err != 0) return SPLICE_NONE;
+    if (*io_dst_used >= dst_cap) { *err = -2; return SPLICE_NONE; }
+    out_id = (*io_dst_used)++;
+    dst[out_id] = src[cur];
+    dst[out_id].left = nl;
+    dst[out_id].right = nr;
+    return out_id;
+}
+
+API int splice_c_compact(
+    const void *src_arena,
+    u32 src_root,
+    void *dst_arena,
+    u32 dst_cap,
+    u32 *out_dst_used,
+    u32 *out_dst_root
+) {
+    u32 dst_used = 0u, dst_root;
+    int err = 0;
+    if (!src_arena || !dst_arena || !out_dst_used || !out_dst_root) return -1;
+    if (src_root == SPLICE_NONE) {
+        *out_dst_used = 0u;
+        *out_dst_root = SPLICE_NONE;
+        return 0;
+    }
+    dst_root = compact_rec(
+        (const SpliceNode *)src_arena,
+        src_root,
+        (SpliceNode *)dst_arena,
+        &dst_used,
+        dst_cap,
+        &err
+    );
+    if (err != 0) return err;
+    *out_dst_used = dst_used;
+    *out_dst_root = dst_root;
+    return 0;
 }
 
 API int splice_c_delete_batch(

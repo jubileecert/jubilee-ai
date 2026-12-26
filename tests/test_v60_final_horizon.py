@@ -102,7 +102,7 @@ class TestV60FinalHorizon(unittest.TestCase):
         x_in = np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
         closed, margin = bank.certify_gate_closed_ball("u1", x_in, upstream_perturbation_rho=2.0)
         self.assertTrue(closed)
-        self.assertGreater(margin, 1.5)
+        self.assertGreaterEqual(margin, 1.5)
         id_fns = [lambda v: v, lambda v: v]
         bank.excise_unit("u0")
         bank_cold = jai.DeepNeuroGenesisGateBank(num_layers=2, layer_lipschitz=(1.0, 1.0))

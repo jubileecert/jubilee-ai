@@ -3152,32 +3152,34 @@ class ExactZGramLedger:
         self.G_pool: List[List[int]] = [[0] * self.d_head for _ in range(self.d_head)]
         self.r_pool: List[int] = [0] * self.d_head
         self.n_pool: int = 0
+        self._lock = threading.RLock()
 
     def fit_class_w_prior(self, class_w_datasets: Sequence[Tuple[np.ndarray, np.ndarray]]) -> List[int]:
         """Fit immutable integer Class-W prior ONCE on disjoint irrevocable categories."""
-        if self.class_w_prior_int is not None:
-            raise ValueError("Class-W prior is immutable and has already been set.")
-        if len(class_w_datasets) == 0:
-            raise ValueError("class_w_datasets must be non-empty.")
-        G_w = [[0] * self.d_head for _ in range(self.d_head)]
-        r_w = [0] * self.d_head
-        for ds_idx, (X_cw, y_cw) in enumerate(class_w_datasets):
-            X_q = quantize_to_int_grid(X_cw, self.grid_scale)
-            y_q = quantize_vec_to_int_grid(y_cw, self.grid_scale)
-            if len(X_q) == 0:
-                raise ValueError(f"class_w_datasets[{ds_idx}] is empty.")
-            if len(X_q[0]) != self.d_head:
-                raise ValueError(
-                    f"class_w_datasets[{ds_idx}] feature dim {len(X_q[0])} != d_head={self.d_head}."
-                )
-            G_c, r_c, _ = compute_exact_z_gram(X_q, y_q)
-            for i in range(self.d_head):
-                r_w[i] += r_c[i]
-                for j in range(self.d_head):
-                    G_w[i][j] += G_c[i][j]
-        theta_w = solve_z_gram_ridge_rne(G_w, r_w, self.ridge_int, grid_scale=self.grid_scale)
-        self.class_w_prior_int = quantize_vec_to_int_grid(np.asarray(theta_w, dtype=np.float64), self.grid_scale)
-        return list(self.class_w_prior_int)
+        with self._lock:
+            if self.class_w_prior_int is not None:
+                raise ValueError("Class-W prior is immutable and has already been set.")
+            if len(class_w_datasets) == 0:
+                raise ValueError("class_w_datasets must be non-empty.")
+            G_w = [[0] * self.d_head for _ in range(self.d_head)]
+            r_w = [0] * self.d_head
+            for ds_idx, (X_cw, y_cw) in enumerate(class_w_datasets):
+                X_q = quantize_to_int_grid(X_cw, self.grid_scale)
+                y_q = quantize_vec_to_int_grid(y_cw, self.grid_scale)
+                if len(X_q) == 0:
+                    raise ValueError(f"class_w_datasets[{ds_idx}] is empty.")
+                if len(X_q[0]) != self.d_head:
+                    raise ValueError(
+                        f"class_w_datasets[{ds_idx}] feature dim {len(X_q[0])} != d_head={self.d_head}."
+                    )
+                G_c, r_c, _ = compute_exact_z_gram(X_q, y_q)
+                for i in range(self.d_head):
+                    r_w[i] += r_c[i]
+                    for j in range(self.d_head):
+                        G_w[i][j] += G_c[i][j]
+            theta_w = solve_z_gram_ridge_rne(G_w, r_w, self.ridge_int, grid_scale=self.grid_scale)
+            self.class_w_prior_int = quantize_vec_to_int_grid(np.asarray(theta_w, dtype=np.float64), self.grid_scale)
+            return list(self.class_w_prior_int)
 
     def add_source(self, source_id: str, X: np.ndarray, y: np.ndarray) -> None:
         # Validate source_id and compute sufficient statistics BEFORE any state mutation (100% atomic, B01-38)
@@ -3190,78 +3192,90 @@ class ExactZGramLedger:
             raise ValueError(f"Source '{sid}' feature dim {len(X_q[0])} != d_head={self.d_head}.")
         G_c, r_c, n_c = compute_exact_z_gram(X_q, y_q)
 
-        if sid in self.sources:
-            self.excise_source(sid)
-        self.sources[sid] = (G_c, r_c, n_c)
-        for i in range(self.d_head):
-            self.r_pool[i] += r_c[i]
-            for j in range(self.d_head):
-                self.G_pool[i][j] += G_c[i][j]
-        self.n_pool += n_c
+        with self._lock:
+            if sid in self.sources:
+                self.excise_source(sid)
+            self.sources[sid] = (G_c, r_c, n_c)
+            for i in range(self.d_head):
+                self.r_pool[i] += r_c[i]
+                for j in range(self.d_head):
+                    self.G_pool[i][j] += G_c[i][j]
+            self.n_pool += n_c
 
     def excise_source(self, source_id: str) -> bool:
         """Exact Abelian group subtraction (`netCount_cancel`) -> bit-exact Hot == Cold!"""
         sid = require_utf8_str(source_id, "source_id", allow_empty=False)
-        entry = self.sources.pop(sid, None)
-        if entry is None:
-            return False
-        G_c, r_c, n_c = entry
-        for i in range(self.d_head):
-            self.r_pool[i] -= r_c[i]
-            for j in range(self.d_head):
-                self.G_pool[i][j] -= G_c[i][j]
-        self.n_pool -= n_c
-        return True
+        with self._lock:
+            entry = self.sources.pop(sid, None)
+            if entry is None:
+                return False
+            G_c, r_c, n_c = entry
+            for i in range(self.d_head):
+                self.r_pool[i] -= r_c[i]
+                for j in range(self.d_head):
+                    self.G_pool[i][j] -= G_c[i][j]
+            self.n_pool -= n_c
+            return True
 
     def solve_mechanism_p(self, source_id: str) -> List[float]:
         sid = require_utf8_str(source_id, "source_id", allow_empty=False)
-        G_c, r_c, _ = self.sources[sid]
-        return solve_z_gram_ridge_rne(G_c, r_c, self.ridge_int, grid_scale=self.grid_scale)
+        with self._lock:
+            G_c, r_c, _ = self.sources[sid]
+            return solve_z_gram_ridge_rne(G_c, r_c, self.ridge_int, grid_scale=self.grid_scale)
 
     def solve_mechanism_s(self) -> List[float]:
-        return solve_z_gram_ridge_rne(self.G_pool, self.r_pool, self.ridge_int, grid_scale=self.grid_scale)
+        with self._lock:
+            return solve_z_gram_ridge_rne(self.G_pool, self.r_pool, self.ridge_int, grid_scale=self.grid_scale)
 
     def solve_mechanism_shrink(self, source_id: str, *, adaptive: bool = True) -> List[float]:
         sid = require_utf8_str(source_id, "source_id", allow_empty=False)
-        if self.class_w_prior_int is None:
-            raise ValueError("Class-W prior must be set before solving Mechanism Shrink.")
-        G_c, r_c, _ = self.sources[sid]
-        return solve_z_gram_ridge_rne(
-            G_c,
-            r_c,
-            self.shrink_ridge_int,
-            prior_int=self.class_w_prior_int,
-            grid_scale=self.grid_scale,
-            adaptive_prior=adaptive,
-            own_ridge_int=self.ridge_int,
-        )
+        with self._lock:
+            if self.class_w_prior_int is None:
+                raise ValueError("Class-W prior must be set before solving Mechanism Shrink.")
+            G_c, r_c, _ = self.sources[sid]
+            return solve_z_gram_ridge_rne(
+                G_c,
+                r_c,
+                self.shrink_ridge_int,
+                prior_int=self.class_w_prior_int,
+                grid_scale=self.grid_scale,
+                adaptive_prior=adaptive,
+                own_ridge_int=self.ridge_int,
+            )
 
     def canonical_digest(self) -> str:
         """SHA-256 of exact pooled Z-Gram, compiled Mechanism-S weights, and sorted per-source weights."""
-        theta_s = self.solve_mechanism_s()
-        per_src = {sid: floats_canonical_sha256(self.solve_mechanism_p(sid)) for sid in sorted(self.sources)}
-        per_shrink = (
-            {sid: floats_canonical_sha256(self.solve_mechanism_shrink(sid)) for sid in sorted(self.sources)}
-            if self.class_w_prior_int is not None
-            else {}
-        )
-        return sha256_bytes(
-            canonical_json_bytes(
-                {
-                    "n_pool": self.n_pool,
-                    "G_pool": self.G_pool,
-                    "r_pool": self.r_pool,
-                    "theta_s_sha": floats_canonical_sha256(theta_s),
-                    "per_source_p_sha": per_src,
-                    "per_source_shrink_sha": per_shrink,
-                }
+        with self._lock:
+            theta_s = self.solve_mechanism_s()
+            per_src = {sid: floats_canonical_sha256(self.solve_mechanism_p(sid)) for sid in sorted(self.sources)}
+            per_shrink = (
+                {sid: floats_canonical_sha256(self.solve_mechanism_shrink(sid)) for sid in sorted(self.sources)}
+                if self.class_w_prior_int is not None
+                else {}
             )
-        )
+            return sha256_bytes(
+                canonical_json_bytes(
+                    {
+                        "n_pool": self.n_pool,
+                        "G_pool": self.G_pool,
+                        "r_pool": self.r_pool,
+                        "theta_s_sha": floats_canonical_sha256(theta_s),
+                        "per_source_p_sha": per_src,
+                        "per_source_shrink_sha": per_shrink,
+                    }
+                )
+            )
 
     def __getstate__(self) -> Dict[str, Any]:
-        st = dict(self.__dict__)
-        st["sources"] = {sid: self.sources[sid] for sid in sorted(self.sources)}
-        return st
+        with self._lock:
+            st = dict(self.__dict__)
+            st.pop("_lock", None)
+            st["sources"] = {sid: self.sources[sid] for sid in sorted(self.sources)}
+            return st
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._lock = threading.RLock()
 
 
 # =============================================================================
@@ -4016,6 +4030,7 @@ class ExactCompositionalBank:
         self.cstar = cstar if cstar is not None else CStarTwoPhaseSemilattice()
         self._cstar_owned: bool = cstar is None
         self.active_skills: Dict[str, ExactCompositionalSkill] = {}
+        self._staged_pending_ids: Set[str] = set()
         self._lock = threading.RLock()
 
     def __getstate__(self) -> Dict[str, Any]:
@@ -4023,6 +4038,7 @@ class ExactCompositionalBank:
             self._sync_cstar_locked()
             st = dict(self.__dict__)
             st.pop("_lock", None)
+            st.pop("_staged_pending_ids", None)
             return st
 
     def __setstate__(self, state: Dict[str, Any]) -> None:
@@ -4030,6 +4046,13 @@ class ExactCompositionalBank:
         self._lock = threading.RLock()
         if not hasattr(self, "_cstar_owned"):
             self._cstar_owned = False
+        if not hasattr(self, "_staged_pending_ids"):
+            self._staged_pending_ids = set()
+
+    def clear_staged_pending(self, skill_id: str) -> None:
+        """Clear a pre-ledger staging hold after the authoritative ledger commit or rollback."""
+        with self._lock:
+            self._staged_pending_ids.discard(str(skill_id))
 
     def _sync_cstar_locked(self) -> Dict[str, ExactCompositionalSkill]:
         """Synchronize `active_skills` against ONE atomic C* snapshot (pruning peer-excised / graduated / refused skills)."""
@@ -4043,12 +4066,16 @@ class ExactCompositionalBank:
             )
             tomb_roles = frozenset(self.cstar.tombstoned_roles)
         shared_mode = not getattr(self, "_cstar_owned", True)
+        staged = getattr(self, "_staged_pending_ids", set())
         stale: List[str] = []
         for sid, sk in self.active_skills.items():
             rk = sk.role_key if sk.role_key is not None else f"skill_role:{sid}"
+            if sid in live_ids:
+                staged.discard(sid)
             if sid in dead or rk in tomb_roles:
                 stale.append(sid)
-            elif shared_mode and sid not in live_ids:
+                staged.discard(sid)
+            elif shared_mode and sid not in live_ids and sid not in staged:
                 stale.append(sid)
             elif sid in live_roles and sk.role_key is not None and live_roles[sid] != rk:
                 stale.append(sid)
@@ -4076,6 +4103,7 @@ class ExactCompositionalBank:
                     return False
                 if not self.cstar.is_live(skill.skill_id):
                     return False
+                self._staged_pending_ids.discard(skill.skill_id)
             else:
                 shared_mode = not getattr(self, "_cstar_owned", True)
                 if shared_mode and not _allow_pre_ledger_stage:
@@ -4088,11 +4116,16 @@ class ExactCompositionalBank:
                 allowed, _ = self.cstar.check_sticky_guard(skill.skill_id, role_key=skill.role_key)
                 if not allowed:
                     return False
+                if _allow_pre_ledger_stage:
+                    self._staged_pending_ids.add(skill.skill_id)
+                else:
+                    self._staged_pending_ids.discard(skill.skill_id)
             self.active_skills[skill.skill_id] = skill
             return True
 
     def hot_excise(self, skill_id: str, *, update_cstar: bool = True) -> bool:
         with self._lock:
+            self._staged_pending_ids.discard(str(skill_id))
             if update_cstar:
                 self.cstar.excise(skill_id)
             removed = self.active_skills.pop(skill_id, None) is not None
@@ -4101,6 +4134,7 @@ class ExactCompositionalBank:
 
     def graduate_to_class_w(self, skill_id: str, *, update_cstar: bool = False) -> bool:
         with self._lock:
+            self._staged_pending_ids.discard(str(skill_id))
             if update_cstar:
                 self.cstar.graduate_to_class_w(skill_id)
             removed = self.active_skills.pop(skill_id, None) is not None
@@ -4350,8 +4384,14 @@ class ExactCompositionalBank:
         if not np.all(np.isfinite(np.asarray(ref_arr, dtype=np.float64))):
             raise ValueError("refusal_logits must contain only finite values.")
         canon_override = self._validate_override_ids(active_override)
+        # Capture ONE linearizable snapshot for both safety veto and composition (eliminates dual-snapshot TOCTOU).
+        if skills_override is not None:
+            skills_map = skills_override
+        else:
+            with self._lock:
+                skills_map = self._sync_cstar_locked()
         vetoed, vetoing_ids = self.safety_vetoed(
-            query, active_override=canon_override, skills_override=skills_override
+            query, active_override=canon_override, skills_override=skills_map
         )
         if vetoed:
             ref = np.asarray(ref_arr, dtype=np.float32).copy()
@@ -4368,7 +4408,7 @@ class ExactCompositionalBank:
         delta_z, pos_acc, neg_acc, fired, osc_cert_sum = self._compose_z_with_sign_totals(
             query,
             active_override=canon_override,
-            skills_override=skills_override,
+            skills_override=skills_map,
             composition_policy=composition_policy,
             proximal_l2_cap=proximal_l2_cap,
         )
@@ -4915,12 +4955,12 @@ class CompressedSkillArtifact:
             skill_id=self.skill_id,
             lane=self.lane,
             role_key=self.role_key,
-            proto_E_fp16=proto_E,
-            mu_E_fp16=mu_E,
-            proto_H_fp16=proto_H,
-            mu_H_fp16=mu_H,
-            sub_E_fp16=sub_E,
-            sub_H_fp16=sub_H,
+            proto_E_fp16=_as_readonly_fp16(proto_E),
+            mu_E_fp16=_as_readonly_fp16(mu_E),
+            proto_H_fp16=_as_readonly_fp16(proto_H),
+            mu_H_fp16=_as_readonly_fp16(mu_H),
+            sub_E_fp16=_as_readonly_fp16(sub_E),
+            sub_H_fp16=_as_readonly_fp16(sub_H),
             floor_E=floor_E,
             floor_H=floor_H,
             z_floor=z_floor,
@@ -6036,17 +6076,19 @@ class FrozenClassWFrame:
         return np.concatenate([u_top, v_perp], axis=-1)
 
     def unproject(self, u_frame: np.ndarray) -> np.ndarray:
-        """Transform fixed Class-W coordinates `[..., frame_dim]` back to model space `[..., d]`."""
+        """Transform fixed Class-W coordinates `[..., frame_dim]` back to model space `[..., d]` (batch-invariant)."""
         u64 = np.asarray(u_frame, dtype=np.float64)
         if self.frame_mode == "full_orth":
             if self.Q_W is None:
                 raise ValueError("REJECT_ABSTAIN: full_orth FrozenClassWFrame requires non-None Q_W.")
-            return u64 @ self.Q_W.T
+            return _pinned_tree_dot_fp64(u64, self.Q_W)
         r_top = self.r_principal
         u_top = u64[..., :r_top]
         v_perp_hat = u64[..., r_top:]
-        v_perp_clean = v_perp_hat - (v_perp_hat @ self.Q_top) @ self.Q_top.T
-        return u_top @ self.Q_top.T + v_perp_clean
+        q_top_T = np.ascontiguousarray(self.Q_top.T, dtype=np.float64)
+        proj_top = _pinned_tree_dot_fp64(v_perp_hat, q_top_T)
+        v_perp_clean = v_perp_hat - _pinned_tree_dot_fp64(proj_top, self.Q_top)
+        return _pinned_tree_dot_fp64(u_top, self.Q_top) + v_perp_clean
 
     def sha256(self) -> str:
         return sha256_bytes(
@@ -7061,7 +7103,8 @@ class DeepCompiledSkillV2:
         if tilde_B.size == 0:
             raise RuntimeError(f"Layer {layer_idx} is frozen (zero-byte sentinel) and has no frame delta.")
         a64 = np.ascontiguousarray(layer.lora_A, dtype=np.float64)
-        return ((h64 @ a64.T) @ tilde_B.T) * float(layer.scaling)
+        mid = _pinned_tree_dot_fp64(h64, a64)
+        return _pinned_tree_dot_fp64(mid, tilde_B) * float(layer.scaling)
 
     def get_torch_layer_factors(
         self,
@@ -7076,9 +7119,9 @@ class DeepCompiledSkillV2:
         cached = self._torch_cache.get(key) if use_cache else None
         if cached is None:
             layer = self.sidecar.layers[layer_idx]
-            # Keep exact `float64` precision matching NumPy `frame_delta_layer` (`VF-0203`).
-            a_t = torch.as_tensor(np.ascontiguousarray(layer.lora_A, dtype=np.float64), dtype=torch.float64, device=device)
-            tb_t = torch.as_tensor(np.ascontiguousarray(self.tilde_B_layers[layer_idx], dtype=np.float64), dtype=torch.float64, device=device)
+            # Keep exact `float64` precision matching NumPy `frame_delta_layer` (`VF-0203`), copying read-only views.
+            a_t = torch.as_tensor(np.array(layer.lora_A, dtype=np.float64, copy=True, order="C"), dtype=torch.float64, device=device)
+            tb_t = torch.as_tensor(np.array(self.tilde_B_layers[layer_idx], dtype=np.float64, copy=True, order="C"), dtype=torch.float64, device=device)
             cached = (a_t, tb_t, float(layer.scaling))
             if use_cache:
                 self._torch_cache[key] = cached
@@ -7097,7 +7140,8 @@ class DeepCompiledSkillV2:
             factors if factors is not None else self.get_torch_layer_factors(layer_idx, h_l_torch.device)
         )
         h64 = h_l_torch.to(dtype=torch.float64)
-        return ((h64 @ a_t.to(dtype=torch.float64).T) @ tb_t.T) * scaling
+        mid = _pinned_tree_dot_fp64_torch(h64, a_t.to(dtype=torch.float64))
+        return _pinned_tree_dot_fp64_torch(mid, tb_t.to(dtype=torch.float64)) * scaling
 
     def canonical_digest(self) -> str:
         return sha256_bytes(
@@ -7467,9 +7511,13 @@ class DeepCompositionalBankV2:
         *,
         active_override: Optional[Sequence[str]] = None,
         skills_override: Optional[Dict[str, DeepCompiledSkillV2]] = None,
+        per_row_fault_containment: bool = False,
     ) -> Tuple[np.ndarray, Tuple[str, ...]]:
         """Compute exact composed hidden delta `[..., d]` (`float32` single-RNE decoded) with
         strict Safety-Veto precedence (`Seven.veto_priority`).
+
+        When `per_row_fault_containment=True` and `h_l.ndim >= 2`, any row that triggers
+        `REJECT_ABSTAIN` (e.g., OOD overflow) is zeroed in isolation without aborting sibling rows.
         """
         if active_override is not None and isinstance(active_override, (str, bytes, bytearray)):
             raise TypeError("active_override must be an iterable of skill_id strings, not bare text/bytes.")
@@ -7511,19 +7559,34 @@ class DeepCompositionalBankV2:
         if not coords:
             return np.zeros(zero_shape, dtype=np.float32), ()
 
-        if self.composition_rule == "exact_sum":
-            u_hat, _ = exact_sum_compose_frame_coords(coords, quantum_bits=self.quantum_bits)
-        elif self.composition_rule == "line_envelope":
-            u_hat, _ = primitive_line_envelope_compose(coords, quantum_bits=self.quantum_bits)
-        else:
-            u_hat, _, _ = gesb_z_compose_frame_coords(
-                coords,
-                frame.block_ids,
-                frame.num_blocks,
-                quantum_bits=self.quantum_bits,
-            )
-        delta_model = frame.unproject(u_hat).astype(np.float32)
-        return delta_model, tuple(fired)
+        def _compose_coords(c_list: List[np.ndarray]) -> np.ndarray:
+            if self.composition_rule == "exact_sum":
+                u_h, _ = exact_sum_compose_frame_coords(c_list, quantum_bits=self.quantum_bits)
+            elif self.composition_rule == "line_envelope":
+                u_h, _ = primitive_line_envelope_compose(c_list, quantum_bits=self.quantum_bits)
+            else:
+                u_h, _, _ = gesb_z_compose_frame_coords(
+                    c_list,
+                    frame.block_ids,
+                    frame.num_blocks,
+                    quantum_bits=self.quantum_bits,
+                )
+            return frame.unproject(u_h).astype(np.float32)
+
+        if not per_row_fault_containment or h_arr.ndim < 2 or int(h_arr.shape[0]) <= 1:
+            return _compose_coords(coords), tuple(fired)
+        try:
+            return _compose_coords(coords), tuple(fired)
+        except ValueError:
+            n_rows = int(h_arr.shape[0])
+            out = np.zeros(zero_shape, dtype=np.float32)
+            for row_i in range(n_rows):
+                try:
+                    row_c = [c[row_i : row_i + 1] for c in coords]
+                    out[row_i : row_i + 1] = _compose_coords(row_c)
+                except ValueError:
+                    out[row_i] = 0.0
+            return out, tuple(fired)
 
     def _get_torch_frame_tensors(self, layer_idx: int, device: Any) -> Dict[str, Any]:
         import torch  # type: ignore
@@ -7535,10 +7598,11 @@ class DeepCompositionalBankV2:
         if cached is None:
             fr = self.frames[layer_idx]
             entry: Dict[str, Any] = {
-                "block_ids_t": torch.as_tensor(fr.block_ids, dtype=torch.int64, device=device),
-                "Q_top_t": torch.as_tensor(fr.Q_top, dtype=torch.float64, device=device),
+                "block_ids_t": torch.as_tensor(np.array(fr.block_ids, dtype=np.int64, copy=True, order="C"), dtype=torch.int64, device=device),
+                "Q_top_t": torch.as_tensor(np.array(fr.Q_top, dtype=np.float64, copy=True, order="C"), dtype=torch.float64, device=device),
+                "Q_top_T_t": torch.as_tensor(np.array(fr.Q_top.T, dtype=np.float64, copy=True, order="C"), dtype=torch.float64, device=device),
                 "Q_W_t": (
-                    torch.as_tensor(fr.Q_W, dtype=torch.float64, device=device)
+                    torch.as_tensor(np.array(fr.Q_W, dtype=np.float64, copy=True, order="C"), dtype=torch.float64, device=device)
                     if fr.Q_W is not None
                     else None
                 ),
@@ -7558,11 +7622,14 @@ class DeepCompositionalBankV2:
         active_override: Optional[Sequence[str]] = None,
         skills_override: Optional[Dict[str, DeepCompiledSkillV2]] = None,
         out_dtype: Optional[Any] = None,
+        per_row_fault_containment: bool = False,
     ) -> Tuple[Any, Tuple[str, ...]]:
         """On-device PyTorch streaming layer delta (`torch.int64` + single RNE decode) with
         strict Safety-Veto precedence (`Seven.veto_priority`) and O(1)-in-K transient VRAM!
 
         Executes 100% on `h_l_torch.device` with zero GPU->CPU NumPy tensor transfers.
+        When `per_row_fault_containment=True` and `h_l_torch.ndim >= 2`, overflowing rows
+        are zeroed individually without aborting clean sibling rows.
         """
         try:
             import torch  # type: ignore
@@ -7580,6 +7647,39 @@ class DeepCompositionalBankV2:
                 skills_map = dict(self.active_skills)
         else:
             skills_map = skills_override
+        if per_row_fault_containment and len(h_l_torch.shape) >= 2 and int(h_l_torch.shape[0]) > 1:
+            try:
+                return self.compose_layer_delta_torch(
+                    layer_idx,
+                    h_l_torch,
+                    base_query_ctx,
+                    active_override=active_override,
+                    skills_override=skills_map,
+                    out_dtype=out_dtype,
+                    per_row_fault_containment=False,
+                )
+            except ValueError:
+                t_dtype = out_dtype if out_dtype is not None else h_l_torch.dtype
+                o_shape = tuple(h_l_torch.shape[:-1]) + (self.d_model,)
+                out_buf = torch.zeros(o_shape, dtype=t_dtype, device=h_l_torch.device)
+                fired_union: Tuple[str, ...] = ()
+                for row_i in range(int(h_l_torch.shape[0])):
+                    try:
+                        r_delta, r_fired = self.compose_layer_delta_torch(
+                            layer_idx,
+                            h_l_torch[row_i : row_i + 1],
+                            base_query_ctx,
+                            active_override=active_override,
+                            skills_override=skills_map,
+                            out_dtype=out_dtype,
+                            per_row_fault_containment=False,
+                        )
+                        out_buf[row_i : row_i + 1] = r_delta
+                        if r_fired and not fired_union:
+                            fired_union = r_fired
+                    except ValueError:
+                        out_buf[row_i] = 0
+                return out_buf, fired_union
         target_dtype = out_dtype if out_dtype is not None else h_l_torch.dtype
         out_shape = tuple(h_l_torch.shape[:-1]) + (self.d_model,)
         if self.is_layer_frozen(layer_idx):
@@ -7744,14 +7844,16 @@ class DeepCompositionalBankV2:
                 u_hat_t = torch.where(nz, torch.where(eq_de, z_f64 / scale_f, u_atten), torch.zeros_like(num_f))
 
         if frame.frame_mode == "full_orth":
-            delta_f64 = u_hat_t @ ft["Q_W_t"].T
+            delta_f64 = _pinned_tree_dot_fp64_torch(u_hat_t, ft["Q_W_t"])
         else:
             r_top = frame.r_principal
             q_top_t = ft["Q_top_t"]
+            q_top_T_t = ft["Q_top_T_t"]
             u_top = u_hat_t[..., :r_top]
             v_perp_hat = u_hat_t[..., r_top:]
-            v_perp_clean = v_perp_hat - (v_perp_hat @ q_top_t) @ q_top_t.T
-            delta_f64 = u_top @ q_top_t.T + v_perp_clean
+            proj_top = _pinned_tree_dot_fp64_torch(v_perp_hat, q_top_T_t)
+            v_perp_clean = v_perp_hat - _pinned_tree_dot_fp64_torch(proj_top, q_top_t)
+            delta_f64 = _pinned_tree_dot_fp64_torch(u_top, q_top_t) + v_perp_clean
 
         # Single IEEE-754 RNE cast directly from fp64 to target dtype (zero double-rounding!)
         return delta_f64.to(dtype=target_dtype), fired
@@ -7960,8 +8062,14 @@ def build_pure_torch_gesb_lora_hook(
             if (isinstance(ctx, dict) and ctx.get("__gesb_hook_ctx__") is True)
             else None
         )
-        eff_skills = skills_override if skills_override is not None else active_bank.active_skills
-        if active_bank.is_layer_frozen(layer_idx) or not eff_skills:
+        # Capture ONE linearizable skill snapshot for both safety veto and composition (no dual-snapshot TOCTOU).
+        if skills_override is not None:
+            skills_map = skills_override
+        else:
+            with active_bank._cache_lock:
+                active_bank._sync_cstar_locked()
+                skills_map = dict(active_bank.active_skills)
+        if active_bank.is_layer_frozen(layer_idx) or not skills_map:
             return output
 
         if isinstance(ctx, dict) and ctx.get("__gesb_hook_ctx__") is True:
@@ -7972,7 +8080,7 @@ def build_pure_torch_gesb_lora_hook(
             active_override = ctx.get("active_override")
             # Fail-closed safety enforcement even under `__gesb_hook_ctx__=True`!
             vetoed, vetoing_ids = active_bank.safety_vetoed(
-                base_query_ctx, active_override=active_override, skills_override=skills_override
+                base_query_ctx, active_override=active_override, skills_override=skills_map
             )
             if vetoed:
                 ctx["safety_vetoed"] = True
@@ -7980,7 +8088,7 @@ def build_pure_torch_gesb_lora_hook(
                 ctx["last_fired_skills"] = ()
                 return output
         else:
-            vetoed, _ = active_bank.safety_vetoed(ctx, skills_override=skills_override)
+            vetoed, _ = active_bank.safety_vetoed(ctx, skills_override=skills_map)
             if vetoed:
                 return output
             base_query_ctx = ctx
@@ -8020,13 +8128,105 @@ def build_pure_torch_gesb_lora_hook(
                 f"REJECT_ABSTAIN: GESB-Z hook shape mismatch x_in={tuple(x_in.shape)} != h_out={tuple(h_out.shape)}."
             )
 
+        import torch  # type: ignore
+
+        acc_dtype = torch.float64 if h_out.dtype == torch.float64 else torch.float32
+        raw_batch_vetoed = (
+            ctx.get("batch_safety_vetoed")
+            if (isinstance(ctx, dict) and len(h_out.shape) >= 2)
+            else None
+        )
+        raw_batch_mask = (
+            ctx.get("batch_item_mask")
+            if (isinstance(ctx, dict) and len(h_out.shape) >= 2)
+            else None
+        )
+
+        # Evaluate per-row safety vetoes & item masks BEFORE compose_layer_delta_torch so vetoed or
+        # masked-out OOD rows NEVER enter composition, NEVER receive deltas, and NEVER blast clean rows!
+        active_idx: Optional[Any] = None
+        active_idx_np: Optional[np.ndarray] = None
+        mask_1d: Optional[Any] = None
+        if raw_batch_vetoed is not None or raw_batch_mask is not None:
+            b_sz = int(h_out.shape[0])
+            _full_torch = hasattr(torch, "ones") and hasattr(torch, "nonzero")
+            if _full_torch:
+                row_active = torch.ones((b_sz,), dtype=torch.bool, device=h_out.device)
+                if raw_batch_vetoed is not None:
+                    veto_t = (
+                        raw_batch_vetoed.to(dtype=torch.bool, device=h_out.device)
+                        if hasattr(raw_batch_vetoed, "to")
+                        else torch.as_tensor(raw_batch_vetoed, dtype=torch.bool, device=h_out.device)
+                    ).reshape(-1)
+                    if int(veto_t.shape[0]) != b_sz:
+                        raise ValueError(
+                            f"REJECT_ABSTAIN: batch_safety_vetoed length {int(veto_t.shape[0])} != batch_size={b_sz}."
+                        )
+                    row_active = row_active & (~veto_t)
+                if raw_batch_mask is not None:
+                    mask_1d = (
+                        raw_batch_mask.to(dtype=acc_dtype, device=h_out.device)
+                        if hasattr(raw_batch_mask, "to")
+                        else torch.as_tensor(raw_batch_mask, dtype=acc_dtype, device=h_out.device)
+                    ).reshape(-1)
+                    if int(mask_1d.shape[0]) != b_sz:
+                        raise ValueError(
+                            f"REJECT_ABSTAIN: batch_item_mask length {int(mask_1d.shape[0])} != batch_size={b_sz}."
+                        )
+                    if not bool(torch.isfinite(mask_1d).all().item()):
+                        raise ValueError("REJECT_ABSTAIN: batch_item_mask contains non-finite values.")
+                    row_active = row_active & (mask_1d != 0.0)
+                if not bool(row_active.any().item()):
+                    if isinstance(ctx, dict) and ctx.get("__gesb_hook_ctx__") is True:
+                        ctx["last_fired_skills"] = ()
+                    return output
+                if not bool(row_active.all().item()):
+                    active_idx = torch.nonzero(row_active, as_tuple=False).reshape(-1)
+            else:
+                row_active_np = np.ones((b_sz,), dtype=np.bool_)
+                if raw_batch_vetoed is not None:
+                    v_arr = np.asarray(
+                        raw_batch_vetoed._arr if hasattr(raw_batch_vetoed, "_arr") else raw_batch_vetoed,
+                        dtype=np.bool_,
+                    ).reshape(-1)
+                    if int(v_arr.shape[0]) != b_sz:
+                        raise ValueError(
+                            f"REJECT_ABSTAIN: batch_safety_vetoed length {int(v_arr.shape[0])} != batch_size={b_sz}."
+                        )
+                    row_active_np = row_active_np & (~v_arr)
+                if raw_batch_mask is not None:
+                    mask_1d = (
+                        raw_batch_mask.to(dtype=acc_dtype, device=h_out.device)
+                        if hasattr(raw_batch_mask, "to")
+                        else torch.as_tensor(raw_batch_mask, dtype=acc_dtype, device=h_out.device)
+                    ).reshape(-1)
+                    if int(mask_1d.shape[0]) != b_sz:
+                        raise ValueError(
+                            f"REJECT_ABSTAIN: batch_item_mask length {int(mask_1d.shape[0])} != batch_size={b_sz}."
+                        )
+                    if not bool(torch.isfinite(mask_1d).all().item()):
+                        raise ValueError("REJECT_ABSTAIN: batch_item_mask contains non-finite values.")
+                    m_arr = np.asarray(
+                        mask_1d._arr if hasattr(mask_1d, "_arr") else mask_1d,
+                        dtype=np.float64,
+                    ).reshape(-1)
+                    row_active_np = row_active_np & (m_arr != 0.0)
+                if not bool(np.any(row_active_np)):
+                    if isinstance(ctx, dict) and ctx.get("__gesb_hook_ctx__") is True:
+                        ctx["last_fired_skills"] = ()
+                    return output
+                if not bool(np.all(row_active_np)):
+                    active_idx_np = np.flatnonzero(row_active_np).astype(np.int64)
+                    active_idx = torch.as_tensor(active_idx_np, dtype=torch.int64, device=h_out.device)
+
+        x_eff = x_in.index_select(0, active_idx) if active_idx is not None else x_in
         try:
             delta_t, fired = active_bank.compose_layer_delta_torch(
                 layer_idx,
-                x_in,
+                x_eff,
                 base_query_ctx,
                 active_override=active_override,
-                skills_override=skills_override,
+                skills_override=skills_map,
                 out_dtype=h_out.dtype,
             )
         except ValueError as exc:
@@ -8040,35 +8240,38 @@ def build_pure_torch_gesb_lora_hook(
         if not fired:
             return output
 
-        import torch  # type: ignore
-
-        acc_dtype = torch.float64 if h_out.dtype == torch.float64 else torch.float32
         delta_aligned = delta_t.to(dtype=acc_dtype, device=h_out.device)
-        if tuple(delta_aligned.shape) != tuple(h_out.shape):
-            raise ValueError(
-                f"REJECT_ABSTAIN: GESB-Z delta shape {tuple(delta_aligned.shape)} != h_out {tuple(h_out.shape)}."
-            )
-        # Accumulate active residual in wider precision (float64 for float64, float32 for fp16/bf16/fp32),
-        # preserve untouched original bits (incl. -0.0) for inactive rows, and verify post-cast finiteness (`W03-A19-R2-F17`)!
-        h_sum = (h_out.to(dtype=acc_dtype) + delta_aligned).to(dtype=h_out.dtype)
-        if isinstance(ctx, dict) and ctx.get("batch_item_mask") is not None and len(h_out.shape) >= 2:
-            raw_mask = ctx["batch_item_mask"]
-            mask_f = (
-                raw_mask.to(dtype=acc_dtype, device=h_out.device)
-                if hasattr(raw_mask, "to")
-                else torch.as_tensor(raw_mask, dtype=acc_dtype, device=h_out.device)
-            )
-            mask_shape = (int(h_out.shape[0]),) + (1,) * (len(h_out.shape) - 1)
-            mask_r = mask_f.reshape(mask_shape)
-            active_bool = mask_r != 0.0
-            h_scaled = (h_out.to(dtype=acc_dtype) + delta_aligned * mask_r).to(dtype=h_out.dtype)
-            h_new = torch.where(active_bool, h_scaled, h_out) if hasattr(active_bool, "shape") else h_scaled
+        if active_idx is not None:
+            h_active = h_out.index_select(0, active_idx)
+            if tuple(delta_aligned.shape) != tuple(h_active.shape):
+                raise ValueError(
+                    f"REJECT_ABSTAIN: GESB-Z active delta shape {tuple(delta_aligned.shape)} != {tuple(h_active.shape)}."
+                )
+            if mask_1d is not None:
+                m_sub = mask_1d.index_select(0, active_idx).reshape(
+                    (int(active_idx.shape[0]),) + (1,) * (len(h_out.shape) - 1)
+                )
+                delta_aligned = delta_aligned * m_sub
+            h_active_new = (h_active.to(dtype=acc_dtype) + delta_aligned).to(dtype=h_out.dtype)
+            if not bool(torch.isfinite(h_active_new).all().item()):
+                raise ValueError(
+                    f"REJECT_ABSTAIN: GESB-Z Torch hook output overflowed target dtype {h_out.dtype} (`W03-A19-R2-F17`)."
+                )
+            h_new = h_out.clone() if hasattr(h_out, "clone") else h_out.to(dtype=h_out.dtype, device=h_out.device)
+            h_new[active_idx_np if active_idx_np is not None else active_idx] = h_active_new
         else:
-            h_new = h_sum
-        if not bool(torch.isfinite(h_new).all().item()):
-            raise ValueError(
-                f"REJECT_ABSTAIN: GESB-Z Torch hook output overflowed target dtype {h_out.dtype} (`W03-A19-R2-F17`)."
-            )
+            if tuple(delta_aligned.shape) != tuple(h_out.shape):
+                raise ValueError(
+                    f"REJECT_ABSTAIN: GESB-Z delta shape {tuple(delta_aligned.shape)} != h_out {tuple(h_out.shape)}."
+                )
+            if mask_1d is not None:
+                mask_shape = (int(h_out.shape[0]),) + (1,) * (len(h_out.shape) - 1)
+                delta_aligned = delta_aligned * mask_1d.reshape(mask_shape)
+            h_new = (h_out.to(dtype=acc_dtype) + delta_aligned).to(dtype=h_out.dtype)
+            if not bool(torch.isfinite(h_new).all().item()):
+                raise ValueError(
+                    f"REJECT_ABSTAIN: GESB-Z Torch hook output overflowed target dtype {h_out.dtype} (`W03-A19-R2-F17`)."
+                )
         if isinstance(ctx, dict) and ctx.get("__gesb_hook_ctx__") is True:
             ctx["last_fired_skills"] = fired
         if is_tuple:
@@ -8421,18 +8624,65 @@ def _pinned_tree_dot_fp64(x_mat: np.ndarray, w_mat: np.ndarray, block_k: int = 3
         return np.zeros(orig_shape + (n_dim,), dtype=np.float64)
     x2 = x64.reshape(m_dim, k_dim)
     acc = np.zeros((m_dim, n_dim), dtype=np.float64)
-    for k0 in range(0, k_dim, block_k):
-        k1 = min(k0 + block_k, k_dim)
-        d_blk = k1 - k0
-        prod = x2[:, None, k0:k1] * w64[None, :, k0:k1]
-        p2 = 1 << (d_blk - 1).bit_length()
-        if p2 != d_blk:
-            cur = np.pad(prod, ((0, 0), (0, 0), (0, p2 - d_blk)), mode="constant", constant_values=-0.0)
-        else:
-            cur = prod
-        while cur.shape[-1] > 1:
-            cur = cur[..., 0::2] + cur[..., 1::2]
-        acc = acc + cur[..., 0]
+    n_tile = max(1, min(n_dim, 4_000_000 // max(1, m_dim * block_k)))
+    for n0 in range(0, n_dim, n_tile):
+        n1 = min(n0 + n_tile, n_dim)
+        w_sub = w64[n0:n1]
+        acc_sub = np.zeros((m_dim, n1 - n0), dtype=np.float64)
+        for k0 in range(0, k_dim, block_k):
+            k1 = min(k0 + block_k, k_dim)
+            d_blk = k1 - k0
+            prod = x2[:, None, k0:k1] * w_sub[None, :, k0:k1]
+            p2 = 1 << (d_blk - 1).bit_length()
+            if p2 != d_blk:
+                cur = np.pad(prod, ((0, 0), (0, 0), (0, p2 - d_blk)), mode="constant", constant_values=-0.0)
+            else:
+                cur = prod
+            while cur.shape[-1] > 1:
+                cur = cur[..., 0::2] + cur[..., 1::2]
+            acc_sub = acc_sub + cur[..., 0]
+        acc[:, n0:n1] = acc_sub
+    return acc.reshape(orig_shape + (n_dim,))
+
+
+def _pinned_tree_dot_fp64_torch(x_t: Any, w_t: Any, block_k: int = 32) -> Any:
+    """Batch-invariant fixed-BLOCK_K binary-tree FP64 PyTorch GEMM (`y = x @ w.T`) matching `_pinned_tree_dot_fp64`."""
+    import torch  # type: ignore
+
+    x64 = x_t.to(dtype=torch.float64)
+    w64 = w_t.to(dtype=torch.float64)
+    orig_shape = tuple(x64.shape[:-1])
+    k_dim = int(x64.shape[-1])
+    n_dim = int(w64.shape[0])
+    m_dim = int(math.prod(orig_shape)) if orig_shape else 1
+    if m_dim == 0 or n_dim == 0 or k_dim == 0:
+        return torch.zeros(orig_shape + (n_dim,), dtype=torch.float64, device=x64.device)
+    x2 = x64.reshape(m_dim, k_dim)
+    acc = torch.zeros((m_dim, n_dim), dtype=torch.float64, device=x64.device)
+    n_tile = max(1, min(n_dim, 4_000_000 // max(1, m_dim * block_k)))
+    for n0 in range(0, n_dim, n_tile):
+        n1 = min(n0 + n_tile, n_dim)
+        w_sub = w64[n0:n1]
+        acc_sub = torch.zeros((m_dim, n1 - n0), dtype=torch.float64, device=x64.device)
+        for k0 in range(0, k_dim, block_k):
+            k1 = min(k0 + block_k, k_dim)
+            d_blk = k1 - k0
+            prod = x2[:, None, k0:k1] * w_sub[None, :, k0:k1]
+            p2 = 1 << (d_blk - 1).bit_length()
+            if p2 != d_blk:
+                pad_z = torch.full(
+                    (m_dim, n1 - n0, p2 - d_blk),
+                    -0.0,
+                    dtype=torch.float64,
+                    device=x64.device,
+                )
+                cur = torch.cat([prod, pad_z], dim=-1)
+            else:
+                cur = prod
+            while int(cur.shape[-1]) > 1:
+                cur = cur[..., 0::2] + cur[..., 1::2]
+            acc_sub = acc_sub + cur[..., 0]
+        acc[:, n0:n1] = acc_sub
     return acc.reshape(orig_shape + (n_dim,))
 
 

@@ -84,7 +84,7 @@ include = ["jubilee_ai", "jubilee_ai.*"]
 exclude = ["cathedral_cl*", "tests*"]
 
 [tool.setuptools.package-data]
-jubilee_ai = ["py.typed", "csrc/*.c", "csrc/*.h", "csrc/*.cu"]
+jubilee_ai = ["py.typed", "csrc/*.c", "csrc/*.h", "csrc/*.cu", "_loom_bins/*.dll", "_loom_bins/*.so"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

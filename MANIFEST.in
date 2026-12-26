@@ -2,6 +2,7 @@ include LICENSE
 include NOTICE
 include README.md
 include BENCHMARKS.md
+include HOW_IT_WAS_MADE.md
 include ORIGINS_AND_ACKNOWLEDGEMENTS.md
 include ARCHITECTURE.md
 include DEPLOYMENT_SECURITY.md
@@ -19,6 +20,7 @@ include lake-manifest.json
 include pyproject.toml
 include .github/workflows/ci.yml
 recursive-include src/jubilee_ai *.py py.typed *.c *.h *.cu
+recursive-include src/jubilee_ai/_loom_bins *.dll *.so
 recursive-include tests *.py
 recursive-include scripts *.py
 recursive-include examples *.py

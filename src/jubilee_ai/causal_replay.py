@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from enum import Enum
 from types import MappingProxyType
 from typing import Any, TypeVar
 
@@ -25,9 +26,9 @@ def _require(ok: bool, reason: str) -> None:
 
 
 def _nat(x: Any) -> int:
-    _require((isinstance(x, int) and not isinstance(x, bool))
+    _require((isinstance(x, int) and not isinstance(x, (bool, Enum)))
              or (isinstance(x, np.integer) and x.dtype.kind in 'iu'),
-             "costs, capacities and flows must be integers, excluding booleans")
+             "costs, capacities and flows must be integers, excluding booleans and enums")
     n = int(x)
     _require(n >= 0, "negative count")
     return n
@@ -131,8 +132,11 @@ class ExactCausalReplayPlanner:
     def from_paths(cls, paths: Iterable[Sequence[V]],
                    weights: Mapping[V, int] | None = None) -> ExactCausalReplayPlanner:
         """Build a forest of shared prefixes. A reset may start a new path."""
+        _require(not isinstance(paths, (str, bytes, bytearray)), "paths must be an iterable of vertex sequences")
         graph: dict[V, tuple[V, ...]] = {}
         for path in paths:
+            _require(isinstance(path, Sequence) and not isinstance(path, (str, bytes, bytearray)),
+                     "each path must be a non-string sequence of vertex keys")
             prev = ()
             for v in path:
                 _require(graph.setdefault(v, prev) == prev,

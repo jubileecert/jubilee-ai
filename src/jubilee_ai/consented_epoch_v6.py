@@ -28,7 +28,8 @@ from dataclasses import dataclass
 import hashlib
 import math
 import struct
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+import threading
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -39,6 +40,7 @@ from ._guards import (
     require_strict_int,
     require_utf8_str,
 )
+from .hybrid_memory import _canonical_identity_key
 from .witness_inquiry_v5 import AnchoredV4ExecWitnessLog, WitnessFrame
 
 
@@ -540,17 +542,29 @@ class ConsentedEpochEvolutionEngine:
         ]
         # Raw active tenant caches (zero-filled and deleted immediately on excise -> Hot == Cold!)
         self._active_tenant_raw: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+        self._canon_to_raw_tid: Dict[str, str] = {}
+        self._tombstoned_tenants: Set[str] = set()
         self._retired_epoch_digests: Dict[int, bytes] = {}
+        self._incarnation_epoch: int = 0
         self._witness = AnchoredV4ExecWitnessLog()
         self._spec_digests: List[bytes] = []
+        self._lock = threading.RLock()
 
     @property
     def active_epoch_id(self) -> int:
-        return len(self._epochs) - 1
+        with self._lock:
+            return len(self._epochs) - 1
+
+    @property
+    def incarnation_epoch(self) -> int:
+        """Strictly monotonic commit epoch incrementing on EVERY promotion and rollback (W2-05-S04-F10)."""
+        with self._lock:
+            return self._incarnation_epoch
 
     @property
     def active_epoch(self) -> ConsentedFeatureEpoch:
-        return self._epochs[-1]
+        with self._lock:
+            return self._epochs[-1]
 
     @property
     def witness_log(self) -> AnchoredV4ExecWitnessLog:
@@ -558,15 +572,21 @@ class ConsentedEpochEvolutionEngine:
 
     def state_digest(self) -> bytes:
         """Canonical 16-byte bit-exact fingerprint of active epoch stack + active tenant pools."""
-        payload = encode_typed_tlv(
-            (
-                "CONSENTED_ENGINE_STATE_V6",
-                len(self._epochs),
-                self.num_classes,
-                tuple((ep.canonical_digest, pool.canonical_digest()) for ep, pool in zip(self._epochs, self._pools)),
+        with self._lock:
+            payload = encode_typed_tlv(
+                (
+                    "CONSENTED_ENGINE_STATE_V6",
+                    len(self._epochs),
+                    self.num_classes,
+                    tuple((ep.canonical_digest, pool.canonical_digest()) for ep, pool in zip(self._epochs, self._pools)),
+                )
             )
-        )
-        return hashlib.sha256(payload).digest()[:16]
+            return hashlib.sha256(payload).digest()[:16]
+
+    def seal_epoch_binding(self) -> Tuple[int, int, bytes]:
+        """Return strictly monotonic `(incarnation_epoch, active_epoch_id, state_digest)` for cross-system seal binding."""
+        with self._lock:
+            return self._incarnation_epoch, len(self._epochs) - 1, self.state_digest()
 
     def _emit_witness(self, tag: int, arg0: int, arg1: int) -> WitnessFrame:
         dig = self.state_digest()
@@ -580,92 +600,114 @@ class ConsentedEpochEvolutionEngine:
             raise TypeError(f"epoch must be ConsentedFeatureEpoch, got {type(epoch).__name__}.")
         if epoch.is_exogenous is not True:
             raise PermissionError("H1_REVOCABLE_TAINT_REJECTED: epoch.is_exogenous must be True")
-        expected_id = len(self._epochs)
-        _require(epoch.epoch_id == expected_id, f"expected epoch_id={expected_id}, got {epoch.epoch_id}")
-        _require(epoch.input_dim == self._epochs[0].input_dim, "input_dim mismatch with Epoch 0")
-        prev_retired = self._retired_epoch_digests.get(epoch.epoch_id)
-        if prev_retired is not None and prev_retired != epoch.canonical_digest:
-            raise ValueError(
-                f"EPOCH_EQUIVOCATION_REJECTED: epoch_id={epoch.epoch_id} was previously retired with a different digest."
-            )
-        pool = _ExactIntegerEpochPool(epoch.output_dim, self.num_classes, scale=self.quant_scale, ridge_lambda=self.ridge_lambda)
-        # Re-project only currently-live (non-revoked!) tenants into the new epoch pool BEFORE state mutation
-        for tid in sorted(self._active_tenant_raw.keys()):
-            X_raw, y_raw = self._active_tenant_raw[tid]
-            pool.add_tenant(tid, epoch.transform(X_raw), y_raw)
-        self._epochs.append(epoch)
-        self._pools.append(pool)
-        try:
-            return self._emit_witness(TAG_EPOCH_PROMOTE, epoch.epoch_id, epoch.output_dim)
-        except Exception:
-            self._epochs.pop()
-            self._pools.pop()
-            raise
+        with self._lock:
+            expected_id = len(self._epochs)
+            _require(epoch.epoch_id == expected_id, f"expected epoch_id={expected_id}, got {epoch.epoch_id}")
+            _require(epoch.input_dim == self._epochs[0].input_dim, "input_dim mismatch with Epoch 0")
+            prev_retired = self._retired_epoch_digests.get(epoch.epoch_id)
+            if prev_retired is not None and prev_retired != epoch.canonical_digest:
+                raise ValueError(
+                    f"EPOCH_EQUIVOCATION_REJECTED: epoch_id={epoch.epoch_id} was previously retired with a different digest."
+                )
+            pool = _ExactIntegerEpochPool(epoch.output_dim, self.num_classes, scale=self.quant_scale, ridge_lambda=self.ridge_lambda)
+            # Re-project only currently-live (non-revoked!) tenants into the new epoch pool BEFORE state mutation
+            for tid in sorted(self._active_tenant_raw.keys()):
+                X_raw, y_raw = self._active_tenant_raw[tid]
+                pool.add_tenant(tid, epoch.transform(X_raw), y_raw)
+            self._epochs.append(epoch)
+            self._pools.append(pool)
+            self._incarnation_epoch += 1
+            try:
+                return self._emit_witness(TAG_EPOCH_PROMOTE, epoch.epoch_id, epoch.output_dim)
+            except Exception:
+                self._epochs.pop()
+                self._pools.pop()
+                self._incarnation_epoch -= 1
+                raise
 
     def rollback_to_epoch(self, target_epoch_id: int) -> WitnessFrame:
         """Instant bit-exact rollback to prior epoch `target_epoch_id` (`Hot == Cold`)."""
         tid = require_strict_int(target_epoch_id, "target_epoch_id", min_value=0)
-        _require(0 <= tid < len(self._epochs) - 1, "invalid rollback target_epoch_id")
-        prev_id = self.active_epoch_id
-        old_epochs = self._epochs
-        old_pools = self._pools
-        retired_slice = old_epochs[tid + 1 :]
-        self._epochs = old_epochs[: tid + 1]
-        self._pools = old_pools[: tid + 1]
-        try:
-            fr = self._emit_witness(TAG_EPOCH_ROLLBACK, prev_id, tid)
-        except Exception:
-            self._epochs = old_epochs
-            self._pools = old_pools
-            raise
-        for ep in retired_slice:
-            self._retired_epoch_digests[ep.epoch_id] = ep.canonical_digest
-        return fr
+        with self._lock:
+            _require(0 <= tid < len(self._epochs) - 1, "invalid rollback target_epoch_id")
+            prev_id = self.active_epoch_id
+            old_epochs = self._epochs
+            old_pools = self._pools
+            retired_slice = old_epochs[tid + 1 :]
+            self._epochs = old_epochs[: tid + 1]
+            self._pools = old_pools[: tid + 1]
+            self._incarnation_epoch += 1
+            try:
+                fr = self._emit_witness(TAG_EPOCH_ROLLBACK, prev_id, tid)
+            except Exception:
+                self._epochs = old_epochs
+                self._pools = old_pools
+                self._incarnation_epoch -= 1
+                raise
+            for ep in retired_slice:
+                self._retired_epoch_digests[ep.epoch_id] = ep.canonical_digest
+            return fr
 
     def enroll_revocable_tenant(self, tenant_id: str, X: np.ndarray, y: np.ndarray) -> WitnessFrame:
         """Atomically enroll revocable tenant into all live consented epochs' Glass-Jar pools."""
         tid = require_utf8_str(tenant_id, "tenant_id", allow_empty=False)
-        _require(tid not in self._active_tenant_raw, f"tenant_id already enrolled: {tid}")
+        canon_tid = _canonical_identity_key(tid)
+        _require(bool(canon_tid), "tenant_id must contain non-whitespace identity characters")
         X_arr = require_finite_array(X, "X", ndim=2, normalize_signed_zero=True).copy()
         _require(X_arr.shape[0] >= 1 and X_arr.shape[1] == self._epochs[0].input_dim, "X shape mismatch")
         y_arr = _require_int_labels(y, int(X_arr.shape[0]), self.num_classes).copy()
-        # Stage all per-epoch transforms and exact integer stats BEFORE any mutation (atomic!)
-        staged: List[Tuple[List[int], List[int], int]] = []
-        for ep, pool in zip(self._epochs, self._pools):
-            staged.append(pool._quantize_stats(ep.transform(X_arr), y_arr))
-        self._active_tenant_raw[tid] = (X_arr, y_arr)
-        for pool, (g_t, xy_t, n_t) in zip(self._pools, staged):
-            pool._apply_quantized(tid, g_t, xy_t, n_t)
-        tid_int = int.from_bytes(hashlib.sha256(tid.encode("utf-8")).digest()[:4], "little")
-        try:
-            return self._emit_witness(TAG_TENANT_ENROLL, tid_int, int(X_arr.shape[0]))
-        except Exception:
-            self._active_tenant_raw.pop(tid, None)
-            for pool in self._pools:
-                pool.remove_tenant(tid)
-            raise
+        with self._lock:
+            if canon_tid in self._tombstoned_tenants:
+                raise ValueError(f"TOMBSTONED_TENANT_REJECTED: tenant_id={tid!r} is permanently excised.")
+            _require(
+                tid not in self._active_tenant_raw and canon_tid not in self._canon_to_raw_tid,
+                f"tenant_id already enrolled: {tid}",
+            )
+            # Stage all per-epoch transforms and exact integer stats BEFORE any mutation (atomic!)
+            staged: List[Tuple[List[int], List[int], int]] = []
+            for ep, pool in zip(self._epochs, self._pools):
+                staged.append(pool._quantize_stats(ep.transform(X_arr), y_arr))
+            self._active_tenant_raw[tid] = (X_arr, y_arr)
+            self._canon_to_raw_tid[canon_tid] = tid
+            for pool, (g_t, xy_t, n_t) in zip(self._pools, staged):
+                pool._apply_quantized(tid, g_t, xy_t, n_t)
+            tid_int = int.from_bytes(hashlib.sha256(tid.encode("utf-8")).digest()[:4], "little")
+            try:
+                return self._emit_witness(TAG_TENANT_ENROLL, tid_int, int(X_arr.shape[0]))
+            except Exception:
+                self._active_tenant_raw.pop(tid, None)
+                self._canon_to_raw_tid.pop(canon_tid, None)
+                for pool in self._pools:
+                    pool.remove_tenant(tid)
+                raise
 
     def excise_revocable_tenant(self, tenant_id: str) -> WitnessFrame:
-        """Bit-exact subtraction of `tenant_id` across every epoch (`DelSHA == 0`, `Hot == Cold`)."""
+        """Sticky idempotent bit-exact subtraction of `tenant_id` across every epoch (`DelSHA == 0`, `Hot == Cold`)."""
         tid = require_utf8_str(tenant_id, "tenant_id", allow_empty=False)
-        _require(tid in self._active_tenant_raw, f"unknown tenant_id: {tid}")
-        X_old, y_old = self._active_tenant_raw.pop(tid)
-        for pool in self._pools:
-            pool.remove_tenant(tid)
-        X_old.fill(0.0)
-        y_old.fill(0)
-        tid_int = int.from_bytes(hashlib.sha256(tid.encode("utf-8")).digest()[:4], "little")
-        return self._emit_witness(TAG_TENANT_EXCISE, tid_int, self.active_epoch_id)
+        canon_tid = _canonical_identity_key(tid)
+        _require(bool(canon_tid), "tenant_id must contain non-whitespace identity characters")
+        with self._lock:
+            self._tombstoned_tenants.add(canon_tid)
+            actual_tid = self._canon_to_raw_tid.pop(canon_tid, None)
+            if actual_tid is not None:
+                X_old, y_old = self._active_tenant_raw.pop(actual_tid)
+                for pool in self._pools:
+                    pool.remove_tenant(actual_tid)
+                X_old.fill(0.0)
+                y_old.fill(0)
+            tid_int = int.from_bytes(hashlib.sha256((actual_tid or tid).encode("utf-8")).digest()[:4], "little")
+            return self._emit_witness(TAG_TENANT_EXCISE, tid_int, self.active_epoch_id)
 
     def predict_scores(self, X: np.ndarray, *, epoch_id: Optional[int] = None) -> np.ndarray:
         """Predict class scores at active epoch (or any read-only prior epoch `epoch_id`)."""
-        eid = self.active_epoch_id if epoch_id is None else require_strict_int(epoch_id, "epoch_id", min_value=0)
-        _require(0 <= eid < len(self._epochs), f"invalid epoch_id: {eid}")
-        Z = self._epochs[eid].transform(X)
-        if Z.ndim == 1:
-            Z = Z[None, :]
-        W = self._pools[eid].solve_weights()
-        return Z @ W
+        with self._lock:
+            eid = self.active_epoch_id if epoch_id is None else require_strict_int(epoch_id, "epoch_id", min_value=0)
+            _require(0 <= eid < len(self._epochs), f"invalid epoch_id: {eid}")
+            Z = self._epochs[eid].transform(X)
+            if Z.ndim == 1:
+                Z = Z[None, :]
+            W = self._pools[eid].solve_weights()
+            return Z @ W
 
     def predict(self, X: np.ndarray, *, epoch_id: Optional[int] = None) -> np.ndarray:
         scores = self.predict_scores(X, epoch_id=epoch_id)
@@ -673,14 +715,15 @@ class ConsentedEpochEvolutionEngine:
 
     def export_lean_witness_trace(self, *, include_spec_digests: bool = True) -> Tuple[str, int, bytes]:
         """Publish Wall-F3 anchor and export canonical trace text for `lean/JubileeExecWitnessVerifier.lean`."""
-        aseq, ach = self._witness.publish_wall_f3_anchor()
-        txt = AnchoredV4ExecWitnessLog.export_lean_trace_text(
-            self._witness.frames,
-            expected_anchor_seq=aseq,
-            expected_anchor_chain=ach,
-            spec_state_digests=self._spec_digests if include_spec_digests else None,
-        )
-        return txt, aseq, ach
+        with self._lock:
+            aseq, ach = self._witness.publish_wall_f3_anchor()
+            txt = AnchoredV4ExecWitnessLog.export_lean_trace_text(
+                self._witness.frames,
+                expected_anchor_seq=aseq,
+                expected_anchor_chain=ach,
+                spec_state_digests=self._spec_digests if include_spec_digests else None,
+            )
+            return txt, aseq, ach
 
 
 @dataclass(frozen=True)
@@ -691,6 +734,16 @@ class CanonicalFactRecord:
     fact_key: str
     payload_utf8: bytes
     label: int
+
+    def __post_init__(self) -> None:
+        tid = require_utf8_str(self.tenant_id, "tenant_id", allow_empty=False)
+        fk = require_utf8_str(self.fact_key, "fact_key", allow_empty=False)
+        if not isinstance(self.payload_utf8, bytes):
+            raise ValueError(f"payload_utf8 must be bytes, got {type(self.payload_utf8).__name__}.")
+        lbl = require_strict_int(self.label, "label", min_value=0)
+        object.__setattr__(self, "tenant_id", tid)
+        object.__setattr__(self, "fact_key", fk)
+        object.__setattr__(self, "label", lbl)
 
     def canonical_digest(self) -> str:
         return hashlib.sha256(
@@ -706,19 +759,29 @@ class TrunkAgnosticMigrationRecompiler:
         self.ridge_lambda = require_finite_float(ridge_lambda, "ridge_lambda", min_value=1e-12)
         self.quant_scale = require_strict_int(quant_scale, "quant_scale", min_value=1, max_value=1 << 20)
         self._live_facts: Dict[str, List[CanonicalFactRecord]] = {}
-        self._tombstones: set[str] = set()
+        self._tombstones: Set[str] = set()
+        self._lock = threading.RLock()
 
     def enroll_fact(self, record: CanonicalFactRecord) -> bool:
-        tid = str(record.tenant_id)
-        if tid in self._tombstones:
-            return False
-        self._live_facts.setdefault(tid, []).append(record)
-        return True
+        if not isinstance(record, CanonicalFactRecord):
+            raise TypeError(f"record must be CanonicalFactRecord, got {type(record).__name__}.")
+        tid = require_utf8_str(record.tenant_id, "tenant_id", allow_empty=False)
+        require_strict_int(record.label, "label", min_value=0, max_value=self.num_classes - 1)
+        canon_tid = _canonical_identity_key(tid)
+        _require(bool(canon_tid), "tenant_id must contain non-whitespace identity characters")
+        with self._lock:
+            if canon_tid in self._tombstones:
+                return False
+            self._live_facts.setdefault(canon_tid, []).append(record)
+            return True
 
     def excise_tenant(self, tenant_id: str) -> bool:
-        tid = str(tenant_id)
-        self._tombstones.add(tid)
-        return self._live_facts.pop(tid, None) is not None
+        tid = require_utf8_str(tenant_id, "tenant_id", allow_empty=False)
+        canon_tid = _canonical_identity_key(tid)
+        _require(bool(canon_tid), "tenant_id must contain non-whitespace identity characters")
+        with self._lock:
+            self._tombstones.add(canon_tid)
+            return self._live_facts.pop(canon_tid, None) is not None
 
     def compile_for_trunk(
         self,
@@ -728,11 +791,19 @@ class TrunkAgnosticMigrationRecompiler:
     ) -> Tuple[np.ndarray, str]:
         """Statelessly recompile surviving canonical facts onto ANY new trunk dimension `target_dim`."""
         d2 = require_strict_int(target_dim, "target_dim", min_value=1)
+        with self._lock:
+            live_snapshot = {k: list(v) for k, v in self._live_facts.items()}
         pool = _ExactIntegerEpochPool(d2, self.num_classes, scale=self.quant_scale, ridge_lambda=self.ridge_lambda)
-        for tid in sorted(self._live_facts.keys()):
-            recs = sorted(self._live_facts[tid], key=lambda r: (r.fact_key, r.canonical_digest()))
-            xs = np.stack([np.asarray(trunk_embedder(r), dtype=np.float64).reshape(d2) for r in recs], axis=0)
-            ys = np.array([int(r.label) for r in recs], dtype=np.int64)
+        for tid in sorted(live_snapshot.keys()):
+            recs = sorted(live_snapshot[tid], key=lambda r: (r.fact_key, r.canonical_digest()))
+            xs = np.stack(
+                [require_finite_array(trunk_embedder(r), "embedding", dtype=np.float64).reshape(d2) for r in recs],
+                axis=0,
+            )
+            ys = np.array(
+                [require_strict_int(r.label, "label", min_value=0, max_value=self.num_classes - 1) for r in recs],
+                dtype=np.int64,
+            )
             pool.add_tenant(tid, xs, ys)
         return pool.solve_weights(), pool.canonical_digest().hex()
 

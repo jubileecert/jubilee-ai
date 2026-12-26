@@ -19,8 +19,10 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+from enum import Enum
 import hashlib
 import struct
+import threading
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 
@@ -30,9 +32,9 @@ def _require(ok: bool, msg: str) -> None:
 
 
 def _require_int(val: object, name: str) -> int:
-    if isinstance(val, bool) or not isinstance(val, int):
-        # Accept NumPy integer scalars cleanly by converting to unbounded Python int (rejecting bools/floats, B01-10!)
-        if type(val).__module__ == "numpy" and hasattr(val, "item"):
+    if isinstance(val, (bool, Enum)) or not isinstance(val, int):
+        # Accept NumPy integer scalars cleanly by converting to unbounded Python int (rejecting bools/enums/floats, B01-10!)
+        if type(val).__module__ == "numpy" and hasattr(val, "item") and not isinstance(val, Enum):
             unboxed = val.item()
             if isinstance(unboxed, int) and not isinstance(unboxed, bool):
                 return unboxed
@@ -98,38 +100,42 @@ class BinaryBoundaryCache:
             self._tree[self.size + i] = leaf
         for idx in range(self.size - 1, 0, -1):
             self._tree[idx] = self._tree[2 * idx].compose(self._tree[2 * idx + 1])
+        self._lock = threading.RLock()
 
     def point_update(self, index: int, summary: BoundarySummary) -> int:
         """Atomically update leaf `index`; returns exact number of cache records rewritten (`height + 1`, B01-08)."""
         idx_i = _require_int(index, "index")
         _require(0 <= idx_i < self.size, "leaf index out of range")
         _require(isinstance(summary, BoundarySummary), "summary must be a BoundarySummary (B01-08)")
-        pos = self.size + idx_i
-        staged: List[Tuple[int, BoundarySummary]] = [(pos, summary)]
-        cur_val = summary
-        p = pos
-        while p > 1:
-            parent = p >> 1
-            if (p & 1) == 0:
-                new_parent = cur_val.compose(self._tree[p + 1])
-            else:
-                new_parent = self._tree[p - 1].compose(cur_val)
-            staged.append((parent, new_parent))
-            cur_val = new_parent
-            p = parent
-        for node_idx, node_val in staged:
-            self._tree[node_idx] = node_val
-        return len(staged)
+        with self._lock:
+            pos = self.size + idx_i
+            staged: List[Tuple[int, BoundarySummary]] = [(pos, summary)]
+            cur_val = summary
+            p = pos
+            while p > 1:
+                parent = p >> 1
+                if (p & 1) == 0:
+                    new_parent = cur_val.compose(self._tree[p + 1])
+                else:
+                    new_parent = self._tree[p - 1].compose(cur_val)
+                staged.append((parent, new_parent))
+                cur_val = new_parent
+                p = parent
+            for node_idx, node_val in staged:
+                self._tree[node_idx] = node_val
+            return len(staged)
 
     def excise_site(self, index: int) -> int:
         """Excise site `index` to identity map in `height + 1` cache rewrites."""
         return self.point_update(index, BoundarySummary(0, 1))
 
     def query_root(self, init_bit: int = 0) -> int:
-        return self._tree[1].apply(init_bit)
+        with self._lock:
+            return self._tree[1].apply(init_bit)
 
     def digest(self) -> str:
-        raw = bytes(node.to_two_bits() for node in self._tree[1:])
+        with self._lock:
+            raw = bytes(node.to_two_bits() for node in self._tree[1:])
         return hashlib.sha256(raw).hexdigest()
 
 
@@ -158,10 +164,13 @@ class DissipativeChipRollback:
     """
 
     def __init__(self, num_vertices: int, edges: Sequence[Tuple[int, Optional[int]]]) -> None:
-        _require(num_vertices >= 1, "num_vertices must be >= 1")
-        self.n = int(num_vertices)
+        nv = _require_int(num_vertices, "num_vertices")
+        _require(nv >= 1, "num_vertices must be >= 1")
+        self.n = nv
         self.out_edges: List[List[Optional[int]]] = [[] for _ in range(self.n)]
-        for u, v in edges:
+        for u_raw, v_raw in edges:
+            u = _require_int(u_raw, "edge_src")
+            v = None if v_raw is None else _require_int(v_raw, "edge_dst")
             _require(0 <= u < self.n, "source out of range")
             _require(v is None or (0 <= v < self.n), "dest out of range")
             self.out_edges[u].append(v)
@@ -175,10 +184,17 @@ class DissipativeChipRollback:
         max_steps: int = 100_000,
     ) -> Tuple[Tuple[int, ...], int]:
         """Run forward chip-firing from `init_odometer` (default 0); returns `(odometer, firings)`."""
+        ms = _require_int(max_steps, "max_steps")
+        _require(ms >= 1, "max_steps must be >= 1")
         _require(len(chips) == self.n, "chips length mismatch")
-        u = [0] * self.n if init_odometer is None else [int(x) for x in init_odometer]
-        _require(len(u) == self.n and all(x >= 0 for x in u), "invalid init_odometer")
-        c = list(int(x) for x in chips)
+        c = [_require_int(x, f"chips[{i}]") for i, x in enumerate(chips)]
+        _require(all(x >= 0 for x in c), "chips must be non-negative")
+        if init_odometer is None:
+            u = [0] * self.n
+        else:
+            _require(len(init_odometer) == self.n, "init_odometer length mismatch")
+            u = [_require_int(x, f"init_odometer[{i}]") for i, x in enumerate(init_odometer)]
+            _require(all(x >= 0 for x in u), "invalid init_odometer")
         for v in range(self.n):
             if u[v] > 0:
                 c[v] -= u[v] * self.deg[v]
@@ -197,7 +213,7 @@ class DissipativeChipRollback:
                     u[v] += 1
                     firings += 1
                     fired = True
-                    _require(firings <= max_steps, "network is not dissipative (exceeded max_steps)")
+                    _require(firings <= ms, "network is not dissipative (exceeded max_steps)")
             if not fired:
                 break
         return tuple(u), firings
@@ -205,7 +221,9 @@ class DissipativeChipRollback:
     def compute_rollback_bound(self, deleted_chips: Sequence[int]) -> Tuple[int, ...]:
         """Compute `B(q) = u(d - 1 + q)` — attained componentwise max rollback over all survivors."""
         _require(len(deleted_chips) == self.n, "deleted_chips length mismatch")
-        inp = [self.deg[v] - 1 + int(deleted_chips[v]) for v in range(self.n)]
+        del_c = [_require_int(x, f"deleted_chips[{v}]") for v, x in enumerate(deleted_chips)]
+        _require(all(x >= 0 for x in del_c), "deleted_chips must be non-negative")
+        inp = [self.deg[v] - 1 + del_c[v] for v in range(self.n)]
         bound_u, _ = self.stabilize(inp)
         return bound_u
 
@@ -216,8 +234,11 @@ class DissipativeChipRollback:
         deleted_chips: Sequence[int],
     ) -> ChipRollbackResult:
         """Jump directly to `(U - B(q))_+` and stabilize forward — zero trace stored!"""
+        _require(len(hot_odometer) == self.n, "hot_odometer length mismatch")
+        hot_u = [_require_int(x, f"hot_odometer[{v}]") for v, x in enumerate(hot_odometer)]
+        _require(all(x >= 0 for x in hot_u), "hot_odometer must be non-negative")
         bound = self.compute_rollback_bound(deleted_chips)
-        start = tuple(max(0, int(hot_odometer[v]) - bound[v]) for v in range(self.n))
+        start = tuple(max(0, hot_u[v] - bound[v]) for v in range(self.n))
         recovered, firings = self.stabilize(survivor_chips, init_odometer=start)
         cold_ref, _ = self.stabilize(survivor_chips)
         return ChipRollbackResult(
@@ -373,6 +394,11 @@ class CausalFork20BRecord:
         _require(0 <= cnt <= 0xFFFFFFFF, "count overflows uint32")
         _require(0 <= reg <= 0xFFFFFFFF, "register_u32 overflows uint32")
         _require(0 <= csum <= 0xFFFFFFFFFFFFFFFF, "code_sum_u64 overflows uint64")
+        if hp == 0:
+            _require(
+                cnt == 0 and gres == 0 and reg == 0 and csum == 0,
+                "corrupt empty CausalFork20BRecord: has_payload=0 requires all payload fields to be 0",
+            )
         object.__setattr__(self, "_has_payload", hp)
         object.__setattr__(self, "_count", cnt)
         object.__setattr__(self, "_raw_residue", gres)
@@ -560,6 +586,7 @@ class Slice8CounterfactualDirectory:
         # Per-key posting lists (sorted ascending by slot index) for O(1) latest-live lookup
         self._postings: Dict[int, List[int]] = {}
         self._live_mask: List[bool] = [False] * self.num_slots
+        self._lock = threading.RLock()
 
     def _unlink_posting(self, slot: int, key: int) -> None:
         pl = self._postings.get(key)
@@ -567,7 +594,7 @@ class Slice8CounterfactualDirectory:
             if slot in pl:
                 pl.remove(slot)
             if not pl:
-                del self._postings[key]
+                self._postings.pop(key, None)
 
     def write(self, slot: int, key: int, value: int, next_key: Optional[int] = None) -> None:
         s_i = _require_int(slot, "slot")
@@ -579,17 +606,18 @@ class Slice8CounterfactualDirectory:
         _require(self.MIN_VALUE_I64 <= v_i <= self.MAX_VALUE_I64, "value outside signed int64 domain (B01-07)")
         if nk_i is not None:
             _require(0 <= nk_i < self.MAX_KEYS, "next_key out of range")
-        # Unlink previous key posting on slot overwrite BEFORE publishing new record (B01-03!)
-        if self._live_mask[s_i] and self._slots[s_i] is not None:
-            old_k = self._slots[s_i][0]  # type: ignore[index]
-            if old_k != k_i:
-                self._unlink_posting(s_i, old_k)
-        self._slots[s_i] = (k_i, v_i, nk_i)
-        self._live_mask[s_i] = True
-        pl = self._postings.setdefault(k_i, [])
-        if s_i not in pl:
-            pl.append(s_i)
-            pl.sort()
+        with self._lock:
+            # Unlink previous key posting on slot overwrite BEFORE publishing new record (B01-03!)
+            if self._live_mask[s_i] and self._slots[s_i] is not None:
+                old_k = self._slots[s_i][0]  # type: ignore[index]
+                if old_k != k_i:
+                    self._unlink_posting(s_i, old_k)
+            self._slots[s_i] = (k_i, v_i, nk_i)
+            self._live_mask[s_i] = True
+            pl = self._postings.setdefault(k_i, [])
+            if s_i not in pl:
+                pl.append(s_i)
+                pl.sort()
 
     def excise_slots(self, slots: Iterable[int]) -> int:
         """Atomically validate batch, excise slots, clear payload/buckets, and repair posting heads (`B01-04/05`)."""
@@ -601,17 +629,18 @@ class Slice8CounterfactualDirectory:
             if si not in seen:
                 seen.add(si)
                 validated.append(si)
-        removed = 0
-        for si in validated:
-            if 0 <= si < self.num_slots and self._live_mask[si]:
-                self._live_mask[si] = False
-                rec = self._slots[si]
-                # Clear removed payload and empty posting bucket from memory (B01-04!)
-                self._slots[si] = None
-                if rec is not None:
-                    self._unlink_posting(si, rec[0])
-                removed += 1
-        return removed
+        with self._lock:
+            removed = 0
+            for si in validated:
+                if 0 <= si < self.num_slots and self._live_mask[si]:
+                    self._live_mask[si] = False
+                    rec = self._slots[si]
+                    # Clear removed payload and empty posting bucket from memory (B01-04!)
+                    self._slots[si] = None
+                    if rec is not None:
+                        self._unlink_posting(si, rec[0])
+                    removed += 1
+            return removed
 
     def walk(self, start_key: int, max_steps: int = 32) -> Slice8WalkResult:
         """Execute a bounded counterfactual pointer walk, distinguishing done / missing / spent (`V4-M47`, `B01-06`)."""
@@ -619,41 +648,42 @@ class Slice8CounterfactualDirectory:
         ms = _require_int(max_steps, "max_steps")
         _require(0 <= sk < self.MAX_KEYS, "start_key out of range")
         _require(1 <= ms <= 32, "max_steps must be in [1, 32]")
-        reads = 0
-        visited: List[int] = []
-        cur: Optional[int] = sk
-        last_val: Optional[int] = None
-        status = "spent"
-        for _ in range(ms):
-            if cur is None:
-                status = "done"
-                break
-            visited.append(cur)
-            # 8-bit separating tag plane probe + directory head + slot record = <= 11 reads/step
-            reads += 9
-            pl = self._postings.get(cur, [])
-            if not pl:
+        with self._lock:
+            reads = 0
+            visited: List[int] = []
+            cur: Optional[int] = sk
+            last_val: Optional[int] = None
+            status = "spent"
+            for _ in range(ms):
+                if cur is None:
+                    status = "done"
+                    break
+                visited.append(cur)
+                # 8-bit separating tag plane probe + directory head + slot record = <= 11 reads/step
+                reads += 9
+                pl = self._postings.get(cur, [])
+                if not pl:
+                    last_val = None
+                    status = "missing"
+                    break
+                latest_slot = pl[-1]
+                reads += 2
+                rec = self._slots[latest_slot]
+                _require(rec is not None and self._live_mask[latest_slot] and rec[0] == cur, "directory invariant broken")
+                last_val = rec[1]  # type: ignore[index]
+                cur = rec[2]       # type: ignore[index]
+                if cur is None:
+                    status = "done"
+                    break
+            if status != "done":
                 last_val = None
-                status = "missing"
-                break
-            latest_slot = pl[-1]
-            reads += 2
-            rec = self._slots[latest_slot]
-            _require(rec is not None and self._live_mask[latest_slot] and rec[0] == cur, "directory invariant broken")
-            last_val = rec[1]  # type: ignore[index]
-            cur = rec[2]       # type: ignore[index]
-            if cur is None:
-                status = "done"
-                break
-        if status != "done":
-            last_val = None
-        return Slice8WalkResult(
-            terminal_value=last_val,
-            visited_keys=tuple(visited),
-            read_transactions=reads,
-            within_640_cap=(reads <= self.READ_DEADLINE),
-            status=status,
-        )
+            return Slice8WalkResult(
+                terminal_value=last_val,
+                visited_keys=tuple(visited),
+                read_transactions=reads,
+                within_640_cap=(reads <= self.READ_DEADLINE),
+                status=status,
+            )
 
     def cold_replay_walk(self, start_key: int, max_steps: int = 32) -> Tuple[Optional[int], Tuple[int, ...]]:
         """Independent cold linear-scan oracle over surviving slots (`M47.hot_eq_cold`, `B01-06`)."""
@@ -661,38 +691,40 @@ class Slice8CounterfactualDirectory:
         ms = _require_int(max_steps, "max_steps")
         _require(0 <= sk < self.MAX_KEYS, "start_key out of range")
         _require(1 <= ms <= 32, "max_steps must be in [1, 32]")
-        visited: List[int] = []
-        cur: Optional[int] = sk
-        last_val: Optional[int] = None
-        done = False
-        for _ in range(ms):
-            if cur is None:
-                done = True
-                break
-            visited.append(cur)
-            found: Optional[Tuple[int, int, Optional[int]]] = None
-            for s in range(self.num_slots - 1, -1, -1):
-                if self._live_mask[s] and self._slots[s] is not None and self._slots[s][0] == cur:  # type: ignore[index]
-                    found = self._slots[s]
+        with self._lock:
+            visited: List[int] = []
+            cur: Optional[int] = sk
+            last_val: Optional[int] = None
+            done = False
+            for _ in range(ms):
+                if cur is None:
+                    done = True
                     break
-            if found is None:
+                visited.append(cur)
+                found: Optional[Tuple[int, int, Optional[int]]] = None
+                for s in range(self.num_slots - 1, -1, -1):
+                    if self._live_mask[s] and self._slots[s] is not None and self._slots[s][0] == cur:  # type: ignore[index]
+                        found = self._slots[s]
+                        break
+                if found is None:
+                    last_val = None
+                    done = False
+                    break
+                last_val = found[1]
+                cur = found[2]
+                if cur is None:
+                    done = True
+                    break
+            if not done:
                 last_val = None
-                done = False
-                break
-            last_val = found[1]
-            cur = found[2]
-            if cur is None:
-                done = True
-                break
-        if not done:
-            last_val = None
-        return last_val, tuple(visited)
+            return last_val, tuple(visited)
 
     def digest(self) -> str:
-        h = hashlib.sha256()
-        for s in range(self.num_slots):
-            if self._live_mask[s] and self._slots[s] is not None:
-                k, v, nk = self._slots[s]  # type: ignore[misc]
-                # Full signed int64 value domain matching write() validation (B01-07!)
-                h.update(struct.pack("<iqqq", s, k, v, -1 if nk is None else nk))
-        return h.hexdigest()
+        with self._lock:
+            h = hashlib.sha256()
+            for s in range(self.num_slots):
+                if self._live_mask[s] and self._slots[s] is not None:
+                    k, v, nk = self._slots[s]  # type: ignore[misc]
+                    # Full signed int64 value domain matching write() validation (B01-07!)
+                    h.update(struct.pack("<iqqq", s, k, v, -1 if nk is None else nk))
+            return h.hexdigest()

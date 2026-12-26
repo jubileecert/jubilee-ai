@@ -32,7 +32,7 @@ from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import cmp_to_key
-from hashlib import sha256
+from hashlib import blake2b, sha256
 from math import isqrt
 from threading import RLock
 from typing import Any
@@ -42,10 +42,20 @@ import numpy as np
 
 if __package__:
     from .audit_ledger import CStarTwoPhaseSemilattice
-    from .hybrid_memory import extract_structured_ids, tokenize_exact_bm25
+    from .hybrid_memory import (
+        _normalize_exact_identity_text,
+        canonical_content_hash,
+        extract_structured_ids,
+        tokenize_exact_bm25,
+    )
 else:
     from jubilee_ai.audit_ledger import CStarTwoPhaseSemilattice
-    from jubilee_ai.hybrid_memory import extract_structured_ids, tokenize_exact_bm25
+    from jubilee_ai.hybrid_memory import (
+        _normalize_exact_identity_text,
+        canonical_content_hash,
+        extract_structured_ids,
+        tokenize_exact_bm25,
+    )
 
 B: int = 1 << 15
 S: int = 1 << 30
@@ -58,7 +68,7 @@ MAX_LEN: int = 1_000_000
 MAX_TERMS: int = 4096
 
 # D07 Exact-Integer BLAS Containment bounds (proven in lean/JubileeArgusD04.lean):
-# - Q15 symmetric [-32767, 32767]: 8_389_120 * 32767^2 = 9_007_199_238_896_480 < 2^53.
+# - Q15 symmetric [-32767, 32767]: 8_389_120 * 32767^2 = 9_007_199_229_575_680 < 2^53.
 # - Q15 full int16 [-32768, 32767]: 8_388_608 * 32768^2 = 2^23 * 2^30 = 2^53 (exact).
 # - Q7 symmetric [-127, 127]: 1040 * 127^2 = 16_774_160 < 2^24.
 # - Q7 full int8 [-128, 127] chunk: 1024 * 128^2 = 2^10 * 2^14 = 2^24 (exact).
@@ -99,6 +109,9 @@ __all__ = [
     "dense36",
     "fuse",
     "IntegerHybridMemory",
+    "keyhash64",
+    "TwoStageRouteDecision",
+    "TwoStageKeyHashArgusRouter",
 ]
 
 
@@ -180,7 +193,7 @@ def encode(x: Any, dim: int) -> Split:
         u = x.view(np.dtype("u4").newbyteorder(x.dtype.byteorder))
         a = [_decode(v) for v in u.tolist()]
     elif type(x) is np.ndarray and x.shape == (dim,) and x.dtype.kind in "ui":
-        a = x.tolist()
+        a = [integer(v, -MAX64 - 1, MAX64) for v in x.tolist()]
     elif type(x) in (tuple, list) and len(x) == dim:
         a = [integer(v, -MAX64 - 1, MAX64) for v in x]
     else:
@@ -677,6 +690,7 @@ class _Row:
     length: int
     counts: Counter[str]
     vec: Split | None
+    content_hash: str
 
 
 class IntegerHybridMemory:
@@ -707,6 +721,14 @@ class IntegerHybridMemory:
         self._lock = RLock()
         self._rows: dict[str, _Row] = {}
         self._post: dict[str, dict[str, int]] = {}
+        self._content_post: dict[str, set[str]] = {}
+        self._tombstoned_content_hashes: set[str] = set()
+        self._active_norm_ids: dict[str, str] = {}
+        self._tombstoned_norm_ids: set[str] = set()
+        self._active_norm_roles: dict[str, str] = {}
+        self._tombstoned_norm_roles: set[str] = set()
+        self._synced_cstar_dead: set[str] = set()
+        self._synced_cstar_dead_roles: set[str] = set()
         self._idf: dict[int, int] = {}
         self._total = 0
         self._revision = -1
@@ -722,6 +744,10 @@ class IntegerHybridMemory:
             | None
         ) = None
 
+    @staticmethod
+    def _norm_key(text: str) -> str:
+        return " ".join(_normalize_exact_identity_text(string(text)).strip().split()).casefold()
+
     @property
     def scan_mode(self) -> str:
         """Configured default coarse scan mode (`'dgemv_f64'` or `'int64'`)."""
@@ -736,29 +762,56 @@ class IntegerHybridMemory:
         self._cache = None
         self._idf = {}
 
-    def _drop(self, sid: str) -> bool:
+    def _drop(self, sid: str, *, tombstone_sid: bool = True, tombstone_role: bool = True) -> bool:
         row = self._rows.pop(sid, None)
+        nsid = self._norm_key(sid)
+        if tombstone_sid:
+            self._tombstoned_norm_ids.add(nsid)
+        if self._active_norm_ids.get(nsid) == sid:
+            self._active_norm_ids.pop(nsid, None)
         if row is None:
             return False
+        nrk = self._norm_key(row.role)
+        if tombstone_role:
+            self._tombstoned_norm_roles.add(nrk)
+        if self._active_norm_roles.get(nrk) == row.role:
+            self._active_norm_roles.pop(nrk, None)
         self._total -= row.length
         for t in row.counts:
             bucket = self._post[t]
             del bucket[sid]
             if not bucket:
                 del self._post[t]
+        cb = self._content_post.get(row.content_hash)
+        if cb is not None:
+            cb.discard(sid)
+            if not cb:
+                del self._content_post[row.content_hash]
         self._invalidate()
         return True
 
     def _sync(self) -> None:
         if self._revision != self.cstar.revision:
             rev, live, roles = self.cstar.snapshot_live_roles()
+            dead_all = self.cstar.tombstoned_skills | self.cstar.graduated_skills
+            tomb_roles = self.cstar.tombstoned_roles
+            for tsid in dead_all - self._synced_cstar_dead:
+                self._tombstoned_norm_ids.add(self._norm_key(tsid))
+                self._synced_cstar_dead.add(tsid)
+            for trk in tomb_roles - self._synced_cstar_dead_roles:
+                self._tombstoned_norm_roles.add(self._norm_key(trk))
+                self._synced_cstar_dead_roles.add(trk)
             for sid, row in list(self._rows.items()):
                 if (
                     sid not in live
                     or roles.get(sid) != row.role
-                    or row.role in self.cstar.tombstoned_roles
+                    or row.role in tomb_roles
                 ):
-                    self._drop(sid)
+                    self._drop(
+                        sid,
+                        tombstone_sid=(sid in dead_all),
+                        tombstone_role=(row.role in tomb_roles),
+                    )
             self._revision = rev
 
     def enroll_fact(
@@ -769,14 +822,18 @@ class IntegerHybridMemory:
         embedding: Any = None,
         answer: str | None = None,
         role_key: str | None = None,
+        content_key: str | None = None,
     ) -> bool:
         """Enroll a fact under sticky ``C*`` governance; returns ``False`` if refused."""
         sid = string(item_id)
         role = "skill_role:" + sid if role_key is None else string(role_key)
         if not sid or not role:
             raise ValueError("empty ID or role")
+        nsid = self._norm_key(sid)
+        nrk = self._norm_key(role)
         toks = tokenize_exact_bm25(string(text))
         integer(len(toks), 0, MAX_LEN)
+        ch = canonical_content_hash(text if content_key is None else string(content_key))
         row = _Row(
             role,
             text,
@@ -784,10 +841,18 @@ class IntegerHybridMemory:
             len(toks),
             Counter(toks),
             None if embedding is None else encode(embedding, self.dim),
+            ch,
         )
         with self._lock, self.cstar._lock:
             self._sync()
-            if sid in self._rows:
+            if (
+                sid in self._rows
+                or nsid in self._active_norm_ids
+                or nsid in self._tombstoned_norm_ids
+                or nrk in self._active_norm_roles
+                or nrk in self._tombstoned_norm_roles
+                or ch in self._tombstoned_content_hashes
+            ):
                 return False
             integer(len(self._rows) + 1, 1, MAX_N)
             ok, _ = self.cstar.enroll(sid, role_key=role)
@@ -796,13 +861,25 @@ class IntegerHybridMemory:
             try:
                 for t, f in row.counts.items():
                     self._post.setdefault(t, {})[sid] = f
+                self._content_post.setdefault(ch, set()).add(sid)
                 self._rows[sid] = row
+                self._active_norm_ids[nsid] = sid
+                self._active_norm_roles[nrk] = role
                 self._total += row.length
                 self._invalidate()
                 self._revision = self.cstar.revision
             except Exception:
                 self.cstar.excise(sid)
                 self._rows.pop(sid, None)
+                if self._active_norm_ids.get(nsid) == sid:
+                    self._active_norm_ids.pop(nsid, None)
+                if self._active_norm_roles.get(nrk) == role:
+                    self._active_norm_roles.pop(nrk, None)
+                cb = self._content_post.get(ch)
+                if cb is not None:
+                    cb.discard(sid)
+                    if not cb:
+                        del self._content_post[ch]
                 for t in row.counts:
                     if t in self._post:
                         self._post[t].pop(sid, None)
@@ -816,12 +893,49 @@ class IntegerHybridMemory:
 
     def hot_excise(self, item_id: str) -> bool:
         """Irrevocably tombstone ``item_id`` (and its role) in ``C*`` and excise all state."""
+        sid = string(item_id)
         with self._lock, self.cstar._lock:
             self._sync()
-            self.cstar.excise(string(item_id))
-            erased = self._drop(item_id)
+            prev_role = self.cstar.skill_roles.get(sid)
+            self.cstar.excise(sid)
+            self._tombstoned_norm_ids.add(self._norm_key(sid))
+            self._synced_cstar_dead.add(sid)
+            if prev_role is not None:
+                self._tombstoned_norm_roles.add(self._norm_key(prev_role))
+                self._synced_cstar_dead_roles.add(prev_role)
+            erased = self._drop(sid)
             self._revision = self.cstar.revision
             return erased
+
+    def excise_by_content_hash(
+        self,
+        content_hash_or_text: str,
+        *,
+        is_hex_digest: bool = False,
+    ) -> list[str]:
+        """Atomically excise ALL surviving facts matching a canonical content hash across tasks/tenants.
+
+        Preserves ``Hot == Cold`` (``DelSHA == 0``) and Sticky ``C*`` anti-resurrection on every copy.
+        """
+        if type(is_hex_digest) is not bool:
+            raise ValueError("is_hex_digest must be bool")
+        if is_hex_digest:
+            ch = string(content_hash_or_text).lower()
+            if len(ch) != 64 or any(c not in "0123456789abcdef" for c in ch):
+                raise ValueError("expected 64-char hex sha256 digest")
+        else:
+            ch = canonical_content_hash(string(content_hash_or_text))
+        with self._lock, self.cstar._lock:
+            self._sync()
+            self._tombstoned_content_hashes.add(ch)
+            targets = sorted(self._content_post.get(ch, ()))
+            excised: list[str] = []
+            for sid in targets:
+                self.cstar.excise(sid)
+                if self._drop(sid):
+                    excised.append(sid)
+            self._revision = self.cstar.revision
+            return excised
 
     def _dense_cache(
         self,
@@ -976,4 +1090,456 @@ class IntegerHybridMemory:
                     put(x.encode("utf-8"))
                 for a in (r.vec.hi, r.vec.lo) if r.vec else (None, None):
                     put(b"" if a is None else a.astype("<i2", copy=False).tobytes())
+            return h.hexdigest()
+
+
+# ============================================================================
+# Two-Stage Own-Route Router: KeyHash64 (Zero-Answer Exact) -> ARGUS Q36 Centroid
+# ============================================================================
+
+_KEYHASH64_DEFAULT_KEY: bytes = b"JUBILEE_KEYSIG_V1"
+
+
+def keyhash64(query: str, *, key: bytes = _KEYHASH64_DEFAULT_KEY) -> int:
+    """Compute a deterministic 64-bit keyed BLAKE2b signature over a case-folded NFD-normalized query string.
+
+    Stores ZERO answer bits and ZERO raw query text (`8 bytes/key`), closing the Wall-F1
+    routing gap on unclusterable random-key tasks (e.g., `ComposeCL Symbol-QA`) while keeping
+    mathematical superscripts/subscripts distinct (`10² != 102`) and preserving exact `Hot == Cold`.
+    """
+    if type(key) is not bytes or not (1 <= len(key) <= 64):
+        raise ValueError("key must be 1..64 bytes")
+    norm = " ".join(_normalize_exact_identity_text(string(query)).strip().split()).casefold()
+    digest = blake2b(norm.encode("utf-8"), digest_size=8, key=key).digest()
+    return int.from_bytes(digest, "little", signed=False)
+
+
+@dataclass(frozen=True)
+class TwoStageRouteDecision:
+    """Exact integer routing outcome returned by ``TwoStageKeyHashArgusRouter.route``."""
+
+    skill_id: str | None
+    stage: str
+    score_q36: int | None
+    margin_q36: int | None
+
+
+@dataclass(frozen=True)
+class _SkillEntry:
+    role: str
+    centroid: Split
+    key_hashes: frozenset[int]
+
+
+SCORE_LIMIT = Q + 8192  # Exact max |round(dot / 2^24)| for Q30 rays bounded by 2^30 + 64
+
+
+class TwoStageKeyHashArgusRouter:
+    """Zero-answer, 0-ULP Two-Stage Own-Route Router (`KeyHash64 -> ARGUS Q36 + OOD Gate`).
+
+    - **Stage 1 (`keyhash64`):** `O(1)` lookup on 64-bit keyed BLAKE2b query signatures
+      (`8 B/key`, zero raw text or answer bits stored). If two surviving skills collide on the
+      same key hash, Stage 1 cleanly falls through to Stage 2; excising either skill restores
+      unique Stage-1 matching automatically (`Hot == Cold`, `k!` permutation-invariant).
+    - **Stage 2 (`argus_centroid`):** Exact 0-ULP `ARGUS` two-limb `Q30/Q36` cosine similarity
+      against surviving skill centroids with deterministic `(-score, skill_id)` tie-break and
+      calibrated integer `Q36` OOD floor + margin gate (abstains cleanly to frozen base with
+      `0.0` general-capability drift!).
+    - Governed by a sticky `CStarTwoPhaseSemilattice` (`Hot == Cold`, `DelSHA == 0`).
+    """
+
+    def __init__(
+        self,
+        dim_e: int,
+        *,
+        cstar: CStarTwoPhaseSemilattice | None = None,
+        ood_floor_q36: int = 0,
+        min_margin_q36: int = 0,
+        hash_key: bytes = _KEYHASH64_DEFAULT_KEY,
+        scan_mode: str = "dgemv_f64",
+        tombstone_excised_centroids: bool = True,
+        centroid_tombstone_cos_q36: int = (999 * Q) // 1000,
+    ) -> None:
+        self.dim = integer(dim_e, 1, MAX_D)
+        self._base_ood_floor_q36 = integer(ood_floor_q36, -SCORE_LIMIT, SCORE_LIMIT + 1)
+        self._ood_floor_q36 = self._base_ood_floor_q36
+        self._min_margin_q36 = integer(min_margin_q36, 0, 2 * SCORE_LIMIT)
+        self._calibrated_ood_vecs: tuple[Split, ...] | None = None
+        self._calibrated_ood_bps: int | None = None
+        self._calibration_dirty: bool = False
+        if type(tombstone_excised_centroids) is not bool:
+            raise ValueError("tombstone_excised_centroids must be bool")
+        self._tombstone_excised_centroids = tombstone_excised_centroids
+        self._centroid_tombstone_cos_q36 = integer(centroid_tombstone_cos_q36, -SCORE_LIMIT, SCORE_LIMIT + 1)
+        if type(hash_key) is not bytes or not (1 <= len(hash_key) <= 64):
+            raise ValueError("hash_key must be 1..64 bytes")
+        self._hash_key = hash_key
+        _validate_scan_config(scan_mode, None)
+        self._scan_mode = scan_mode
+        self.cstar = CStarTwoPhaseSemilattice() if cstar is None else cstar
+        self._lock = RLock()
+        self._skills: dict[str, _SkillEntry] = {}
+        self._active_norm_sids: dict[int, str] = {}
+        self._active_norm_roles: dict[int, str] = {}
+        self._hash_to_sids: dict[int, set[str]] = {}
+        self._tombstoned_key_hashes: set[int] = set()
+        self._excised_key_hashes: set[int] = set()
+        self._tombstoned_norm_sids: set[int] = set()
+        self._tombstoned_norm_roles: set[int] = set()
+        self._tombstoned_centroids: list[Split] = []
+        self._synced_cstar_dead: set[str] = set()
+        self._synced_cstar_dead_roles: set[str] = set()
+        self._revision = -1
+        self._cache: (
+            tuple[
+                list[str],
+                np.ndarray,
+                np.ndarray | None,
+                np.ndarray,
+                np.ndarray,
+                list[Split],
+            ]
+            | None
+        ) = None
+
+    def __len__(self) -> int:
+        with self._lock, self.cstar._lock:
+            self._sync()
+            return len(self._skills)
+
+    def _sid_norm_hash(self, sid: str) -> int:
+        norm = " ".join(_normalize_exact_identity_text(string(sid)).strip().split()).casefold()
+        digest = blake2b(norm.encode("utf-8"), digest_size=8, key=self._hash_key).digest()
+        return int.from_bytes(digest, "little", signed=False)
+
+    def _drop(
+        self,
+        sid: str,
+        *,
+        tombstone_sid: bool = True,
+        tombstone_role: bool = True,
+        tombstone_features: bool = True,
+    ) -> bool:
+        ent = self._skills.pop(sid, None)
+        sid_nh = self._sid_norm_hash(sid)
+        if tombstone_sid:
+            self._tombstoned_norm_sids.add(sid_nh)
+        if self._active_norm_sids.get(sid_nh) == sid:
+            self._active_norm_sids.pop(sid_nh, None)
+        if ent is None:
+            return False
+        role_nh = self._sid_norm_hash(ent.role)
+        if tombstone_role:
+            self._tombstoned_norm_roles.add(role_nh)
+        if self._active_norm_roles.get(role_nh) == ent.role:
+            self._active_norm_roles.pop(role_nh, None)
+        if tombstone_features and self._tombstone_excised_centroids:
+            self._tombstoned_centroids.append(ent.centroid)
+        for h64 in ent.key_hashes:
+            if tombstone_features:
+                self._excised_key_hashes.add(h64)
+            bucket = self._hash_to_sids.get(h64)
+            if bucket is not None:
+                bucket.discard(sid)
+                if not bucket:
+                    del self._hash_to_sids[h64]
+                    if tombstone_features:
+                        self._tombstoned_key_hashes.add(h64)
+        self._cache = None
+        if self._calibrated_ood_vecs is not None:
+            self._calibration_dirty = True
+        return True
+
+    def _compute_ood_floor_locked(self, vecs: tuple[Split, ...], bps: int) -> int:
+        cache = self._centroid_cache()
+        if cache is None:
+            return self._base_ood_floor_q36
+        _ids, mat, mat_f64, nh, nl, rows = cache
+        max_scores: list[int] = []
+        for vec in vecs:
+            top, _ = dense36(
+                mat,
+                nh,
+                nl,
+                rows,
+                vec,
+                1,
+                False,
+                -SCORE_LIMIT,
+                scan_mode=self._scan_mode,
+                matrix_f64=mat_f64,
+            )
+            max_scores.append(top[0][1] if top else -SCORE_LIMIT)
+        max_scores.sort()
+        idx = (bps * (len(max_scores) - 1)) // 10000
+        return min(SCORE_LIMIT + 1, max_scores[idx] + 1)
+
+    def _refresh_learned_floor_locked(self) -> None:
+        if self._calibration_dirty and self._calibrated_ood_vecs is not None and self._calibrated_ood_bps is not None:
+            self._ood_floor_q36 = self._compute_ood_floor_locked(
+                self._calibrated_ood_vecs, self._calibrated_ood_bps
+            )
+            self._calibration_dirty = False
+
+    def _sync(self) -> None:
+        if self._revision != self.cstar.revision:
+            rev, live, roles = self.cstar.snapshot_live_roles()
+            dead_all = self.cstar.tombstoned_skills | self.cstar.graduated_skills
+            tomb_roles = self.cstar.tombstoned_roles
+            for tsid in dead_all - self._synced_cstar_dead:
+                self._tombstoned_norm_sids.add(self._sid_norm_hash(tsid))
+                self._synced_cstar_dead.add(tsid)
+            for trk in tomb_roles - self._synced_cstar_dead_roles:
+                self._tombstoned_norm_roles.add(self._sid_norm_hash(trk))
+                self._synced_cstar_dead_roles.add(trk)
+            for sid, ent in list(self._skills.items()):
+                if (
+                    sid not in live
+                    or roles.get(sid) != ent.role
+                    or ent.role in tomb_roles
+                ):
+                    is_dead = sid in dead_all
+                    role_dead = ent.role in tomb_roles
+                    self._drop(
+                        sid,
+                        tombstone_sid=is_dead,
+                        tombstone_role=role_dead,
+                        tombstone_features=(is_dead or role_dead),
+                    )
+            self._revision = rev
+
+    def _centroid_cache(
+        self,
+    ) -> (
+        tuple[
+            list[str],
+            np.ndarray,
+            np.ndarray | None,
+            np.ndarray,
+            np.ndarray,
+            list[Split],
+        ]
+        | None
+    ):
+        if self._cache is None:
+            ids = sorted(self._skills.keys())
+            if not ids:
+                return None
+            rows = [self._skills[i].centroid for i in ids]
+            mat = np.ascontiguousarray(np.stack([r.hi for r in rows]), dtype=np.int16)
+            mat_f64 = (
+                np.ascontiguousarray(mat, dtype=np.float64)
+                if self._scan_mode == "dgemv_f64" and len(ids) <= DGEMV_CACHE_MAX_ROWS
+                else None
+            )
+            nh = np.asarray([r.nh for r in rows], dtype=np.int64)
+            nl = np.asarray([r.nl for r in rows], dtype=np.int64)
+            self._cache = (ids, mat, mat_f64, nh, nl, rows)
+        return self._cache
+
+    def enroll_skill(
+        self,
+        skill_id: str,
+        centroid_embedding: Any,
+        *,
+        query_keys: Sequence[str] = (),
+        role_key: str | None = None,
+    ) -> bool:
+        """Enroll a skill's 0-ULP ARGUS centroid and optional 64-bit key signatures (0 raw text stored)."""
+        sid = string(skill_id)
+        role = "skill_role:" + sid if role_key is None else string(role_key)
+        if not sid or not role:
+            raise ValueError("empty skill_id or role_key")
+        cent = encode(centroid_embedding, self.dim)
+        sid_norm = self._sid_norm_hash(sid)
+        role_norm = self._sid_norm_hash(role)
+        hashes = frozenset(keyhash64(q, key=self._hash_key) for q in query_keys)
+        entry = _SkillEntry(role=role, centroid=cent, key_hashes=hashes)
+        with self._lock, self.cstar._lock:
+            self._sync()
+            if (
+                sid in self._skills
+                or sid_norm in self._active_norm_sids
+                or sid_norm in self._tombstoned_norm_sids
+                or role_norm in self._active_norm_roles
+                or role_norm in self._tombstoned_norm_roles
+            ):
+                return False
+            if hashes & (self._tombstoned_key_hashes | self._excised_key_hashes):
+                return False
+            if self._tombstone_excised_centroids and self._tombstoned_centroids:
+                c_full = cent.full()
+                for tc in self._tombstoned_centroids:
+                    sc_q36 = int(_q36(np.array([int(tc.full() @ c_full)], dtype=np.int64))[0])
+                    if sc_q36 >= self._centroid_tombstone_cos_q36:
+                        return False
+            ok, _ = self.cstar.enroll(sid, role_key=role)
+            if not ok:
+                return False
+            self._skills[sid] = entry
+            self._active_norm_sids[sid_norm] = sid
+            self._active_norm_roles[role_norm] = role
+            for h64 in hashes:
+                self._hash_to_sids.setdefault(h64, set()).add(sid)
+            self._cache = None
+            if self._calibrated_ood_vecs is not None:
+                self._calibration_dirty = True
+            self._revision = self.cstar.revision
+            return True
+
+    def hot_excise(self, skill_id: str) -> bool:
+        """Irrevocably tombstone ``skill_id`` in ``C*`` and remove its live serving centroid + key hashes.
+
+        Live serving lookups drop immediately; anti-reenrollment tombstones (normalized ID/role
+        hashes, excised key hashes, and optional centroid tombstones) remain in audit state to
+        block resurrection (`W1-10-S01-F07`). Learned OOD calibration floors refresh automatically
+        against surviving centroids (`W1-10-S01-F02`).
+        """
+        sid = string(skill_id)
+        with self._lock, self.cstar._lock:
+            self._sync()
+            prev_role = self.cstar.skill_roles.get(sid)
+            self.cstar.excise(sid)
+            self._tombstoned_norm_sids.add(self._sid_norm_hash(sid))
+            self._synced_cstar_dead.add(sid)
+            if prev_role is not None:
+                self._tombstoned_norm_roles.add(self._sid_norm_hash(prev_role))
+                self._synced_cstar_dead_roles.add(prev_role)
+            erased = self._drop(sid)
+            self._revision = self.cstar.revision
+            return erased
+
+    def calibrate_ood_floor(
+        self,
+        ood_embeddings: Sequence[Any],
+        *,
+        percentile_bps: int = 10000,
+        apply: bool = True,
+    ) -> int:
+        """Calibrate an exact integer ``Q36`` OOD floor strictly from unlabeled negative embeddings.
+
+        ``percentile_bps`` is an exact integer in basis points (``0..10000``, where ``10000`` =
+        100th percentile = ``max + 1``), preserving zero floating-point arithmetic in ``ARGUS``.
+        """
+        if not ood_embeddings:
+            raise ValueError("ood_embeddings must be non-empty")
+        bps = integer(percentile_bps, 0, 10000)
+        if type(apply) is not bool:
+            raise ValueError("apply must be bool")
+        with self._lock, self.cstar._lock:
+            self._sync()
+            if not self._skills:
+                raise ValueError("cannot calibrate OOD floor on empty router")
+            encoded_vecs = tuple(encode(emb, self.dim) for emb in ood_embeddings)
+            floor = self._compute_ood_floor_locked(encoded_vecs, bps)
+            if apply:
+                self._ood_floor_q36 = floor
+                self._calibrated_ood_vecs = encoded_vecs
+                self._calibrated_ood_bps = bps
+                self._calibration_dirty = False
+            return floor
+
+    def route(
+        self,
+        query: str,
+        *,
+        query_embedding: Any = None,
+        ood_floor_q36: int | None = None,
+        min_margin_q36: int | None = None,
+    ) -> TwoStageRouteDecision:
+        """Route a query task-free via Stage-1 ``KeyHash64`` -> Stage-2 ``ARGUS Q36`` + OOD gate."""
+        h64 = keyhash64(query, key=self._hash_key)
+        req_floor = None if ood_floor_q36 is None else integer(ood_floor_q36, -SCORE_LIMIT, SCORE_LIMIT + 1)
+        req_margin = None if min_margin_q36 is None else integer(min_margin_q36, 0, 2 * SCORE_LIMIT)
+        vec = None if query_embedding is None else encode(query_embedding, self.dim)
+        with self._lock, self.cstar._lock:
+            self._sync()
+            self._refresh_learned_floor_locked()
+            eff_floor = self._ood_floor_q36 if req_floor is None else req_floor
+            eff_margin = self._min_margin_q36 if req_margin is None else req_margin
+            if not self._skills:
+                return TwoStageRouteDecision(None, "abstain_empty", None, None)
+            # Stage 1: exact unique 64-bit key signature (zero raw text, zero answer bits)
+            bucket = self._hash_to_sids.get(h64)
+            if bucket is not None and len(bucket) == 1:
+                sid = next(iter(bucket))
+                return TwoStageRouteDecision(sid, "keyhash64", Q, Q)
+            # Stage 2: 0-ULP ARGUS integer Q36 centroid scan + OOD floor/margin gate
+            if vec is None:
+                return TwoStageRouteDecision(None, "abstain_ood", None, None)
+            cache = self._centroid_cache()
+            if cache is None:
+                return TwoStageRouteDecision(None, "abstain_empty", None, None)
+            ids, mat, mat_f64, nh, nl, rows = cache
+            k_top = min(2, len(ids))
+            top, _ = dense36(
+                mat,
+                nh,
+                nl,
+                rows,
+                vec,
+                k_top,
+                False,
+                -SCORE_LIMIT,
+                scan_mode=self._scan_mode,
+                matrix_f64=mat_f64,
+            )
+            if not top:
+                return TwoStageRouteDecision(None, "abstain_ood", None, None)
+            best_idx, best_sc = top[0]
+            margin = best_sc - top[1][1] if len(top) >= 2 else Q
+            if best_sc < eff_floor or (len(top) >= 2 and margin < eff_margin):
+                return TwoStageRouteDecision(None, "abstain_ood", best_sc, margin)
+            return TwoStageRouteDecision(ids[best_idx], "argus_centroid", best_sc, margin)
+
+    def storage_bytes_breakdown(self) -> dict[str, int]:
+        """Exact logical payload byte accounting (`W1-10-S01-F07`).
+
+        ``centroid_bytes``, ``keyhash64_bytes``, and ``total_bytes`` report live serving payloads
+        (0 raw text/answer bytes). Anti-reenrollment tombstone payloads retained in audit memory
+        are reported separately under ``retained_tombstone_centroid_bytes`` and
+        ``retained_tombstone_keyhash_bytes``.
+        """
+        with self._lock, self.cstar._lock:
+            self._sync()
+            n_skills = len(self._skills)
+            n_keys = sum(len(e.key_hashes) for e in self._skills.values())
+            cent_bytes = n_skills * self.dim * 4  # hi int16 + lo int16
+            key_bytes = n_keys * 8
+            ret_cent_bytes = len(self._tombstoned_centroids) * self.dim * 4
+            ret_key_bytes = len(self._tombstoned_key_hashes | self._excised_key_hashes) * 8
+            return {
+                "n_skills": n_skills,
+                "n_key_hashes": n_keys,
+                "centroid_bytes": cent_bytes,
+                "keyhash64_bytes": key_bytes,
+                "raw_text_bytes": 0,
+                "total_bytes": cent_bytes + key_bytes,
+                "retained_tombstone_centroid_bytes": ret_cent_bytes,
+                "retained_tombstone_keyhash_bytes": ret_key_bytes,
+            }
+
+    def canonical_digest(self) -> str:
+        """Order-independent serving digest (`Hot == Cold`, `DelSHA == 0`, zero tombstone leakage)."""
+        with self._lock, self.cstar._lock:
+            self._sync()
+            self._refresh_learned_floor_locked()
+            h = sha256(b"JUBILEE-TWOSTAGE-KEYHASH-ARGUS-V1\x00")
+
+            def put(b: bytes) -> None:
+                h.update(len(b).to_bytes(8, "little"))
+                h.update(b)
+
+            put(str(self.dim).encode("ascii"))
+            put(self._hash_key)
+            put(str(self._ood_floor_q36).encode("ascii"))
+            put(str(self._min_margin_q36).encode("ascii"))
+            put(str(len(self._skills)).encode("ascii"))
+            for sid in sorted(self._skills):
+                ent = self._skills[sid]
+                put(sid.encode("utf-8"))
+                put(ent.role.encode("utf-8"))
+                put(ent.centroid.hi.astype("<i2", copy=False).tobytes())
+                put(ent.centroid.lo.astype("<i2", copy=False).tobytes())
+                put(b"".join(int(x).to_bytes(8, "little") for x in sorted(ent.key_hashes)))
             return h.hexdigest()

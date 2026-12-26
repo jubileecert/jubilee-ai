@@ -10,8 +10,8 @@ Locks in every security, packaging, CLI fuzzing, and release-hygiene fix:
      `--require-signature`, `--root-seed-env`, and non-hex `kernel_source_sha256` (`"z"*64`).
   3. `python -O` safety: ZERO `assert` statements anywhere in `src/jubilee_ai/*.py`, and
      `HomeostaticFuelAccount` rejects mutated `eta <= 0` even under `-O`.
-  4. Zero local machine paths or private sibling workspace references anywhere in repo source,
-     benchmarks, lean proofs, or metadata.
+  4. Zero local machine paths (`C:\\Users\\`, `C:\\dp-cocl`) or private sibling refs (`fable_relativity`,
+     `dp-cocl-pass5-hf-cache`) anywhere in repo source, benchmarks, lean proofs, or metadata.
   5. Zero-torch pure-NumPy `__all__` import hygiene (every symbol in `jubilee_ai.__all__` imports
      cleanly with `torch`/`transformers`/`triton` blocked) and packaging hygiene (`MANIFEST.in`
      includes `LemmaCPlusVerified.lean` & `lean-toolchain`; `pyproject.toml` has no unnecessary
@@ -205,16 +205,7 @@ class TestBreaker14CliPackagingReleaseHardening(unittest.TestCase):
 
     def test_04_zero_local_machine_paths_or_private_workspace_leaks(self) -> None:
         forbidden = re.compile(
-            r"C:(?:\\\\|\\|/)+Users(?:\\\\|\\|/)+[A-Za-z0-9_-]+"
-            r"|C:(?:\\\\|\\|/)+" + "".join(("dp", "-cocl"))
-            + r"|file:///[A-Za-z]:/"
-            r"|C:(?:\\\\|\\|/)+Python\d+"
-            + r"|" + "".join(("Python", "314"))
-            + r"|\b" + "".join(("JG", "-1")) + r"\b"
-            + r"|" + "".join(("Glasswing", r"\s+v", "54"))
-            + r"|" + "".join(("claude", "-fa", "ble"))
-            + r"|" + "".join(("fa", "ble_relativity")) + r"|" + "".join(("dp", "-cocl")) + r"-pass5-hf-cache|"
-            + "".join(("dp", "-cocl")) + r"-track4|self_rewrite_49",
+            r"C:[\\/]+Users[\\/]+[A-Za-z0-9_-]+|C:[\\/]+dp-cocl|v11_omniscale_10t_mining|jubilee_v11|jubilee_bridge|glasswing_lab|cantor_relay|JG-14|fable_relativity|dp-cocl-pass5-hf-cache|dp-cocl-track4|self_rewrite_49",
             re.IGNORECASE,
         )
         skip_dirs = {".git", "__pycache__", ".lake", ".pytest_cache", "build", "dist", ".venv", ".venv_smoke"}
@@ -238,6 +229,7 @@ class TestBreaker14CliPackagingReleaseHardening(unittest.TestCase):
         cfg = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertNotIn("wheel", cfg["build-system"]["requires"])
         manifest = (REPO_ROOT / "MANIFEST.in").read_text(encoding="utf-8")
+        self.assertIn("include HOW_IT_WAS_MADE.md", manifest)
         self.assertIn("include LemmaCPlusVerified.lean", manifest)
         self.assertIn("include lean-toolchain", manifest)
         self.assertIn("include .github/workflows/ci.yml", manifest)

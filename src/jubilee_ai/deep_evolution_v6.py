@@ -12,11 +12,21 @@ Pure-NumPy, zero-assert (`python -O -B` safe) runtime corresponding to:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from fractions import Fraction
 import hashlib
 import math
+import struct
+import threading
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
+
+from ._guards import (
+    canonical_signed_zero,
+    require_finite_float,
+    require_strict_int,
+    require_utf8_str,
+)
 
 
 def _require(cond: bool, msg: str) -> None:
@@ -182,20 +192,37 @@ class StatelessQuorumEpochGovernor:
         alpha_order: float = 2.0,
         noise_sigma: float = 10.0,
     ) -> None:
-        _require(int(threshold) >= 1, "threshold must be >= 1.")
-        _require(int(clip_cap) >= 1, "clip_cap must be >= 1.")
-        _require(math.isfinite(rdp_cap) and rdp_cap > 0.0, "rdp_cap must be finite and > 0.")
-        _require(math.isfinite(alpha_order) and alpha_order > 1.0, "alpha_order must be > 1.")
-        _require(math.isfinite(noise_sigma) and noise_sigma > 0.0, "noise_sigma must be > 0.")
-        self.threshold = int(threshold)
-        self.clip_cap = int(clip_cap)
-        self.rdp_cap = float(rdp_cap)
-        self.alpha_order = float(alpha_order)
-        self.noise_sigma = float(noise_sigma)
+        self.threshold = require_strict_int(threshold, "threshold", min_value=1)
+        self.clip_cap = require_strict_int(clip_cap, "clip_cap", min_value=1)
+        self.rdp_cap = require_finite_float(rdp_cap, "rdp_cap", min_value=0.0)
+        _require(self.rdp_cap > 0.0, "rdp_cap must be finite and > 0.")
+        self.alpha_order = require_finite_float(alpha_order, "alpha_order", min_value=1.0)
+        _require(self.alpha_order > 1.0, "alpha_order must be > 1.")
+        self.noise_sigma = require_finite_float(noise_sigma, "noise_sigma", min_value=0.0)
+        _require(self.noise_sigma > 0.0, "noise_sigma must be > 0.")
+        self._lock = threading.RLock()
+        self._rdp_cap_exact = Fraction.from_float(self.rdp_cap)
+        self._rdp_spent_exact = Fraction(0)
+        alpha_q = Fraction.from_float(self.alpha_order)
+        sigma_q = Fraction.from_float(self.noise_sigma)
+        # Exact rational per-query RDP avoids float64 sigma**2 overflow & 1e-18 addition stall (`W2-02-S06-F09`)
+        self._per_query_rdp_exact = alpha_q * Fraction(self.clip_cap * self.clip_cap, 2) / (sigma_q * sigma_q)
         self._live: Dict[str, int] = {}
         self._tombstones: set[str] = set()
-        self.rdp_spent: float = 0.0
+        self._rdp_spent: float = 0.0
         self._rdp_release_counter: int = 0
+
+    @property
+    def rdp_spent(self) -> float:
+        with self._lock:
+            return float(self._rdp_spent)
+
+    @rdp_spent.setter
+    def rdp_spent(self, value: float) -> None:
+        v = require_finite_float(value, "rdp_spent", min_value=0.0)
+        with self._lock:
+            self._rdp_spent_exact = Fraction.from_float(v)
+            self._rdp_spent = float(v)
 
     @property
     def minimal_quorum_size(self) -> int:
@@ -203,27 +230,45 @@ class StatelessQuorumEpochGovernor:
 
     @property
     def per_query_rdp_cost(self) -> float:
-        return float(self.alpha_order * (self.clip_cap ** 2) / (2.0 * (self.noise_sigma ** 2)))
+        return float(self._per_query_rdp_exact)
+
+    @property
+    def per_query_rdp_cost_exact(self) -> Fraction:
+        return self._per_query_rdp_exact
 
     def enroll_deposit(self, tenant_id: str, raw_deposit: int) -> bool:
-        tid = str(tenant_id)
-        if tid in self._tombstones or tid in self._live:
-            return False
-        clipped = max(0, min(self.clip_cap, int(raw_deposit)))
-        self._live[tid] = clipped
-        return True
+        tid = require_utf8_str(tenant_id, "tenant_id")
+        dep = require_strict_int(raw_deposit, "raw_deposit")
+        with self._lock:
+            if tid in self._tombstones or tid in self._live:
+                return False
+            clipped = max(0, min(self.clip_cap, dep))
+            self._live[tid] = clipped
+            return True
 
     def excise_tenant(self, tenant_id: str) -> bool:
-        tid = str(tenant_id)
-        self._tombstones.add(tid)
-        return self._live.pop(tid, None) is not None
+        tid = require_utf8_str(tenant_id, "tenant_id")
+        with self._lock:
+            self._tombstones.add(tid)
+            return self._live.pop(tid, None) is not None
 
     def canonical_live_digest(self) -> str:
-        """Exact `k!` order-invariant SHA-256 digest of the live clipped deposit multiset."""
+        """Exact `k!` order-invariant length-framed SHA-256 digest of the live clipped deposit multiset."""
+        with self._lock:
+            items = sorted(self._live.items(), key=lambda kv: kv[0])
         h = hashlib.sha256()
-        h.update(f"quorum_v6|th={self.threshold}|cap={self.clip_cap}|".encode("utf-8"))
-        for tid in sorted(self._live.keys()):
-            h.update(f"{tid}={self._live[tid]};".encode("utf-8"))
+        h.update(b"quorum_v6:v2:")
+        th_b = str(self.threshold).encode("ascii")
+        cap_b = str(self.clip_cap).encode("ascii")
+        h.update(struct.pack(">QQQ", len(th_b), len(cap_b), len(items)))
+        h.update(th_b)
+        h.update(cap_b)
+        for tid, val in items:
+            tb = tid.encode("utf-8")
+            vb = str(val).encode("ascii")
+            h.update(struct.pack(">QQ", len(tb), len(vb)))
+            h.update(tb)
+            h.update(vb)
         return h.hexdigest()
 
     def evaluate_stateless(
@@ -233,67 +278,72 @@ class StatelessQuorumEpochGovernor:
         rng_seed: Optional[int] = None,
     ) -> QuorumGraduationDecision:
         """Evaluate stateless quorum graduation (pure deterministic audit when ``charge_rdp=False``,
-        or genuinely Gaussian-noised RDP mechanism when ``charge_rdp=True``).
+        or genuinely Gaussian-noised exact-rational RDP mechanism when ``charge_rdp=True``).
         """
-        live_sum = sum(self._live.values())
-        if charge_rdp:
-            step_cost = self.per_query_rdp_cost
-            if self.rdp_spent + step_cost > self.rdp_cap + 1e-12:
-                # Fail closed WITHOUT leaking exact live sum, count, or digest on exhaustion!
+        with self._lock:
+            live_sum = sum(self._live.values())
+            live_count = len(self._live)
+            if charge_rdp:
+                next_exact = self._rdp_spent_exact + self._per_query_rdp_exact
+                if next_exact > self._rdp_cap_exact:
+                    # Fail closed WITHOUT leaking exact live sum, count, or digest on exhaustion!
+                    return QuorumGraduationDecision(
+                        epoch_active=False,
+                        live_clipped_sum=0,
+                        live_tenant_count=0,
+                        threshold=self.threshold,
+                        clip_cap=self.clip_cap,
+                        nonpivotal_slack=0,
+                        rdp_spent=float(self._rdp_spent),
+                        rdp_cap=float(self.rdp_cap),
+                        odometer_exhausted=True,
+                        canonical_digest="",
+                    )
+                if rng_seed is not None and (isinstance(rng_seed, (bool, np.bool_)) or not isinstance(rng_seed, int)):
+                    raise ValueError("rng_seed must be an int or None.")
+                self._rdp_spent_exact = next_exact
+                self._rdp_spent = float(next_exact)
+                self._rdp_release_counter += 1
+                if rng_seed is None:
+                    rng = np.random.default_rng()
+                else:
+                    rng = np.random.default_rng(np.random.SeedSequence([int(rng_seed), self._rdp_release_counter]))
+                noisy_sum = int(round(float(live_sum) + float(rng.normal(0.0, self.noise_sigma))))
+                fires = noisy_sum >= self.threshold
+                slack = max(0, noisy_sum - self.threshold)
                 return QuorumGraduationDecision(
-                    epoch_active=False,
-                    live_clipped_sum=0,
-                    live_tenant_count=0,
+                    epoch_active=bool(fires),
+                    live_clipped_sum=noisy_sum,
+                    live_tenant_count=-1,
                     threshold=self.threshold,
                     clip_cap=self.clip_cap,
-                    nonpivotal_slack=0,
-                    rdp_spent=float(self.rdp_spent),
+                    nonpivotal_slack=int(slack),
+                    rdp_spent=float(self._rdp_spent),
                     rdp_cap=float(self.rdp_cap),
-                    odometer_exhausted=True,
-                    canonical_digest="",
+                    odometer_exhausted=False,
+                    canonical_digest="PRIVATE_RDP_RELEASE",
                 )
-            self.rdp_spent += step_cost
-            self._rdp_release_counter += 1
-            if rng_seed is None:
-                rng = np.random.default_rng()
-            else:
-                if isinstance(rng_seed, (bool, np.bool_)) or not isinstance(rng_seed, int):
-                    raise ValueError("rng_seed must be an int or None.")
-                rng = np.random.default_rng(np.random.SeedSequence([int(rng_seed), self._rdp_release_counter]))
-            noisy_sum = int(round(float(live_sum) + float(rng.normal(0.0, self.noise_sigma))))
-            fires = noisy_sum >= self.threshold
-            slack = max(0, noisy_sum - self.threshold)
-            return QuorumGraduationDecision(
-                epoch_active=bool(fires),
-                live_clipped_sum=noisy_sum,
-                live_tenant_count=-1,
-                threshold=self.threshold,
-                clip_cap=self.clip_cap,
-                nonpivotal_slack=int(slack),
-                rdp_spent=float(self.rdp_spent),
-                rdp_cap=float(self.rdp_cap),
-                odometer_exhausted=False,
-                canonical_digest="PRIVATE_RDP_RELEASE",
-            )
-
+            rdp_spent_snap = float(self._rdp_spent)
+            digest = self.canonical_live_digest()
         fires = live_sum >= self.threshold
         slack = max(0, live_sum - self.threshold)
         return QuorumGraduationDecision(
             epoch_active=bool(fires),
             live_clipped_sum=int(live_sum),
-            live_tenant_count=len(self._live),
+            live_tenant_count=live_count,
             threshold=self.threshold,
             clip_cap=self.clip_cap,
             nonpivotal_slack=int(slack),
-            rdp_spent=float(self.rdp_spent),
+            rdp_spent=rdp_spent_snap,
             rdp_cap=float(self.rdp_cap),
             odometer_exhausted=False,
-            canonical_digest=self.canonical_live_digest(),
+            canonical_digest=digest,
         )
 
     def nonpivotal_excision_capacity(self) -> int:
         """Maximum number `kappa` of arbitrary live tenants removable without flipping graduation."""
-        live_sum = sum(self._live.values())
+        with self._lock:
+            live_sum = sum(self._live.values())
         if live_sum < self.threshold:
             return 0
         return int((live_sum - self.threshold) // self.clip_cap)
@@ -347,19 +397,23 @@ class DeepNeuroGenesisGateBank:
                 _require(math.isfinite(fv) and fv >= 0.0, "layer_lipschitz entries must be finite and >= 0.")
                 lips.append(fv)
             self.layer_lipschitz = tuple(lips)
+        self._lock = threading.RLock()
         self._units: Dict[str, DeepNeuroGenesisUnit] = {}
         self._tombstones: set[str] = set()
 
     def enroll_unit(self, unit: DeepNeuroGenesisUnit) -> bool:
         _require(0 <= unit.layer_idx < self.num_layers, "unit.layer_idx out of bounds.")
-        if unit.unit_id in self._tombstones or unit.unit_id in self._units:
-            return False
-        self._units[unit.unit_id] = unit
-        return True
+        with self._lock:
+            if unit.unit_id in self._tombstones or unit.unit_id in self._units:
+                return False
+            self._units[unit.unit_id] = unit
+            return True
 
     def excise_unit(self, unit_id: str) -> bool:
-        self._tombstones.add(str(unit_id))
-        return self._units.pop(str(unit_id), None) is not None
+        uid = require_utf8_str(unit_id, "unit_id")
+        with self._lock:
+            self._tombstones.add(uid)
+            return self._units.pop(uid, None) is not None
 
     def certify_gate_closed_ball(
         self,
@@ -373,20 +427,29 @@ class DeepNeuroGenesisGateBank:
 
         By default (`perturbation_start_layer=0`), `upstream_perturbation_rho` bounds an input
         perturbation entering layer 0; because `forward()` applies `layer_fns[l]` BEFORE evaluating
-        gates at layer `l`, the Lipschitz product covers layers `perturbation_start_layer .. u.layer_idx`
-        inclusive. Pass `perturbation_start_layer = u.layer_idx + 1` for a perturbation already measured
+        gates at layer `l`, AND any enrolled upstream units at layers `start_l <= l < u.layer_idx`
+        add residual linear maps `delta_mat @ h`, the Lipschitz product covers
+        `prod_{l=start_l}^{u.layer_idx} L_l * (1 + sum_{v at l, l < u.layer_idx} ||v.delta_mat||_2)`.
+        Pass `perturbation_start_layer = u.layer_idx + 1` for a perturbation already measured
         directly at the gate input.
         """
-        u = self._units[str(unit_id)]
+        with self._lock:
+            u = self._units[str(unit_id)]
+            units_snap = list(self._units.values())
         h_vec = _require_finite_1d(h_cold_layer, "h_cold_layer")
         _require(h_vec.shape == u.gate_vec.shape, "h_cold_layer dimension mismatch.")
-        rho = float(upstream_perturbation_rho)
-        _require(math.isfinite(rho) and rho >= 0.0, "rho must be finite and >= 0.")
-        start_l = int(perturbation_start_layer)
-        _require(0 <= start_l <= u.layer_idx + 1, "perturbation_start_layer out of range.")
+        rho = require_finite_float(upstream_perturbation_rho, "upstream_perturbation_rho", min_value=0.0)
+        start_l = require_strict_int(perturbation_start_layer, "perturbation_start_layer", min_value=0, max_value=u.layer_idx + 1)
         lip_prod = 1.0
         for l_i in range(start_l, u.layer_idx + 1):
             lip_prod *= self.layer_lipschitz[l_i]
+            if l_i < u.layer_idx:
+                upstream_unit_gain = sum(
+                    float(np.linalg.norm(v.delta_mat, ord=2))
+                    for v in units_snap
+                    if v.layer_idx == l_i
+                )
+                lip_prod *= 1.0 + upstream_unit_gain
         g_norm = float(np.linalg.norm(u.gate_vec))
         worst_score = u.gate_score(h_vec) + g_norm * lip_prod * rho
         if not math.isfinite(worst_score):
@@ -401,14 +464,15 @@ class DeepNeuroGenesisGateBank:
     ) -> np.ndarray:
         """Exact `k!` order-invariant forward execution across all layers (canonical sorted IDs)."""
         _require(len(layer_fns) == self.num_layers, "layer_fns length mismatch.")
+        with self._lock:
+            units_by_layer: List[List[DeepNeuroGenesisUnit]] = [[] for _ in range(self.num_layers)]
+            for uid in sorted(self._units.keys()):
+                unit = self._units[uid]
+                units_by_layer[unit.layer_idx].append(unit)
         h = np.asarray(x, dtype=np.float64).copy()
         for l_idx in range(self.num_layers):
             h = np.asarray(layer_fns[l_idx](h), dtype=np.float64)
-            layer_units = [
-                self._units[uid]
-                for uid in sorted(self._units.keys())
-                if self._units[uid].layer_idx == l_idx
-            ]
+            layer_units = units_by_layer[l_idx]
             if layer_units:
                 # Accumulate all open same-layer deltas synchronously before applying (order-invariant!)
                 delta_sum = np.zeros_like(h)
@@ -419,13 +483,22 @@ class DeepNeuroGenesisGateBank:
         return h
 
     def canonical_digest(self) -> str:
+        with self._lock:
+            ordered_units = [(uid, self._units[uid]) for uid in sorted(self._units.keys())]
         h = hashlib.sha256()
-        h.update(f"deep_ng_v6|L={self.num_layers}|".encode("utf-8"))
-        for uid in sorted(self._units.keys()):
-            u = self._units[uid]
-            h.update(f"{uid}@{u.layer_idx}:{u.gate_threshold:.12g}|".encode("utf-8"))
-            h.update(u.gate_vec.tobytes())
-            h.update(u.delta_mat.tobytes())
+        h.update(b"deep_ng_v6:v2:")
+        h.update(struct.pack(">QQ", self.num_layers, len(ordered_units)))
+        for uid, u in ordered_units:
+            ub = uid.encode("utf-8")
+            thr = canonical_signed_zero(float(u.gate_threshold))
+            gv = np.where(u.gate_vec == 0.0, 0.0, u.gate_vec).astype("<f8", copy=False)
+            dm = np.where(u.delta_mat == 0.0, 0.0, u.delta_mat).astype("<f8", copy=False)
+            h.update(struct.pack(">QQ", len(ub), u.layer_idx))
+            h.update(ub)
+            h.update(struct.pack("<d", thr))
+            h.update(struct.pack(">QQ", gv.shape[0], dm.size))
+            h.update(gv.tobytes())
+            h.update(dm.tobytes())
         return h.hexdigest()
 
 

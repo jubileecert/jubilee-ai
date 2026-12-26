@@ -716,11 +716,21 @@ class TestV1032SecurityAndHardeningRegressions(unittest.TestCase):
             def squeeze(self, dim: int) -> "_FakeTensor":
                 return _FakeTensor(np.squeeze(self._arr, axis=dim), self.dtype, self.device)
 
+            def is_complex(self) -> bool:
+                return False
+
+            def is_floating_point(self) -> bool:
+                return self.dtype in ("float16", "bfloat16", "float32", "float64")
+
         class _FakeTorch:
+            Tensor = _FakeTensor
             bool = "bool"
             int32 = "int32"
             int64 = "int64"
+            float16 = "float16"
+            bfloat16 = "bfloat16"
             float32 = "float32"
+            float64 = "float64"
 
             @staticmethod
             def zeros(shape: tuple[int, ...], *, dtype: str = "float32", device: str = "cuda:0") -> _FakeTensor:

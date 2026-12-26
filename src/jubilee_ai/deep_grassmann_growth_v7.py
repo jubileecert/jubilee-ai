@@ -19,10 +19,18 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 import hashlib
 import math
+import struct
+import threading
 from typing import Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
+from ._guards import (
+    canonical_signed_zero,
+    require_finite_float,
+    require_strict_int,
+    require_utf8_str,
+)
 from .audit_ledger import canonical_json_bytes, sha256_bytes
 
 
@@ -118,13 +126,64 @@ class DeepMicroColumnPacket:
     output_weight: np.ndarray
     output_bias: np.ndarray
 
+    @staticmethod
+    def _clean_float_array(arr: Any, name: str, expected_ndim: int) -> np.ndarray:
+        if isinstance(arr, np.ma.MaskedArray):
+            raise ValueError(f"{name} forbids MaskedArray inputs.")
+        if isinstance(arr, (bool, np.bool_, str, bytes)):
+            raise ValueError(f"{name} must be a finite numeric array.")
+        raw = np.asarray(arr)
+        if raw.dtype == np.bool_ or raw.dtype.hasobject or raw.dtype.kind not in ("f", "i", "u"):
+            raise ValueError(f"{name} must have real numeric dtype, got {raw.dtype}.")
+        out = np.array(raw, dtype=np.float64, copy=True, order="C")
+        if out.ndim != expected_ndim or out.size == 0:
+            raise ValueError(f"{name} must be non-empty {expected_ndim}-D array, got shape {out.shape}.")
+        if not bool(np.all(np.isfinite(out))):
+            raise ValueError(f"{name} must contain only finite values.")
+        out.setflags(write=False)
+        return out
+
+    def __post_init__(self) -> None:
+        cid = require_utf8_str(self.column_id, "column_id")
+        ep = require_strict_int(self.epoch_pin, "epoch_pin", min_value=0)
+        gr = require_finite_float(self.gate_radius, "gate_radius", min_value=0.0)
+        gc = self._clean_float_array(self.gate_center, "gate_center", 1)
+        cur_dim = int(gc.shape[0])
+        clean_layers: List[Tuple[np.ndarray, np.ndarray]] = []
+        for idx, pair in enumerate(self.layer_weights):
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                raise ValueError(f"layer_weights[{idx}] must be a (W, b) 2-tuple.")
+            w_m = self._clean_float_array(pair[0], f"layer_weights[{idx}].W", 2)
+            b_v = self._clean_float_array(pair[1], f"layer_weights[{idx}].b", 1)
+            _require(int(w_m.shape[0]) == cur_dim, f"layer_weights[{idx}].W input dim {w_m.shape[0]} != {cur_dim}.")
+            _require(int(w_m.shape[1]) == int(b_v.shape[0]), f"layer_weights[{idx}] W/b output dim mismatch.")
+            cur_dim = int(b_v.shape[0])
+            clean_layers.append((w_m, b_v))
+        ow = self._clean_float_array(self.output_weight, "output_weight", 2)
+        ob = self._clean_float_array(self.output_bias, "output_bias", 1)
+        _require(int(ow.shape[0]) == cur_dim, f"output_weight input dim {ow.shape[0]} != {cur_dim}.")
+        _require(int(ow.shape[1]) == int(ob.shape[0]), "output_weight / output_bias dim mismatch.")
+        object.__setattr__(self, "column_id", cid)
+        object.__setattr__(self, "epoch_pin", ep)
+        object.__setattr__(self, "gate_radius", gr)
+        object.__setattr__(self, "gate_center", gc)
+        object.__setattr__(self, "layer_weights", tuple(clean_layers))
+        object.__setattr__(self, "output_weight", ow)
+        object.__setattr__(self, "output_bias", ob)
+
     def forward(self, x: np.ndarray) -> np.ndarray:
         """Evaluate the L-layer micro-column on ``x`` (shape ``(N, d)`` or ``(d,)``)."""
-        arr = np.asarray(x, dtype=np.float64)
+        if isinstance(x, np.ma.MaskedArray):
+            raise ValueError("Input x forbids MaskedArray inputs.")
+        raw = np.asarray(x)
+        if raw.dtype == np.bool_ or raw.dtype.hasobject or raw.dtype.kind not in ("f", "i", "u"):
+            raise ValueError(f"Input x must have real numeric dtype, got {raw.dtype}.")
+        arr = np.asarray(raw, dtype=np.float64)
         single = arr.ndim == 1
         if single:
             arr = arr[None, :]
-        _require(arr.ndim == 2, "Input x must be 1-D or 2-D.")
+        _require(arr.ndim == 2 and int(arr.shape[1]) == int(self.gate_center.shape[0]), "Input x must be 1-D or 2-D matching gate_center dim.")
+        _require(bool(np.all(np.isfinite(arr))), "Input x must contain only finite values.")
         dists = np.linalg.norm(arr - self.gate_center[None, :], axis=1)
         active = dists <= float(self.gate_radius)
         out_dim = int(self.output_bias.shape[0])
@@ -134,21 +193,28 @@ class DeepMicroColumnPacket:
         h = arr[active]
         for w_mat, b_vec in self.layer_weights:
             h = np.maximum(0.0, h @ w_mat + b_vec[None, :])
-        out[active] = h @ self.output_weight + self.output_bias[None, :]
+        res = h @ self.output_weight + self.output_bias[None, :]
+        if not bool(np.all(np.isfinite(res))):
+            raise ValueError("DeepMicroColumnPacket.forward produced non-finite values.")
+        out[active] = res
         return out[0] if single else out
 
     def canonical_bytes(self) -> bytes:
         """Canonical little-endian byte digest independent of enrollment order."""
         h = hashlib.sha256()
-        h.update(self.column_id.encode("utf-8"))
-        h.update(int(self.epoch_pin).to_bytes(8, "little", signed=False))
-        h.update(np.asarray(self.gate_center, dtype="<f8").tobytes())
-        h.update(np.float64(self.gate_radius).astype("<f8").tobytes())
+        cid_b = self.column_id.encode("utf-8")
+        ep_b = str(self.epoch_pin).encode("ascii")
+        h.update(struct.pack(">QQ", len(cid_b), len(ep_b)))
+        h.update(cid_b)
+        h.update(ep_b)
+        gc = np.where(self.gate_center == 0.0, 0.0, self.gate_center).astype("<f8", copy=False)
+        h.update(gc.tobytes())
+        h.update(struct.pack("<d", canonical_signed_zero(float(self.gate_radius))))
         for w_mat, b_vec in self.layer_weights:
-            h.update(np.asarray(w_mat, dtype="<f8").tobytes())
-            h.update(np.asarray(b_vec, dtype="<f8").tobytes())
-        h.update(np.asarray(self.output_weight, dtype="<f8").tobytes())
-        h.update(np.asarray(self.output_bias, dtype="<f8").tobytes())
+            h.update(np.where(w_mat == 0.0, 0.0, w_mat).astype("<f8", copy=False).tobytes())
+            h.update(np.where(b_vec == 0.0, 0.0, b_vec).astype("<f8", copy=False).tobytes())
+        h.update(np.where(self.output_weight == 0.0, 0.0, self.output_weight).astype("<f8", copy=False).tobytes())
+        h.update(np.where(self.output_bias == 0.0, 0.0, self.output_bias).astype("<f8", copy=False).tobytes())
         return h.digest()
 
 
@@ -163,11 +229,10 @@ class RevocableDeepMicroColumnBank:
     """
 
     def __init__(self, *, epoch_pin: int = 0, out_dim: int = 1, quantum_scale: int = 1 << 20) -> None:
-        _require(int(out_dim) >= 1, "out_dim must be >= 1.")
-        _require(int(quantum_scale) >= 1, "quantum_scale must be >= 1.")
-        self.epoch_pin = int(epoch_pin)
-        self.out_dim = int(out_dim)
-        self.quantum_scale = int(quantum_scale)
+        self.epoch_pin = require_strict_int(epoch_pin, "epoch_pin", min_value=0)
+        self.out_dim = require_strict_int(out_dim, "out_dim", min_value=1)
+        self.quantum_scale = require_strict_int(quantum_scale, "quantum_scale", min_value=1)
+        self._lock = threading.RLock()
         self._live: Dict[str, DeepMicroColumnPacket] = {}
         self._tombstones: Set[str] = set()
 
@@ -180,44 +245,104 @@ class RevocableDeepMicroColumnBank:
             int(packet.output_bias.shape[0]) == self.out_dim,
             f"Output dim mismatch: expected {self.out_dim}, got {packet.output_bias.shape[0]}.",
         )
-        if packet.column_id in self._tombstones or packet.column_id in self._live:
-            return False
-        self._live[packet.column_id] = packet
-        return True
+        with self._lock:
+            if packet.column_id in self._tombstones or packet.column_id in self._live:
+                return False
+            self._live[packet.column_id] = packet
+            return True
 
     def excise(self, column_id: str) -> bool:
-        self._tombstones.add(column_id)
-        return self._live.pop(column_id, None) is not None
+        cid = require_utf8_str(column_id, "column_id")
+        with self._lock:
+            self._tombstones.add(cid)
+            return self._live.pop(cid, None) is not None
 
     @property
     def live_ids(self) -> Tuple[str, ...]:
-        return tuple(sorted(self._live.keys()))
+        with self._lock:
+            return tuple(sorted(self._live.keys()))
 
     @property
     def tombstones(self) -> Tuple[str, ...]:
-        return tuple(sorted(self._tombstones))
+        with self._lock:
+            return tuple(sorted(self._tombstones))
 
     def canonical_serve_digest(self) -> str:
         """D_serve digest depending ONLY on surviving live columns (0 bytes of tombstones)."""
+        with self._lock:
+            snap = [(cid, self._live[cid]) for cid in sorted(self._live.keys())]
         h = hashlib.sha256()
         h.update(f"v7_deep_col_bank_v1|ep={self.epoch_pin}|od={self.out_dim}".encode("utf-8"))
-        for cid in sorted(self._live.keys()):
-            h.update(self._live[cid].canonical_bytes())
+        for _cid, pkt in snap:
+            h.update(pkt.canonical_bytes())
         return h.hexdigest()
 
     def forward(self, x: np.ndarray) -> np.ndarray:
         """Canonical sorted-ID exact-integer pooled forward pass (``k!``-invariant, ``Hot == Cold``)."""
-        arr = np.asarray(x, dtype=np.float64)
+        if isinstance(x, np.ma.MaskedArray):
+            raise ValueError("Input x forbids MaskedArray inputs.")
+        raw = np.asarray(x)
+        if raw.dtype == np.bool_ or raw.dtype.hasobject or raw.dtype.kind not in ("f", "i", "u"):
+            raise ValueError(f"Input x must have real numeric dtype, got {raw.dtype}.")
+        arr = np.asarray(raw, dtype=np.float64)
         single = arr.ndim == 1
         if single:
             arr = arr[None, :]
-        acc_i64 = np.zeros((arr.shape[0], self.out_dim), dtype=np.int64)
-        scale = float(self.quantum_scale)
-        for cid in sorted(self._live.keys()):
-            delta = self._live[cid].forward(arr)
-            # Inward quantization into exact int64 accumulator for associative k! summation
-            acc_i64 = acc_i64 + np.trunc(delta * scale).astype(np.int64)
-        out = acc_i64.astype(np.float64) / scale
+        _require(arr.ndim == 2 and bool(np.all(np.isfinite(arr))), "Input x must be finite 1-D or 2-D.")
+        with self._lock:
+            live_pkts = [self._live[cid] for cid in sorted(self._live.keys())]
+        n_rows = int(arr.shape[0])
+        if not live_pkts:
+            out_z = np.zeros((n_rows, self.out_dim), dtype=np.float64)
+            return out_z[0] if single else out_z
+
+        deltas: List[np.ndarray] = []
+        max_abs_delta = 0.0
+        for pkt in live_pkts:
+            delta = pkt.forward(arr)
+            if not bool(np.all(np.isfinite(delta))):
+                raise ValueError("Non-finite micro-column output delta.")
+            d_max = float(np.max(np.abs(delta))) if delta.size > 0 else 0.0
+            if d_max > max_abs_delta:
+                max_abs_delta = d_max
+            deltas.append(delta)
+
+        # Use vectorized int64 ONLY when scale is power-of-2 and mathematically provably wrap-free
+        # (`|delta * scale| <= 2^52` and `K * |delta * scale| < 2^62`), guaranteeing 100% bit-exact
+        # agreement with arbitrary-precision exact-int accumulation (`W2-02-S06-F08`).
+        is_pow2_scale = (self.quantum_scale & (self.quantum_scale - 1)) == 0
+        use_fast_i64 = False
+        if is_pow2_scale and self.quantum_scale <= (1 << 40):
+            scale_f = float(self.quantum_scale)
+            max_scaled = max_abs_delta * scale_f
+            if (
+                math.isfinite(max_scaled)
+                and max_scaled <= float(1 << 52)
+                and max_scaled * float(len(deltas)) < float(1 << 62)
+            ):
+                use_fast_i64 = True
+
+        if use_fast_i64:
+            scale_f = float(self.quantum_scale)
+            acc_i64 = np.zeros((n_rows, self.out_dim), dtype=np.int64)
+            for delta in deltas:
+                acc_i64 = acc_i64 + np.trunc(delta * scale_f).astype(np.int64)
+            out = acc_i64.astype(np.float64) / scale_f
+        else:
+            acc_py = [[0] * self.out_dim for _ in range(n_rows)]
+            sc = self.quantum_scale
+            for delta in deltas:
+                for r_i in range(n_rows):
+                    row_acc = acc_py[r_i]
+                    for c_i in range(self.out_dim):
+                        row_acc[c_i] += _trunc_fraction_inward(Fraction.from_float(float(delta[r_i, c_i])) * sc)
+            out = np.empty((n_rows, self.out_dim), dtype=np.float64)
+            for r_i in range(n_rows):
+                for c_i in range(self.out_dim):
+                    val_f = float(Fraction(acc_py[r_i][c_i], sc))
+                    if not math.isfinite(val_f):
+                        raise OverflowError("Pooled micro-column output overflowed float64.")
+                    out[r_i, c_i] = val_f
         return out[0] if single else out
 
 
@@ -321,19 +446,12 @@ class ExactGrassmannProjectorBank:
         scale: int = 10_000,
         zcdp_budget: float = 1.0,
     ) -> None:
-        _require(int(dim) >= 2, "dim must be >= 2.")
-        _require(1 <= int(rank) < int(dim), "rank must satisfy 1 <= rank < dim.")
-        _require(int(scale) >= 1, "scale must be >= 1.")
-        _require(
-            not isinstance(zcdp_budget, (bool, np.bool_))
-            and math.isfinite(float(zcdp_budget))
-            and float(zcdp_budget) > 0.0,
-            "zcdp_budget must be finite and positive.",
-        )
-        self.dim = int(dim)
-        self.rank = int(rank)
-        self.scale = int(scale)
-        self.zcdp_budget = float(zcdp_budget)
+        self.dim = require_strict_int(dim, "dim", min_value=2)
+        self.rank = require_strict_int(rank, "rank", min_value=1, max_value=self.dim - 1)
+        self.scale = require_strict_int(scale, "scale", min_value=1)
+        self.zcdp_budget = require_finite_float(zcdp_budget, "zcdp_budget", min_value=0.0)
+        _require(self.zcdp_budget > 0.0, "zcdp_budget must be finite and positive.")
+        self._lock = threading.RLock()
         self._zcdp_budget_exact = Fraction.from_float(self.zcdp_budget)
         self._zcdp_spent_exact = Fraction(0)
         self.zcdp_spent = 0.0
@@ -391,43 +509,50 @@ class ExactGrassmannProjectorBank:
         return q_int
 
     def enroll_subspace(self, tenant_id: str, basis: np.ndarray) -> bool:
-        if tenant_id in self._tombstones or tenant_id in self._tenant_q:
-            return False
-        q_int = self._encode_projector(basis)
-        self._tenant_q[tenant_id] = q_int
-        for i in range(self.dim):
-            row_p = self._pool_int[i]
-            row_q = q_int[i]
-            for j in range(self.dim):
-                row_p[j] += row_q[j]
-        return True
+        tid = require_utf8_str(tenant_id, "tenant_id")
+        with self._lock:
+            if tid in self._tombstones or tid in self._tenant_q:
+                return False
+            q_int = self._encode_projector(basis)
+            self._tenant_q[tid] = q_int
+            for i in range(self.dim):
+                row_p = self._pool_int[i]
+                row_q = q_int[i]
+                for j in range(self.dim):
+                    row_p[j] += row_q[j]
+            return True
 
     def excise_tenant(self, tenant_id: str) -> bool:
-        self._tombstones.add(tenant_id)
-        q_int = self._tenant_q.pop(tenant_id, None)
-        if q_int is None:
-            return False
-        for i in range(self.dim):
-            row_p = self._pool_int[i]
-            row_q = q_int[i]
-            for j in range(self.dim):
-                row_p[j] -= row_q[j]
-        return True
+        tid = require_utf8_str(tenant_id, "tenant_id")
+        with self._lock:
+            self._tombstones.add(tid)
+            q_int = self._tenant_q.pop(tid, None)
+            if q_int is None:
+                return False
+            for i in range(self.dim):
+                row_p = self._pool_int[i]
+                row_q = q_int[i]
+                for j in range(self.dim):
+                    row_p[j] -= row_q[j]
+            return True
 
     @property
     def active_count(self) -> int:
-        return len(self._tenant_q)
+        with self._lock:
+            return len(self._tenant_q)
 
     def ledger_sha256(self) -> str:
         """Canonical SHA-256 digest of the exact integer pooled projector sum (``DelSHA == 0``)."""
+        with self._lock:
+            pool_snap = [list(row) for row in self._pool_int]
         min_i64 = -(1 << 63)
         max_i64 = (1 << 63) - 1
-        fits_i64 = all(min_i64 <= v <= max_i64 for row in self._pool_int for v in row)
+        fits_i64 = all(min_i64 <= v <= max_i64 for row in pool_snap for v in row)
         if fits_i64:
-            arr_i64 = np.array(self._pool_int, dtype="<i8")
+            arr_i64 = np.array(pool_snap, dtype="<i8")
             return sha256_bytes(arr_i64.tobytes())
         return sha256_bytes(
-            b"JUBILEE_GRASSMANN_WIDE_V2\x00" + canonical_json_bytes({"dim": self.dim, "pool": self._pool_int})
+            b"JUBILEE_GRASSMANN_WIDE_V2\x00" + canonical_json_bytes({"dim": self.dim, "pool": pool_snap})
         )
 
     def sensitivity_l2(self) -> float:
@@ -438,10 +563,17 @@ class ExactGrassmannProjectorBank:
         """Verify ``V7M10PrivateGrassmannPhaseLaw`` Davis-Kahan recovery inequality:
         ``N * scale * g > 4 * sigma * sqrt(dim)``.
         """
-        g = float(eigengap_per_tenant)
-        s = float(sigma_ticks)
-        _require(math.isfinite(g) and math.isfinite(s) and s >= 0.0, "eigengap and sigma_ticks must be finite (sigma >= 0).")
-        lhs = float(self.active_count) * float(self.scale) * g
+        g = require_finite_float(eigengap_per_tenant, "eigengap_per_tenant")
+        s = require_finite_float(sigma_ticks, "sigma_ticks", min_value=0.0)
+        with self._lock:
+            n_act = len(self._tenant_q)
+        if self.scale > (1 << 500):
+            if n_act <= 0 or g <= 0.0:
+                return False
+            lhs_q = Fraction(n_act * self.scale, 1) * Fraction.from_float(g)
+            rhs_q = Fraction(4, 1) * Fraction.from_float(s) * Fraction.from_float(math.sqrt(float(self.dim)))
+            return lhs_q > rhs_q
+        lhs = float(n_act) * float(self.scale) * g
         rhs = 4.0 * s * math.sqrt(float(self.dim))
         return lhs > rhs
 
@@ -459,39 +591,14 @@ class ExactGrassmannProjectorBank:
         """
         if isinstance(sigma_ticks, (bool, np.bool_)):
             raise ValueError("sigma_ticks must be a finite nonnegative real number.")
-        sigma_val = float(sigma_ticks)
-        _require(math.isfinite(sigma_val) and sigma_val >= 0.0, "sigma_ticks must be finite and >= 0.")
+        sigma_val = require_finite_float(sigma_ticks, "sigma_ticks", min_value=0.0)
         private = sigma_val > 0.0
 
-        if not private and self.active_count == 0:
-            return GrassmannConsensusResult(
-                basis=np.eye(self.dim, self.rank, dtype=np.float64),
-                eigenvalues=np.zeros((self.dim,), dtype=np.float64),
-                spectral_gap=0.0,
-                active_tenants=0,
-                private_released=False,
-                abstained=True,
-                zcdp_rho_spent=self.zcdp_spent,
-            )
-
-        # Normalize exact wide-integer pool by `self.scale` without int64/float64 overflow.
-        mat_scaled = np.array(
-            [[float(Fraction(v, self.scale)) for v in row] for row in self._pool_int],
-            dtype=np.float64,
-        )
-        reported_tenants = self.active_count
-        if private:
-            sigma_exact = Fraction.from_float(sigma_val)
-            sigma_count = max(1.0, sigma_val / float(self.scale))
-            sigma_count_exact = Fraction.from_float(sigma_count)
-            rho_mat_exact = Fraction(self.scale * self.scale * self.rank, 2) / (sigma_exact * sigma_exact)
-            rho_cnt_exact = Fraction(1, 2) / (sigma_count_exact * sigma_count_exact)
-            rho_step_exact = rho_mat_exact + rho_cnt_exact
-            next_spent_exact = self._zcdp_spent_exact + rho_step_exact
-            if next_spent_exact > self._zcdp_budget_exact:
-                # Fail closed WITHOUT leaking un-noised active_count on budget exhaustion!
+        with self._lock:
+            n_active = len(self._tenant_q)
+            if not private and n_active == 0:
                 return GrassmannConsensusResult(
-                    basis=np.zeros((self.dim, self.rank), dtype=np.float64),
+                    basis=np.eye(self.dim, self.rank, dtype=np.float64),
                     eigenvalues=np.zeros((self.dim,), dtype=np.float64),
                     spectral_gap=0.0,
                     active_tenants=0,
@@ -499,25 +606,61 @@ class ExactGrassmannProjectorBank:
                     abstained=True,
                     zcdp_rho_spent=self.zcdp_spent,
                 )
-            self._private_release_counter += 1
-            if rng_seed is None:
-                rng = np.random.default_rng()
-            else:
-                if isinstance(rng_seed, (bool, np.bool_)) or not isinstance(rng_seed, int):
+
+            # Normalize exact wide-integer pool by `self.scale` without int64/float64 overflow.
+            mat_scaled = np.array(
+                [[float(Fraction(v, self.scale)) for v in row] for row in self._pool_int],
+                dtype=np.float64,
+            )
+            reported_tenants = n_active
+            if private:
+                sigma_exact = Fraction.from_float(sigma_val)
+                # Exact rational sigma_count avoids float(self.scale) OverflowError when scale > 10^308
+                sigma_count_exact = max(Fraction(1), sigma_exact / self.scale)
+                rho_mat_exact = Fraction(self.scale * self.scale * self.rank, 2) / (sigma_exact * sigma_exact)
+                rho_cnt_exact = Fraction(1, 2) / (sigma_count_exact * sigma_count_exact)
+                rho_step_exact = rho_mat_exact + rho_cnt_exact
+                next_spent_exact = self._zcdp_spent_exact + rho_step_exact
+                if next_spent_exact > self._zcdp_budget_exact:
+                    # Fail closed WITHOUT leaking un-noised active_count on budget exhaustion!
+                    return GrassmannConsensusResult(
+                        basis=np.zeros((self.dim, self.rank), dtype=np.float64),
+                        eigenvalues=np.zeros((self.dim,), dtype=np.float64),
+                        spectral_gap=0.0,
+                        active_tenants=0,
+                        private_released=False,
+                        abstained=True,
+                        zcdp_rho_spent=self.zcdp_spent,
+                    )
+                if rng_seed is not None and (isinstance(rng_seed, (bool, np.bool_)) or not isinstance(rng_seed, int)):
                     raise ValueError("rng_seed must be an int or None.")
-                # Fold monotonic release counter into SeedSequence so repeated calls NEVER reuse noise!
-                rng = np.random.default_rng(np.random.SeedSequence([int(rng_seed), self._private_release_counter]))
-            # Symmetric upper-triangular discrete-Gaussian perturbation
-            noise = np.zeros((self.dim, self.dim), dtype=np.float64)
-            tri = np.triu_indices(self.dim)
-            raw_z = np.rint(rng.normal(0.0, sigma_val, size=tri[0].shape[0]))
-            noise[tri] = raw_z
-            noise = noise + np.triu(noise, 1).T
-            mat_scaled = mat_scaled + (noise / float(self.scale))
-            # Perturb active tenant count under the charged zCDP count budget (zero un-noised count leak!)
-            reported_tenants = max(0, int(round(float(self.active_count) + float(rng.normal(0.0, sigma_count)))))
-            self._zcdp_spent_exact = next_spent_exact
-            self.zcdp_spent = float(next_spent_exact)
+                self._private_release_counter += 1
+                if rng_seed is None:
+                    rng = np.random.default_rng()
+                else:
+                    # Fold monotonic release counter into SeedSequence so repeated calls NEVER reuse noise!
+                    rng = np.random.default_rng(np.random.SeedSequence([int(rng_seed), self._private_release_counter]))
+                # Symmetric upper-triangular discrete-Gaussian perturbation
+                noise = np.zeros((self.dim, self.dim), dtype=np.float64)
+                tri = np.triu_indices(self.dim)
+                raw_z = np.rint(rng.normal(0.0, sigma_val, size=tri[0].shape[0]))
+                noise[tri] = raw_z
+                noise = noise + np.triu(noise, 1).T
+                # Avoid float(self.scale) OverflowError for huge arbitrary-precision scales (`W2-02-S06-F04`)
+                if self.scale > (1 << 500):
+                    noise_scaled = np.array(
+                        [[float(Fraction.from_float(float(noise[i, j])) / self.scale) for j in range(self.dim)] for i in range(self.dim)],
+                        dtype=np.float64,
+                    )
+                else:
+                    noise_scaled = noise / float(self.scale)
+                mat_scaled = mat_scaled + noise_scaled
+                # Perturb active tenant count under the charged zCDP count budget (zero un-noised count leak!)
+                sigma_count_f = float(sigma_count_exact)
+                reported_tenants = max(0, int(round(float(n_active) + float(rng.normal(0.0, sigma_count_f)))))
+                self._zcdp_spent_exact = next_spent_exact
+                self.zcdp_spent = float(next_spent_exact)
+            spent_snap = float(self.zcdp_spent)
 
         eigvals, eigvecs = np.linalg.eigh(mat_scaled)
         order = np.argsort(eigvals)[::-1]
@@ -531,7 +674,7 @@ class ExactGrassmannProjectorBank:
             active_tenants=reported_tenants,
             private_released=private,
             abstained=False,
-            zcdp_rho_spent=self.zcdp_spent,
+            zcdp_rho_spent=spent_snap,
         )
 
 

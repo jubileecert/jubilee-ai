@@ -42,6 +42,7 @@ from .data_plane import (
 from .evidence import EvidenceGate, elond_beta, v2_branch_alpha
 from .hf_wrapper import ContinualLLM
 from .kleisli import HopSkill, KleisliMultiHopEngine
+from .receipt_auditor_v3 import _contains_dev_checksum_only
 from .router import SkillLane
 from .silicon import (
     ABSTAIN_TOKEN,
@@ -576,6 +577,28 @@ def _cmd_audit(args: argparse.Namespace) -> int:
                 reason_code="NEG_00_INVALID_ENVELOPE_STRUCTURE",
             )
 
+        # Enforce --root-id unconditionally across ALL verification paths, including --public-key-hex (`W2-11-S04-F07`)
+        req_root_id = getattr(args, "root_id", "") or ""
+        if req_root_id:
+            env_rid = data.get("root_id")
+            pay_obj = data.get("payload")
+            pay_rid = pay_obj.get("root_id") if isinstance(pay_obj, dict) else None
+            if env_rid != req_root_id or (pay_rid is not None and pay_rid != req_root_id):
+                return _emit_cli_error(
+                    f"Receipt root_id ({env_rid!r}) does not match required --root-id ({req_root_id!r}).",
+                    json_verdict=True,
+                    reason_code="NEG_06_ROOT_ID_MISMATCH",
+                )
+
+        # Recursively block DEV_CHECKSUM_ONLY anywhere in receipt unless --allow-dev-signing-mode (`W2-11-S04-F07`)
+        allow_dev_mode = bool(getattr(args, "allow_dev_signing_mode", False))
+        if not allow_dev_mode and _contains_dev_checksum_only(data):
+            return _emit_cli_error(
+                "DEV_CHECKSUM_ONLY marker detected in receipt; pass --allow-dev-signing-mode only for non-publishable dev receipts.",
+                json_verdict=True,
+                reason_code="NEG_10_DEV_CHECKSUM_ONLY_FORBIDDEN",
+            )
+
         root_cred: Optional[RootCredential] = None
         seed_val: Optional[str] = None
         if getattr(args, "root_seed_env", ""):
@@ -813,6 +836,14 @@ def _cmd_planetary_audit(_args: argparse.Namespace) -> int:
     return 0 if all_ok else 1
 
 
+def _cmd_loom_audit(args: argparse.Namespace) -> int:
+    from .loom_gate import loom_self_check
+
+    report = loom_self_check()
+    sys.stdout.write(canonical_json_bytes(report).decode("ascii"))
+    return 0 if report["verdict"] == "PASS" else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="jubilee-ai",
@@ -872,6 +903,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_plan = sub.add_parser("planetary-audit", help="Run v10.0.0 Planetary Scale 5-Crown offline self-audit")
     p_plan.set_defaults(func=_cmd_planetary_audit)
+
+    loom = sub.add_parser("loom-audit", help="Verify pinned Loom kernels, admission and deletion")
+    loom.set_defaults(func=_cmd_loom_audit)
 
     return parser
 

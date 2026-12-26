@@ -16,9 +16,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import math
+import threading
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
+
+from ._guards import require_strict_int
 
 
 def _require(cond: bool, msg: str) -> None:
@@ -38,30 +41,34 @@ class PDFenceBundle:
     boundary_layer_l_star: int
     has_boundary_activation: bool
     tombstone_hit: bool
+    active_skill_ids: Tuple[str, ...] = ()
 
 
 class DisaggregatedPDFence:
     """Global effective-set digest fence for disaggregated PD / RDMA & layer-cut KV reuse (`V9-M01`)."""
 
     def __init__(self, boundary_layer_l_star: int) -> None:
-        _require(boundary_layer_l_star >= 0, "boundary_layer_l_star must be >= 0")
-        self.l_star = int(boundary_layer_l_star)
+        self.l_star = require_strict_int(boundary_layer_l_star, "boundary_layer_l_star", min_value=0)
         self._live_skills: Dict[str, str] = {}
         self._tombstones: Set[str] = set()
+        self._lock = threading.RLock()
 
     def enroll(self, skill_id: str, payload_digest: str) -> bool:
         sid = str(skill_id)
-        if sid in self._tombstones:
-            return False
-        self._live_skills[sid] = str(payload_digest)
-        return True
+        pdig = str(payload_digest)
+        with self._lock:
+            if sid in self._tombstones:
+                return False
+            self._live_skills[sid] = pdig
+            return True
 
     def excise(self, skill_id: str) -> bool:
         sid = str(skill_id)
-        self._tombstones.add(sid)
-        return self._live_skills.pop(sid, None) is not None
+        with self._lock:
+            self._tombstones.add(sid)
+            return self._live_skills.pop(sid, None) is not None
 
-    def effective_set_digest(self) -> str:
+    def _effective_set_digest_locked(self) -> str:
         """Canonical length-framed `k!`-invariant SHA-256 digest over surviving `(skill_id, payload_digest)` pairs."""
         h = hashlib.sha256()
         h.update(b"pd_fence_v9_framed|")
@@ -77,6 +84,11 @@ class DisaggregatedPDFence:
             h.update(pb)
         return h.hexdigest()
 
+    def effective_set_digest(self) -> str:
+        """Canonical length-framed `k!`-invariant SHA-256 digest over surviving `(skill_id, payload_digest)` pairs."""
+        with self._lock:
+            return self._effective_set_digest_locked()
+
     def mint_pd_bundle(
         self,
         request_id: str,
@@ -84,21 +96,32 @@ class DisaggregatedPDFence:
         *,
         has_boundary_activation: bool = True,
     ) -> PDFenceBundle:
-        hit = any(str(s) in self._tombstones for s in active_skill_ids)
+        if isinstance(active_skill_ids, (str, bytes, bytearray)):
+            raise TypeError("active_skill_ids must be a sequence of skill IDs, not bare text/bytes.")
+        norm_sids = tuple(str(s) for s in active_skill_ids)
+        with self._lock:
+            hit = any(s in self._tombstones for s in norm_sids)
+            digest = self._effective_set_digest_locked()
         return PDFenceBundle(
             request_id=str(request_id),
-            active_digest=self.effective_set_digest(),
+            active_digest=digest,
             boundary_layer_l_star=self.l_star,
             has_boundary_activation=bool(has_boundary_activation),
             tombstone_hit=hit,
+            active_skill_ids=norm_sids,
         )
 
     def admit_on_decode_node(self, bundle: PDFenceBundle, *, require_partial_replay: bool = False) -> Tuple[bool, str]:
         """Exact `pd_transfer_linearizable` gate on remote decode node."""
         if bundle.tombstone_hit:
             return False, "REJECT_TOMBSTONE_ANCESTRY"
-        if bundle.active_digest != self.effective_set_digest():
-            return False, "REJECT_EFFECTIVE_DIGEST_MISMATCH"
+        with self._lock:
+            if bundle.active_digest != self._effective_set_digest_locked():
+                return False, "REJECT_EFFECTIVE_DIGEST_MISMATCH"
+            if any(s in self._tombstones for s in bundle.active_skill_ids):
+                return False, "REJECT_TOMBSTONE_ANCESTRY"
+            if any(s not in self._live_skills for s in bundle.active_skill_ids):
+                return False, "REJECT_UNENROLLED_SKILL_IN_BUNDLE"
         if require_partial_replay and not bundle.has_boundary_activation:
             return False, "REJECT_MISSING_H_LSTAR_BOUNDARY"
         return True, "ADMIT_LINEARIZABLE"
@@ -129,64 +152,89 @@ class ChunkedPrefillLeaseManager:
         self._pinned_requests: Dict[str, str] = {}
         self._leases: Dict[int, PhysicalPageLease] = {}
         self._retired_pages: List[PhysicalPageLease] = []
+        self._lock = threading.RLock()
 
     @property
     def epoch(self) -> int:
-        return self._epoch
+        with self._lock:
+            return self._epoch
 
     def begin_chunked_request(self, request_id: str, snapshot_digest: str, page_ids: Sequence[int]) -> bool:
         rid = str(request_id)
-        if rid in self._pinned_requests:
-            return False
-        retired_pids = {lease.page_id for lease in self._retired_pages}
+        sdig = str(snapshot_digest)
         norm_pids: List[int] = []
         seen_pids: Set[int] = set()
         for pid in page_ids:
-            ipid = int(pid)
-            if ipid in self._leases or ipid in retired_pids or ipid in seen_pids:
+            ipid = require_strict_int(pid, "page_id")
+            if ipid in seen_pids:
                 return False
             seen_pids.add(ipid)
             norm_pids.append(ipid)
-        self._pinned_requests[rid] = str(snapshot_digest)
-        for ipid in norm_pids:
-            self._leases[ipid] = PhysicalPageLease(ipid, rid, str(snapshot_digest))
-        return True
+        with self._lock:
+            if rid in self._pinned_requests:
+                return False
+            retired_pids = {lease.page_id for lease in self._retired_pages}
+            for ipid in norm_pids:
+                if ipid in self._leases or ipid in retired_pids:
+                    return False
+            self._pinned_requests[rid] = sdig
+            for ipid in norm_pids:
+                self._leases[ipid] = PhysicalPageLease(ipid, rid, sdig)
+            return True
 
     def verify_chunk(self, request_id: str, current_digest: str) -> bool:
         """Whole-request pin: rejects torn mid-prefill chunks when digest drifted after chunk 0."""
-        pin = self._pinned_requests.get(str(request_id))
-        return pin is not None and pin == str(current_digest)
+        rid = str(request_id)
+        cdig = str(current_digest)
+        with self._lock:
+            pin = self._pinned_requests.get(rid)
+            return pin is not None and pin == cdig
 
     def authorize_rdma_write(self, page_id: int, writer_request: str, writer_digest: str) -> bool:
         """Physical lease check blocking delayed RDMA writes into recycled pages (`physical_iff`)."""
-        lease = self._leases.get(int(page_id))
-        if lease is None or lease.retired_at_epoch is not None:
-            return False
-        return lease.owner_request == str(writer_request) and lease.pinned_digest == str(writer_digest)
+        ipid = require_strict_int(page_id, "page_id")
+        wreq = str(writer_request)
+        wdig = str(writer_digest)
+        with self._lock:
+            lease = self._leases.get(ipid)
+            if lease is None or lease.retired_at_epoch is not None:
+                return False
+            return lease.owner_request == wreq and lease.pinned_digest == wdig
 
     def retire_request(self, request_id: str) -> None:
         rid = str(request_id)
-        self._pinned_requests.pop(rid, None)
-        for pid in [k for k, v in self._leases.items() if v.owner_request == rid]:
-            lease = self._leases.pop(pid)
-            lease.retired_at_epoch = self._epoch
-            self._retired_pages.append(lease)
+        with self._lock:
+            self._pinned_requests.pop(rid, None)
+            owned = [k for k, v in list(self._leases.items()) if v.owner_request == rid]
+            for pid in owned:
+                lease = self._leases.pop(pid, None)
+                if lease is not None:
+                    lease.retired_at_epoch = self._epoch
+                    self._retired_pages.append(lease)
 
     def advance_grace_epoch(self) -> int:
-        self._epoch += 1
-        return self._epoch
+        with self._lock:
+            self._epoch += 1
+            return self._epoch
 
     def reclaim_safe_pages(self, min_active_reader_epoch: int) -> List[int]:
         """RCU grace-period reclamation (`rcu_grace_period_zero_uaf`): reclaim strictly past grace."""
-        reclaimed: List[int] = []
-        keep: List[PhysicalPageLease] = []
-        for lease in self._retired_pages:
-            if lease.retired_at_epoch is not None and lease.retired_at_epoch < int(min_active_reader_epoch):
-                reclaimed.append(lease.page_id)
-            else:
-                keep.append(lease)
-        self._retired_pages = keep
-        return reclaimed
+        m_ep = require_strict_int(min_active_reader_epoch, "min_active_reader_epoch", min_value=0)
+        with self._lock:
+            if m_ep > self._epoch:
+                raise ValueError(
+                    f"min_active_reader_epoch={m_ep} exceeds current grace epoch={self._epoch}; "
+                    f"refusing premature RCU page reclamation."
+                )
+            reclaimed: List[int] = []
+            keep: List[PhysicalPageLease] = []
+            for lease in self._retired_pages:
+                if lease.retired_at_epoch is not None and lease.retired_at_epoch < m_ep:
+                    reclaimed.append(lease.page_id)
+                else:
+                    keep.append(lease)
+            self._retired_pages = keep
+            return reclaimed
 
 
 # =============================================================================
@@ -198,11 +246,9 @@ class StaticGraphSentinelBank:
     """Fixed-address in-place `K_max` bank preserving CUDA-graph pointer stability & `-0.0` bits (`V9-M03`)."""
 
     def __init__(self, k_max: int, d_out: int, *, sym_l1_cap: int = (1 << 62) - 1) -> None:
-        _require(k_max >= 1 and d_out >= 1, "k_max and d_out must be >= 1")
-        _require(1 <= sym_l1_cap <= (1 << 63) - 1, "sym_l1_cap must lie in [1, 2^63 - 1]")
-        self.k_max = int(k_max)
-        self.d_out = int(d_out)
-        self.sym_l1_cap = int(sym_l1_cap)
+        self.k_max = require_strict_int(k_max, "k_max", min_value=1)
+        self.d_out = require_strict_int(d_out, "d_out", min_value=1)
+        self.sym_l1_cap = require_strict_int(sym_l1_cap, "sym_l1_cap", min_value=1, max_value=(1 << 63) - 1)
         # Fixed-address backing buffers (never reallocated on enroll/excise -> CUDA-graph safe!)
         self._delta_z = np.zeros((self.k_max, self.d_out), dtype=np.int64)
         self._slot_active = np.zeros((self.k_max,), dtype=np.bool_)
@@ -210,6 +256,7 @@ class StaticGraphSentinelBank:
         self._skill_to_slot: Dict[str, int] = {}
         self._tombstones: Set[str] = set()
         self._sticky_overflow = False
+        self._lock = threading.RLock()
 
     @property
     def buffer_address(self) -> int:
@@ -217,15 +264,23 @@ class StaticGraphSentinelBank:
 
     @property
     def sticky_overflow(self) -> bool:
-        return self._sticky_overflow
+        with self._lock:
+            return self._sticky_overflow
+
+    def slot_generations(self) -> np.ndarray:
+        """Return an atomic snapshot copy of per-slot generation counters."""
+        with self._lock:
+            return self._slot_gen.copy()
 
     def reset_sticky_overflow(self) -> None:
-        self._sticky_overflow = False
+        with self._lock:
+            self._sticky_overflow = False
 
     def enroll_in_place(self, skill_id: str, delta_z_i64: np.ndarray) -> int:
         sid = str(skill_id)
-        if sid in self._tombstones:
-            raise ValueError(f"Sticky C* tombstone blocks re-enrollment of {sid!r}.")
+        if isinstance(delta_z_i64, np.ma.MaskedArray):
+            raise ValueError("delta_z_i64 must not be a MaskedArray.")
+
         def _reject_bools_deep(obj: object) -> None:
             if isinstance(obj, (str, bytes, bytearray, memoryview)):
                 raise ValueError(f"delta_z_i64 must be integer, not {type(obj).__name__}")
@@ -250,29 +305,33 @@ class StaticGraphSentinelBank:
             raise ValueError("uint64 delta_z_i64 >= 2^63 cannot be cast to signed int64 without wraparound")
         arr = np.asarray(raw_dz, dtype=np.int64)
         _require(arr.shape == (self.d_out,), f"Expected shape ({self.d_out},), got {arr.shape}")
-        if sid in self._skill_to_slot:
-            slot = self._skill_to_slot[sid]
-        else:
-            free = [i for i in range(self.k_max) if not bool(self._slot_active[i])]
-            if not free:
-                raise ValueError(f"Static bank full (k_max={self.k_max}).")
-            slot = free[0]
-            self._skill_to_slot[sid] = slot
-        self._delta_z[slot, :] = arr
-        self._slot_active[slot] = True
-        self._slot_gen[slot] += 1
-        return slot
+        with self._lock:
+            if sid in self._tombstones:
+                raise ValueError(f"Sticky C* tombstone blocks re-enrollment of {sid!r}.")
+            if sid in self._skill_to_slot:
+                slot = self._skill_to_slot[sid]
+            else:
+                free = [i for i in range(self.k_max) if not bool(self._slot_active[i])]
+                if not free:
+                    raise ValueError(f"Static bank full (k_max={self.k_max}).")
+                slot = free[0]
+                self._skill_to_slot[sid] = slot
+            self._delta_z[slot, :] = arr
+            self._slot_active[slot] = True
+            self._slot_gen[slot] += 1
+            return slot
 
     def excise_in_place(self, skill_id: str) -> bool:
         sid = str(skill_id)
-        self._tombstones.add(sid)
-        slot = self._skill_to_slot.pop(sid, None)
-        if slot is None:
-            return False
-        self._delta_z[slot, :] = 0
-        self._slot_active[slot] = False
-        self._slot_gen[slot] += 1
-        return True
+        with self._lock:
+            self._tombstones.add(sid)
+            slot = self._skill_to_slot.pop(sid, None)
+            if slot is None:
+                return False
+            self._delta_z[slot, :] = 0
+            self._slot_active[slot] = False
+            self._slot_gen[slot] += 1
+            return True
 
     def forward_static_graph_replay(
         self,
@@ -280,45 +339,143 @@ class StaticGraphSentinelBank:
         slot_mask: np.ndarray,
         *,
         quantum_bits: int = 12,
+        expected_slot_gen: Optional[np.ndarray] = None,
+        sticky_across_calls: bool = False,
     ) -> Tuple[np.ndarray, bool]:
-        """Fixed-shape static replay preserving exact `-0.0` bit patterns on zero delta (`V9-M03`)."""
-        base = np.asarray(base_f32, dtype=np.float32)
+        """Fixed-shape static replay preserving exact `-0.0` bit patterns on zero delta (`V9-M03`).
+
+        Per-request sticky `symL1` containment prevents an overflowing request/row from
+        poisoning subsequent clean requests (`sticky_overflow` records audit observability
+        without cross-tenant DoS unless `sticky_across_calls=True`). Pass `expected_slot_gen`
+        to mask out any slot whose generation rotated concurrently.
+        """
+        qb = require_strict_int(quantum_bits, "quantum_bits", min_value=0, max_value=30)
+        if isinstance(base_f32, np.ma.MaskedArray) or isinstance(slot_mask, np.ma.MaskedArray):
+            raise ValueError("base_f32 and slot_mask must not be MaskedArray.")
+        base_raw = np.asarray(base_f32)
+        if base_raw.dtype == np.bool_ or base_raw.dtype.kind not in "fiu":
+            raise ValueError(f"base_f32 must have real numeric dtype, got {base_raw.dtype}.")
+        base = np.asarray(base_raw, dtype=np.float32)
         _require(base.shape == (self.d_out,), f"Expected base shape ({self.d_out},)")
         mask = np.asarray(slot_mask, dtype=np.bool_)
         _require(mask.shape == (self.k_max,), f"Expected slot_mask shape ({self.k_max},)")
-        eff = mask & self._slot_active
+        exp_gen: Optional[np.ndarray] = None
+        if expected_slot_gen is not None:
+            exp_raw = np.asarray(expected_slot_gen)
+            if exp_raw.dtype == np.bool_ or not np.issubdtype(exp_raw.dtype, np.integer):
+                raise ValueError("expected_slot_gen must have integer dtype.")
+            exp_gen = np.asarray(exp_raw, dtype=np.int64)
+            _require(exp_gen.shape == (self.k_max,), f"Expected expected_slot_gen shape ({self.k_max},)")
 
-        if self._sticky_overflow:
-            return base.copy(), True
+        with self._lock:
+            if sticky_across_calls and self._sticky_overflow:
+                return base.copy(), True
+            eff = mask & self._slot_active
+            if exp_gen is not None:
+                eff = eff & (self._slot_gen == exp_gen)
+            active_indices = np.flatnonzero(eff)
+            active_deltas = self._delta_z[active_indices].copy() if active_indices.size > 0 else None
+
+        if active_deltas is None:
+            return base.copy(), False
 
         acc = np.zeros((self.d_out,), dtype=np.int64)
         l1_u = np.zeros((self.d_out,), dtype=np.uint64)
         cap_u = np.uint64(self.sym_l1_cap)
         ovf = False
-        for s in range(self.k_max):
-            if not bool(eff[s]):
-                continue
-            dz = self._delta_z[s]
+        for row_i in range(int(active_deltas.shape[0])):
+            dz = active_deltas[row_i]
             # Unsigned uint64 magnitude avoids INT64_MIN (-2^63) signed np.abs wraparound (C02-F02!)
             u = dz.view(np.uint64)
             abs_u = np.where(dz < 0, (~u) + np.uint64(1), u)
             if bool(np.any(abs_u > cap_u)) or bool(np.any(abs_u > (cap_u - l1_u))):
                 ovf = True
-                self._sticky_overflow = True
+                with self._lock:
+                    self._sticky_overflow = True
                 break
             l1_u = l1_u + abs_u
             acc = acc + dz
 
         if ovf:
             return base.copy(), True
-        # Skip-not-multiply on zero coordinates: exact `-0.0` bit preservation!
+        # Skip-not-multiply on zero (or underflowing-to-zero) coordinates: exact `-0.0` bit preservation!
         nz = acc != 0
         if not bool(np.any(nz)):
             return base.copy(), False
+        scale = np.float32(1.0 / float(1 << qb))
+        delta_nz = acc[nz].astype(np.float32) * scale
+        eff_nz_sub = delta_nz != np.float32(0.0)
+        if not bool(np.any(eff_nz_sub)):
+            return base.copy(), False
         out = base.copy()
-        scale = np.float32(1.0 / float(1 << int(quantum_bits)))
-        out[nz] = base[nz] + acc[nz].astype(np.float32) * scale
+        nz_idx = np.flatnonzero(nz)[eff_nz_sub]
+        out[nz_idx] = base[nz_idx] + delta_nz[eff_nz_sub]
         return out, False
+
+    def forward_static_graph_replay_batch(
+        self,
+        base_batch_f32: np.ndarray,
+        slot_mask_batch: np.ndarray,
+        *,
+        quantum_bits: int = 12,
+        expected_slot_gen: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Per-row fault-contained batch replay (`B=N == B=1`, zero cross-row overflow DoS)."""
+        qb = require_strict_int(quantum_bits, "quantum_bits", min_value=0, max_value=30)
+        if isinstance(base_batch_f32, np.ma.MaskedArray) or isinstance(slot_mask_batch, np.ma.MaskedArray):
+            raise ValueError("base_batch_f32 and slot_mask_batch must not be MaskedArray.")
+        b_arr = np.asarray(base_batch_f32, dtype=np.float32)
+        m_arr = np.asarray(slot_mask_batch, dtype=np.bool_)
+        _require(b_arr.ndim == 2 and b_arr.shape[1] == self.d_out, f"Expected base_batch shape (B, {self.d_out})")
+        _require(m_arr.shape == (b_arr.shape[0], self.k_max), f"Expected slot_mask_batch shape ({b_arr.shape[0]}, {self.k_max})")
+        exp_gen: Optional[np.ndarray] = None
+        if expected_slot_gen is not None:
+            exp_gen = np.asarray(expected_slot_gen, dtype=np.int64)
+            _require(exp_gen.shape == (self.k_max,), f"Expected expected_slot_gen shape ({self.k_max},)")
+        with self._lock:
+            snap_active = self._slot_active.copy()
+            snap_gen = self._slot_gen.copy()
+            snap_dz = self._delta_z.copy()
+        n_rows = int(b_arr.shape[0])
+        out = b_arr.copy()
+        ovf_rows = np.zeros((n_rows,), dtype=np.bool_)
+        cap_u = np.uint64(self.sym_l1_cap)
+        scale = np.float32(1.0 / float(1 << qb))
+        any_ovf = False
+        for i in range(n_rows):
+            eff = m_arr[i] & snap_active
+            if exp_gen is not None:
+                eff = eff & (snap_gen == exp_gen)
+            idxs = np.flatnonzero(eff)
+            if idxs.size == 0:
+                continue
+            acc = np.zeros((self.d_out,), dtype=np.int64)
+            l1_u = np.zeros((self.d_out,), dtype=np.uint64)
+            row_ovf = False
+            for s in idxs:
+                dz = snap_dz[s]
+                u = dz.view(np.uint64)
+                abs_u = np.where(dz < 0, (~u) + np.uint64(1), u)
+                if bool(np.any(abs_u > cap_u)) or bool(np.any(abs_u > (cap_u - l1_u))):
+                    row_ovf = True
+                    any_ovf = True
+                    break
+                l1_u = l1_u + abs_u
+                acc = acc + dz
+            if row_ovf:
+                ovf_rows[i] = True
+                continue
+            nz = acc != 0
+            if bool(np.any(nz)):
+                delta_nz = acc[nz].astype(np.float32) * scale
+                eff_nz_sub = delta_nz != np.float32(0.0)
+                if bool(np.any(eff_nz_sub)):
+                    nz_idx = np.flatnonzero(nz)[eff_nz_sub]
+                    out[i, nz_idx] = b_arr[i, nz_idx] + delta_nz[eff_nz_sub]
+        if any_ovf:
+            with self._lock:
+                self._sticky_overflow = True
+        return out, ovf_rows
 
 
 # =============================================================================

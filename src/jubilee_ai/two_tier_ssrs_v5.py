@@ -18,6 +18,7 @@ from fractions import Fraction
 import hashlib
 import math
 import struct
+import threading
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
@@ -108,7 +109,10 @@ def _exact_int_to_scaled_float64(arr: np.ndarray, denom: int) -> np.ndarray:
     if arr.dtype == np.int64 and denom <= (1 << 100):
         out = arr.astype(np.float64) / float(denom)
     else:
-        vals = [float(Fraction(int(v), denom)) for v in arr.flat]
+        try:
+            vals = [float(Fraction(int(v), denom)) for v in arr.flat]
+        except OverflowError as exc:
+            raise ValueError("Scaled sufficient statistic overflowed float64") from exc
         out = np.array(vals, dtype=np.float64).reshape(arr.shape)
     _require(bool(np.all(np.isfinite(out))), "Scaled sufficient statistic overflowed float64")
     return out
@@ -185,7 +189,9 @@ class IntegerSufficientStatisticBank:
         _require(self._commons_gram.shape == (self._d, self._d), "commons_gram shape mismatch")
         _require(self._commons_moment.shape == (self._d, self._c), "commons_moment shape mismatch")
         _require(self._commons_counts.shape == (self._c,), "commons_counts shape mismatch")
+        _require(int(np.min(self._commons_counts)) >= 0, "commons_class_counts must be non-negative")
 
+        self._lock = threading.RLock()
         self._tenants: Dict[int, SSRSTenantStats] = {}
         self._excised: Set[int] = set()
         # Running exact integer accumulators (always identical to cold canonical sum!)
@@ -195,10 +201,14 @@ class IntegerSufficientStatisticBank:
         self._acc_n = self._commons_n
 
     def quantize_features(self, X: np.ndarray) -> np.ndarray:
+        if isinstance(X, np.ma.MaskedArray):
+            raise ValueError("MaskedArray is forbidden in IntegerSufficientStatisticBank")
         X_arr = require_finite_array(X, "X", ndim=2, expected_shape=(None, self._d), dtype=np.float64)
         if X_arr.shape[0] == 0:
             return np.zeros((0, self._d), dtype=np.int64)
         max_abs_x = float(np.max(np.abs(X_arr)))
+        # Reject extreme features whose Gram matrix X^T X would overflow binary64 during readout (`W2-09-S06-F05`)
+        _require(max_abs_x <= 1e140, f"X magnitude ({max_abs_x:g}) exceeds safe float64 Gram bound (1e140)")
         # Exact int64 fast path when |X| * scale < 2^52 (zero float rounding or int64 overflow)
         if max_abs_x < float(1 << 52) / float(self._scale):
             return np.rint(X_arr * float(self._scale)).astype(np.int64)
@@ -210,6 +220,8 @@ class IntegerSufficientStatisticBank:
 
     def _compute_stats(self, tenant_id: int, X: np.ndarray, y: np.ndarray) -> SSRSTenantStats:
         Xq = self.quantize_features(X)
+        if isinstance(y, np.ma.MaskedArray):
+            raise ValueError("MaskedArray is forbidden for y")
         y_arr = require_finite_array(y, "y", dtype=np.int64).reshape(-1)
         _require(y_arr.size == Xq.shape[0] and y_arr.size >= 1, "y length mismatch")
         _require(int(np.min(y_arr)) >= 0 and int(np.max(y_arr)) < self._c, "y out of class range")
@@ -245,46 +257,48 @@ class IntegerSufficientStatisticBank:
         )
 
     def enroll_tenant(self, tenant_id: int, X: np.ndarray, y: np.ndarray) -> bool:
-        """Enroll revocable tenant stats (sticky `C*`: excised tenant IDs can never re-enroll)."""
+        """Enroll revocable tenant stats (thread-safe & sticky `C*`: excised tenant IDs can never re-enroll)."""
         require_strict_int(tenant_id, "tenant_id")
         tid = int(tenant_id)
-        if tid in self._excised:
-            return False
         stats = self._compute_stats(tid, X, y)
-        new_gram = self._acc_gram
-        new_moment = self._acc_moment
-        new_counts = self._acc_counts
-        new_n = self._acc_n
-        if tid in self._tenants:
-            old = self._tenants[tid]
-            new_gram = _exact_int_sub(new_gram, old.gram_int)
-            new_moment = _exact_int_sub(new_moment, old.moment_int)
-            new_counts = _exact_int_sub(new_counts, old.class_counts)
-            new_n -= old.n_samples
-        new_gram = _exact_int_add(new_gram, stats.gram_int)
-        new_moment = _exact_int_add(new_moment, stats.moment_int)
-        new_counts = _exact_int_add(new_counts, stats.class_counts)
-        new_n += stats.n_samples
-        self._tenants[tid] = stats
-        self._acc_gram = new_gram
-        self._acc_moment = new_moment
-        self._acc_counts = new_counts
-        self._acc_n = new_n
-        return True
+        with self._lock:
+            if tid in self._excised:
+                return False
+            new_gram = self._acc_gram
+            new_moment = self._acc_moment
+            new_counts = self._acc_counts
+            new_n = self._acc_n
+            if tid in self._tenants:
+                old = self._tenants[tid]
+                new_gram = _exact_int_sub(new_gram, old.gram_int)
+                new_moment = _exact_int_sub(new_moment, old.moment_int)
+                new_counts = _exact_int_sub(new_counts, old.class_counts)
+                new_n -= old.n_samples
+            new_gram = _exact_int_add(new_gram, stats.gram_int)
+            new_moment = _exact_int_add(new_moment, stats.moment_int)
+            new_counts = _exact_int_add(new_counts, stats.class_counts)
+            new_n += stats.n_samples
+            self._tenants[tid] = stats
+            self._acc_gram = new_gram
+            self._acc_moment = new_moment
+            self._acc_counts = new_counts
+            self._acc_n = new_n
+            return True
 
     def excise_tenant(self, tenant_id: int) -> bool:
-        """Exact `O(d^2)` subtractive excision with sticky `C*` tombstone (`DelSHA == 0`)."""
+        """Thread-safe exact `O(d^2)` subtractive excision with sticky `C*` tombstone (`DelSHA == 0`)."""
         require_strict_int(tenant_id, "tenant_id")
         tid = int(tenant_id)
-        self._excised.add(tid)
-        old = self._tenants.pop(tid, None)
-        if old is None:
-            return False
-        self._acc_gram = _exact_int_sub(self._acc_gram, old.gram_int)
-        self._acc_moment = _exact_int_sub(self._acc_moment, old.moment_int)
-        self._acc_counts = _exact_int_sub(self._acc_counts, old.class_counts)
-        self._acc_n -= old.n_samples
-        return True
+        with self._lock:
+            self._excised.add(tid)
+            old = self._tenants.pop(tid, None)
+            if old is None:
+                return False
+            self._acc_gram = _exact_int_sub(self._acc_gram, old.gram_int)
+            self._acc_moment = _exact_int_sub(self._acc_moment, old.moment_int)
+            self._acc_counts = _exact_int_sub(self._acc_counts, old.class_counts)
+            self._acc_n -= old.n_samples
+            return True
 
     def promote_exogenous_commons(self, X_public: np.ndarray, y_public: np.ndarray, *, is_exogenous: bool) -> None:
         """Adopt consented/public stats into permanent commons (H1 guard requires literal `is_exogenous=True`)."""
@@ -294,83 +308,164 @@ class IntegerSufficientStatisticBank:
             )
         _require(is_exogenous is True, "H1 guard: permanent commons promotion requires exogenous non-revocable source")
         st = self._compute_stats(-1, X_public, y_public)
-        self._commons_gram = _exact_int_add(self._commons_gram, st.gram_int)
-        self._commons_moment = _exact_int_add(self._commons_moment, st.moment_int)
-        self._commons_counts = _exact_int_add(self._commons_counts, st.class_counts)
-        self._commons_n += st.n_samples
-        self._acc_gram = _exact_int_add(self._acc_gram, st.gram_int)
-        self._acc_moment = _exact_int_add(self._acc_moment, st.moment_int)
-        self._acc_counts = _exact_int_add(self._acc_counts, st.class_counts)
-        self._acc_n += st.n_samples
+        with self._lock:
+            self._commons_gram = _exact_int_add(self._commons_gram, st.gram_int)
+            self._commons_moment = _exact_int_add(self._commons_moment, st.moment_int)
+            self._commons_counts = _exact_int_add(self._commons_counts, st.class_counts)
+            self._commons_n += st.n_samples
+            self._acc_gram = _exact_int_add(self._acc_gram, st.gram_int)
+            self._acc_moment = _exact_int_add(self._acc_moment, st.moment_int)
+            self._acc_counts = _exact_int_add(self._acc_counts, st.class_counts)
+            self._acc_n += st.n_samples
 
     def active_tenant_ids(self) -> Tuple[int, ...]:
-        return tuple(sorted(self._tenants.keys()))
+        with self._lock:
+            return tuple(sorted(self._tenants.keys()))
 
     def state_digest(self) -> str:
         """Canonical SHA-256 over the exact pooled integer sufficient statistics."""
-        h = hashlib.sha256()
-        in_i64 = (
-            self._acc_gram.dtype == np.int64
-            and self._acc_moment.dtype == np.int64
-            and self._acc_counts.dtype == np.int64
-            and _INT64_MIN <= self._acc_n <= _INT64_MAX
+        with self._lock:
+            h = hashlib.sha256()
+            in_i64 = (
+                self._acc_gram.dtype == np.int64
+                and self._acc_moment.dtype == np.int64
+                and self._acc_counts.dtype == np.int64
+                and _INT64_MIN <= self._acc_n <= _INT64_MAX
+            )
+            if in_i64:
+                h.update(b"SSRS_V5_M01")
+                h.update(struct.pack("<qqq", self._d, self._c, self._acc_n))
+                h.update(np.ascontiguousarray(self._acc_gram, dtype=np.int64).tobytes())
+                h.update(np.ascontiguousarray(self._acc_moment, dtype=np.int64).tobytes())
+                h.update(np.ascontiguousarray(self._acc_counts, dtype=np.int64).tobytes())
+            else:
+                h.update(b"SSRS_V5_M01_WIDE")
+                h.update(_encode_bigint_tlv(self._d))
+                h.update(_encode_bigint_tlv(self._c))
+                h.update(_encode_bigint_tlv(self._acc_n))
+                for arr in (self._acc_gram, self._acc_moment, self._acc_counts):
+                    for v in arr.flat:
+                        h.update(_encode_bigint_tlv(int(v)))
+            return h.hexdigest()
+
+    def _solve_ridge_with_mean_locked(
+        self, ridge_lambda: float
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
+        n = int(self._acc_n)
+        if n <= 0:
+            return (
+                np.zeros((self._d, self._c), dtype=np.float64),
+                np.zeros(self._c, dtype=np.float64),
+                np.zeros(self._d, dtype=np.float64),
+                np.zeros(self._c, dtype=np.float64),
+                0,
+            )
+        # Exact arbitrary-precision integer centering eliminates float64 cancellation on offset features (`W2-09-S06-F05`)!
+        G_py = [[int(self._acc_gram[i, j]) for j in range(self._d)] for i in range(self._d)]
+        M_py = [[int(self._acc_moment[i, c]) for c in range(self._c)] for i in range(self._d)]
+        c_py = [int(self._acc_counts[c]) for c in range(self._c)]
+        sum_x_py = [sum(M_py[i]) for i in range(self._d)]
+
+        gc_denom = n * self._scale * self._scale
+        mc_denom = n * self._scale
+        G_c = np.empty((self._d, self._d), dtype=np.float64)
+        for i in range(self._d):
+            sxi = sum_x_py[i]
+            for j in range(i, self._d):
+                num = n * G_py[i][j] - sxi * sum_x_py[j]
+                try:
+                    val = float(Fraction(num, gc_denom))
+                except OverflowError as exc:
+                    raise ValueError("Centered Gram statistic overflowed float64") from exc
+                G_c[i, j] = val
+                G_c[j, i] = val
+        M_c = np.empty((self._d, self._c), dtype=np.float64)
+        for i in range(self._d):
+            sxi = sum_x_py[i]
+            for c in range(self._c):
+                num = n * M_py[i][c] - sxi * c_py[c]
+                try:
+                    M_c[i, c] = float(Fraction(num, mc_denom))
+                except OverflowError as exc:
+                    raise ValueError("Centered moment statistic overflowed float64") from exc
+        mu_x = np.empty(self._d, dtype=np.float64)
+        for i in range(self._d):
+            try:
+                mu_x[i] = float(Fraction(sum_x_py[i], mc_denom))
+            except OverflowError as exc:
+                raise ValueError("Feature mean overflowed float64") from exc
+        counts = np.array([float(v) for v in c_py], dtype=np.float64)
+        _require(
+            bool(np.all(np.isfinite(G_c))) and bool(np.all(np.isfinite(M_c))) and bool(np.all(np.isfinite(mu_x))),
+            "Centered Ridge statistics overflowed float64",
         )
-        if in_i64:
-            h.update(b"SSRS_V5_M01")
-            h.update(struct.pack("<qqq", self._d, self._c, self._acc_n))
-            h.update(np.ascontiguousarray(self._acc_gram, dtype=np.int64).tobytes())
-            h.update(np.ascontiguousarray(self._acc_moment, dtype=np.int64).tobytes())
-            h.update(np.ascontiguousarray(self._acc_counts, dtype=np.int64).tobytes())
-        else:
-            h.update(b"SSRS_V5_M01_WIDE")
-            h.update(_encode_bigint_tlv(self._d))
-            h.update(_encode_bigint_tlv(self._c))
-            h.update(_encode_bigint_tlv(self._acc_n))
-            for arr in (self._acc_gram, self._acc_moment, self._acc_counts):
-                for v in arr.flat:
-                    h.update(_encode_bigint_tlv(int(v)))
-        return h.hexdigest()
-
-    def solve_ridge_head(self, ridge_lambda: float = 1.0) -> Tuple[np.ndarray, np.ndarray]:
-        """Solve exact live-pooled multi-class Ridge readout `(W, b)` from integer statistics.
-
-        Returns `(W, b)` with `W` of shape `(d, C)` and `b` of shape `(C,)` using centered
-        mean statistics derived strictly from `(acc_gram, acc_moment, acc_counts, acc_n)`.
-        """
-        require_finite_float(ridge_lambda, "ridge_lambda")
-        _require(ridge_lambda > 0.0, "ridge_lambda must be strictly positive")
-        G = _exact_int_to_scaled_float64(self._acc_gram, self._scale * self._scale)
-        M = _exact_int_to_scaled_float64(self._acc_moment, self._scale)
-        n = max(1, self._acc_n)
-        mu_x = np.sum(M, axis=1) / float(n)
-        G_c = G - float(n) * np.outer(mu_x, mu_x)
-        counts = _exact_int_to_scaled_float64(self._acc_counts, 1)
-        # Centered target cross-covariance X_c^T Y_c = M - outer(mu_x, counts)
-        M_c = M - np.outer(mu_x, counts)
         A = G_c + float(ridge_lambda) * np.eye(self._d, dtype=np.float64)
         W = np.linalg.solve(A, M_c)
         b = (counts / float(n)) - mu_x @ W
-        return W, b
+        return W, b, mu_x, counts, n
 
-    def solve_lda_head(self, ridge_lambda: float = 1.0) -> Tuple[np.ndarray, np.ndarray]:
-        """Solve exact live-pooled regularized LDA readout `(W, b)` from integer statistics."""
+    def solve_ridge_head(self, ridge_lambda: float = 1.0) -> Tuple[np.ndarray, np.ndarray]:
+        """Solve exact live-pooled multi-class Ridge readout `(W, b)` using cancellation-free exact integer centering."""
         require_finite_float(ridge_lambda, "ridge_lambda")
         _require(ridge_lambda > 0.0, "ridge_lambda must be strictly positive")
-        G = _exact_int_to_scaled_float64(self._acc_gram, self._scale * self._scale)
-        M = _exact_int_to_scaled_float64(self._acc_moment, self._scale)
-        counts = _exact_int_to_scaled_float64(self._acc_counts, 1)
-        n = max(1, self._acc_n)
-        means = np.zeros((self._d, self._c), dtype=np.float64)
-        between = np.zeros((self._d, self._d), dtype=np.float64)
-        for cls in range(self._c):
-            if counts[cls] > 0.0:
-                means[:, cls] = M[:, cls] / counts[cls]
-                between = between + counts[cls] * np.outer(means[:, cls], means[:, cls])
-        cov = (G - between) / float(n) + float(ridge_lambda) * np.eye(self._d, dtype=np.float64)
-        W = np.linalg.solve(cov, means)
-        priors = np.maximum(counts, 1e-12) / float(n)
-        b = -0.5 * np.sum(means * W, axis=0) + np.log(priors)
-        return W, b
+        with self._lock:
+            W, b, _mu_x, _counts, _n = self._solve_ridge_with_mean_locked(float(ridge_lambda))
+            return W, b
+
+    def solve_lda_head(self, ridge_lambda: float = 1.0) -> Tuple[np.ndarray, np.ndarray]:
+        """Solve exact live-pooled regularized LDA readout `(W, b)` using cancellation-free exact integer within-class scatter."""
+        require_finite_float(ridge_lambda, "ridge_lambda")
+        _require(ridge_lambda > 0.0, "ridge_lambda must be strictly positive")
+        with self._lock:
+            n = int(self._acc_n)
+            if n <= 0:
+                return (
+                    np.zeros((self._d, self._c), dtype=np.float64),
+                    np.full(self._c, math.log(1e-12), dtype=np.float64),
+                )
+            G_py = [[int(self._acc_gram[i, j]) for j in range(self._d)] for i in range(self._d)]
+            M_py = [[int(self._acc_moment[i, c]) for c in range(self._c)] for i in range(self._d)]
+            c_py = [int(self._acc_counts[c]) for c in range(self._c)]
+            active_cls = [c for c in range(self._c) if c_py[c] > 0]
+            counts = np.array([float(v) for v in c_py], dtype=np.float64)
+            means = np.zeros((self._d, self._c), dtype=np.float64)
+            for c in active_cls:
+                denom_c = c_py[c] * self._scale
+                for i in range(self._d):
+                    try:
+                        means[i, c] = float(Fraction(M_py[i][c], denom_c))
+                    except OverflowError as exc:
+                        raise ValueError("LDA class mean overflowed float64") from exc
+
+            # Compute exact within-class scatter S_W = (G - sum_{c} m_c m_c^T / n_c) / (n * scale^2)
+            # in arbitrary-precision integer/rational arithmetic before converting to float64 (`W2-09-S06-F05`)!
+            sw_scale_denom = n * self._scale * self._scale
+            lcm_c = math.lcm(*(c_py[c] for c in active_cls)) if active_cls else 1
+            use_lcm = lcm_c.bit_length() <= 4096
+            mults = {c: lcm_c // c_py[c] for c in active_cls} if use_lcm else {}
+            sw = np.empty((self._d, self._d), dtype=np.float64)
+            for i in range(self._d):
+                for j in range(i, self._d):
+                    if use_lcm:
+                        num = lcm_c * G_py[i][j] - sum(mults[c] * M_py[i][c] * M_py[j][c] for c in active_cls)
+                        q_val = Fraction(num, lcm_c * sw_scale_denom)
+                    else:
+                        q_val = (
+                            Fraction(G_py[i][j], 1)
+                            - sum((Fraction(M_py[i][c] * M_py[j][c], c_py[c]) for c in active_cls), Fraction(0, 1))
+                        ) / sw_scale_denom
+                    try:
+                        v = float(q_val)
+                    except OverflowError as exc:
+                        raise ValueError("LDA within-class scatter overflowed float64") from exc
+                    sw[i, j] = v
+                    sw[j, i] = v
+            _require(bool(np.all(np.isfinite(sw))) and bool(np.all(np.isfinite(means))), "LDA statistics overflowed float64")
+            cov = sw + float(ridge_lambda) * np.eye(self._d, dtype=np.float64)
+            W = np.linalg.solve(cov, means)
+            priors = np.maximum(counts, 1e-12) / float(n)
+            b = -0.5 * np.sum(means * W, axis=0) + np.log(priors)
+            return W, b
 
     def predict_ridge(
         self,
@@ -379,11 +474,18 @@ class IntegerSufficientStatisticBank:
         ridge_lambda: float = 1.0,
         support_mask: Optional[np.ndarray] = None,
     ) -> np.ndarray:
-        """Predict class labels using the exact live-pooled Ridge head (optional `V5-M02` support filter)."""
-        W, b = self.solve_ridge_head(ridge_lambda=ridge_lambda)
-        X_arr = np.asarray(X, dtype=np.float64)
-        require_finite_array(X_arr, "X")
-        logits = X_arr @ W + b[None, :]
+        """Predict class labels using the exact live-pooled Ridge head (centered inference avoids offset cancellation)."""
+        require_finite_float(ridge_lambda, "ridge_lambda")
+        _require(ridge_lambda > 0.0, "ridge_lambda must be strictly positive")
+        if isinstance(X, np.ma.MaskedArray):
+            raise ValueError("MaskedArray is forbidden for X")
+        X_arr = require_finite_array(X, "X", ndim=2, expected_shape=(None, self._d), dtype=np.float64)
+        with self._lock:
+            W, b, mu_x, counts, n = self._solve_ridge_with_mean_locked(float(ridge_lambda))
+        if n > 0:
+            logits = (X_arr - mu_x[None, :]) @ W + (counts / float(n))[None, :]
+        else:
+            logits = X_arr @ W + b[None, :]
         if support_mask is not None:
             return public_support_filter_predict(logits, support_mask)
         return np.argmax(logits, axis=1).astype(np.int64)
@@ -402,6 +504,9 @@ def submodular_consent_coverage_select(
     """Greedy `(1 - 1/e)` monotone submodular consent allocation (`V5-M02`)."""
     require_strict_int(quota, "quota")
     _require(quota >= 0, "quota must be >= 0")
+    clean_weights: Dict[int, float] = {}
+    for ck, cw in concept_weights.items():
+        clean_weights[ck] = require_finite_float(cw, f"concept_weights[{ck!r}]", min_value=0.0)
     chosen: List[int] = []
     covered: Set[int] = set()
     used: Set[int] = set()
@@ -412,7 +517,7 @@ def submodular_consent_coverage_select(
         for i, cset in enumerate(donor_concepts):
             if i in used:
                 continue
-            gain = sum(float(concept_weights.get(c, 1.0)) for c in cset if c not in covered)
+            gain = sum(clean_weights.get(c, 1.0) for c in cset if c not in covered)
             if gain > best_gain:
                 best_gain = gain
                 best_i = i
@@ -431,7 +536,11 @@ def public_support_filter_predict(logits: np.ndarray, support_mask: np.ndarray) 
     Selects strictly over supported indices with finite scores; returns `-1` (explicit abstention)
     for any row that has no finite usable score within the remaining public support.
     """
-    L = np.asarray(logits, dtype=np.float64)
+    if isinstance(logits, np.ma.MaskedArray) or isinstance(support_mask, np.ma.MaskedArray):
+        raise ValueError("MaskedArray is forbidden in public_support_filter_predict")
+    raw_l = np.asarray(logits)
+    _require(raw_l.dtype.kind in ("f", "i", "u"), f"logits must be numeric (got dtype={raw_l.dtype})")
+    L = np.asarray(raw_l, dtype=np.float64)
     raw_mask = np.asarray(support_mask)
     _require(raw_mask.dtype == np.bool_, "support_mask must be a boolean array")
     mask = raw_mask.reshape(-1)
@@ -456,9 +565,10 @@ def public_support_filter_predict(logits: np.ndarray, support_mask: np.ndarray) 
 
 
 class VersionedTwoTierDirectory:
-    """Epoch-versioned two-tier directory with foreign noninterference & sticky erasures (`V5-M03`)."""
+    """Thread-safe epoch-versioned two-tier directory with atomic epoch adoption & sticky erasures (`V5-M03`)."""
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self._public_epoch: int = 0
         self._public_payload: Dict[int, bytes] = {}
         self._private_rows: Dict[int, List[bytes]] = {}
@@ -466,40 +576,53 @@ class VersionedTwoTierDirectory:
 
     @property
     def public_epoch(self) -> int:
-        return self._public_epoch
+        with self._lock:
+            return self._public_epoch
 
     def adopt_public_epoch(self, public_entries: Dict[int, bytes]) -> int:
-        self._public_epoch += 1
-        self._public_payload = {int(k): bytes(v) for k, v in public_entries.items()}
-        return self._public_epoch
+        if not isinstance(public_entries, dict):
+            raise TypeError(f"public_entries must be a dict, got {type(public_entries).__name__}.")
+        # Validate and copy ALL entries BEFORE mutating _public_epoch or _public_payload (`W2-09-S06-F08`)
+        new_payload: Dict[int, bytes] = {}
+        for k, v in public_entries.items():
+            ik = require_strict_int(k, "public_entries key")
+            if not isinstance(v, (bytes, bytearray, memoryview)):
+                raise TypeError(f"public_entries[{ik}] must be bytes-like, got {type(v).__name__}.")
+            new_payload[ik] = bytes(v)
+        with self._lock:
+            self._public_epoch += 1
+            self._public_payload = new_payload
+            return self._public_epoch
 
     def write_private(self, owner_id: int, payload: bytes) -> bool:
-        require_strict_int(owner_id, "owner_id")
-        oid = int(owner_id)
-        if oid in self._excised_owners:
-            return False
-        rows = self._private_rows.setdefault(oid, [])
+        oid = require_strict_int(owner_id, "owner_id")
+        if not isinstance(payload, (bytes, bytearray, memoryview)):
+            raise TypeError(f"payload must be bytes-like, got {type(payload).__name__}.")
         raw = bytes(payload)
-        if raw not in rows:  # Idempotent delayed write retries (`V5-M03`)
-            rows.append(raw)
-        return True
+        with self._lock:
+            if oid in self._excised_owners:
+                return False
+            rows = self._private_rows.setdefault(oid, [])
+            if raw not in rows:  # Idempotent delayed write retries (`V5-M03`)
+                rows.append(raw)
+            return True
 
     def excise_owner(self, owner_id: int) -> None:
-        require_strict_int(owner_id, "owner_id")
-        oid = int(owner_id)
-        self._excised_owners.add(oid)
-        self._private_rows.pop(oid, None)
+        oid = require_strict_int(owner_id, "owner_id")
+        with self._lock:
+            self._excised_owners.add(oid)
+            self._private_rows.pop(oid, None)
 
     def read_port(self, owner_id: int, expected_epoch: int) -> Tuple[bool, Tuple[int, int], Tuple[bytes, ...]]:
-        """Validate `(epoch, owner_row_count)` stamp and return foreign-isolated port bytes."""
-        require_strict_int(owner_id, "owner_id")
-        require_strict_int(expected_epoch, "expected_epoch")
-        if int(expected_epoch) != self._public_epoch:
-            return False, (self._public_epoch, 0), ()
-        oid = int(owner_id)
-        priv = tuple(self._private_rows.get(oid, ())) if oid not in self._excised_owners else ()
-        pub = tuple(self._public_payload[k] for k in sorted(self._public_payload))
-        return True, (self._public_epoch, len(priv)), pub + priv
+        """Atomically validate `(epoch, owner_row_count)` stamp and return foreign-isolated port bytes."""
+        oid = require_strict_int(owner_id, "owner_id")
+        exp = require_strict_int(expected_epoch, "expected_epoch")
+        with self._lock:
+            if exp != self._public_epoch:
+                return False, (self._public_epoch, 0), ()
+            priv = tuple(self._private_rows.get(oid, ())) if oid not in self._excised_owners else ()
+            pub = tuple(self._public_payload[k] for k in sorted(self._public_payload))
+            return True, (self._public_epoch, len(priv)), pub + priv
 
 
 def exact_reflection_budget_width(
@@ -520,35 +643,41 @@ def exact_reflection_budget_width(
 
 
 class MultiSiteOrthogonalRobeCascade:
-    """Multi-layer (`L >= 2`) routed Householder robe cascade with exact LIFO pull-off (`V5-M04`)."""
+    """Thread-safe multi-layer (`L >= 2`) routed Householder robe cascade with atomic LIFO pull-off (`V5-M04`)."""
 
     def __init__(self, weights: Sequence[np.ndarray]) -> None:
         _require(len(weights) >= 2, "cascade requires at least 2 frozen layers")
-        self._weights = [np.asarray(W, dtype=np.float64).copy() for W in weights]
-        for idx, W in enumerate(self._weights):
-            require_finite_array(W, f"W[{idx}]")
-            _require(W.ndim == 2, f"W[{idx}] must be 2D")
+        self._lock = threading.RLock()
+        self._weights = [require_finite_array(W, f"W[{idx}]", ndim=2, dtype=np.float64).copy() for idx, W in enumerate(weights)]
         self._robes: Dict[int, HouseholderRobe] = {}
 
     def install_site(self, site_idx: int, axis: np.ndarray) -> None:
-        require_strict_int(site_idx, "site_idx")
-        _require(0 <= site_idx < len(self._weights), "site_idx out of range")
-        self._robes[int(site_idx)] = HouseholderRobe(axis)
+        s_idx = require_strict_int(site_idx, "site_idx", min_value=0, max_value=len(self._weights) - 1)
+        robe = HouseholderRobe(axis)
+        with self._lock:
+            self._robes[s_idx] = robe
 
     def pull_off_site(self, site_idx: int) -> bool:
-        require_strict_int(site_idx, "site_idx")
-        return self._robes.pop(int(site_idx), None) is not None
+        s_idx = require_strict_int(site_idx, "site_idx", min_value=0, max_value=len(self._weights) - 1)
+        with self._lock:
+            return self._robes.pop(s_idx, None) is not None
 
     def pull_off_all_lifo(self) -> None:
-        for site_idx in sorted(list(self._robes.keys()), reverse=True):
-            self._robes.pop(site_idx, None)
+        with self._lock:
+            for site_idx in sorted(list(self._robes.keys()), reverse=True):
+                self._robes.pop(site_idx, None)
 
     def forward(self, x: np.ndarray, *, apply_relu: bool = True) -> np.ndarray:
-        h = np.asarray(x, dtype=np.float64)
-        require_finite_array(h, "x")
+        if type(apply_relu) is not bool:
+            raise ValueError("apply_relu must be bool")
+        h = require_finite_array(x, "x", dtype=np.float64)
+        # Snapshot the entire active robe dictionary atomically so forward() never sees mixed-epoch robes (`W2-09-S06-F08`)!
+        with self._lock:
+            robes_snap = dict(self._robes)
         for idx, W in enumerate(self._weights):
-            if idx in self._robes:
-                h = self._robes[idx].apply(h)
+            robe = robes_snap.get(idx)
+            if robe is not None:
+                h = robe.apply(h)
             h = h @ W.T
             if apply_relu and idx + 1 < len(self._weights):
                 h = np.maximum(h, 0.0)

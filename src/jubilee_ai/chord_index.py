@@ -20,12 +20,16 @@ Zero `assert` statements (`python -O -B` safe). Pure NumPy + stdlib runtime.
 """
 from __future__ import annotations
 
+import atexit
 import bisect
 import ctypes
 import hashlib
+import hmac
 import math
 import os
+import secrets
 import shutil
+import stat
 import struct
 import subprocess
 import tempfile
@@ -75,7 +79,8 @@ def _key(s: str) -> bytes:
 def _number(z: Any) -> float:
     if type(z) not in (float, int) or not math.isfinite(z):
         raise ValueError("finite scalar required")
-    return float(z)
+    f = float(z)
+    return 0.0 if f == 0.0 else f
 
 
 def _nat(z: Any) -> int:
@@ -357,13 +362,96 @@ def _isqrt_ceil_u64_vec(arr_u64: np.ndarray) -> np.ndarray:
 
 _NATIVE_CHORD_CACHE: Dict[str, Optional[ctypes.CDLL]] = {}
 _NATIVE_CHORD_LOCK = threading.Lock()
+_NATIVE_CHORD_TEMPDIRS: List[str] = []
+
+
+def _cleanup_native_chord_tempdirs() -> None:
+    for td in list(_NATIVE_CHORD_TEMPDIRS):
+        try:
+            shutil.rmtree(td, ignore_errors=True)
+        except OSError:
+            pass
+
+
+atexit.register(_cleanup_native_chord_tempdirs)
+
+
+def _load_verified_chord_cdll(lib_path: Path, expected_size: int, expected_sha256: str) -> Optional[ctypes.CDLL]:
+    """Load a freshly compiled CHORD binary using pinned-handle SHA-256 verification (`W2-09-S04-F03`).
+
+    Rejects symlinks, NTFS reparse points/junctions, hardlinks (`st_nlink > 1`), and concurrent
+    modifications (holding `FILE_SHARE_READ` on Windows or `O_NOFOLLOW` fd on POSIX across `CDLL`).
+    """
+    path = lib_path.absolute()
+    try:
+        if path.resolve(strict=True) != path:
+            return None
+        st = os.lstat(str(path))
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            return None
+        if os.name == "nt" and bool(getattr(st, "st_file_attributes", 0) & 0x0400):
+            return None
+    except OSError:
+        return None
+
+    if os.name == "nt":
+        import _winapi
+        import msvcrt
+
+        try:
+            # FILE_SHARE_READ only: blocks concurrent write-race TOCTOU until LoadLibrary maps the image.
+            handle = _winapi.CreateFile(
+                str(path), _winapi.GENERIC_READ, 1, 0, _winapi.OPEN_EXISTING, 128, 0
+            )
+            with os.fdopen(msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY), "rb") as stream:
+                fst = os.fstat(stream.fileno())
+                if not stat.S_ISREG(fst.st_mode) or fst.st_nlink > 1:
+                    return None
+                data = stream.read(expected_size + 1)
+                if len(data) != expected_size or not hmac.compare_digest(
+                    hashlib.sha256(data).hexdigest(), expected_sha256
+                ):
+                    return None
+                return ctypes.CDLL(str(path))
+        except OSError:
+            return None
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode) or fst.st_nlink > 1:
+                return None
+            chunks: List[bytes] = []
+            remaining = expected_size + 1
+            while remaining > 0:
+                chunk = os.read(fd, remaining)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            data = b"".join(chunks)
+            if len(data) != expected_size or not hmac.compare_digest(
+                hashlib.sha256(data).hexdigest(), expected_sha256
+            ):
+                return None
+            proc_fd = Path(f"/proc/self/fd/{fd}")
+            target = str(proc_fd) if proc_fd.exists() else str(path)
+            return ctypes.CDLL(target)
+        finally:
+            os.close(fd)
+    except OSError:
+        return None
 
 
 def load_native_chord_lib(compiler: Optional[str] = None) -> Optional[ctypes.CDLL]:
-    """Optionally compile and cache ``csrc/jubilee_chord.c`` for bare-metal C99 ``int8`` hi8 scanning.
+    """Optionally compile and load freestanding C99 ``csrc/jubilee_chord.c`` in a private directory.
 
-    Returns ``None`` cleanly when no C99 compiler is available so pure-NumPy offline mode
-    always works with zero external dependencies.
+    NEVER trusts pre-existing binaries in shared ``%TEMP%`` (`W2-09-S04-F03`). Compiles into a fresh
+    private process-owned directory with a unique random filename and loads with strict
+    ``resolve(strict=True)`` + ``FILE_SHARE_READ`` / ``O_NOFOLLOW`` SHA-256 pinning, failing closed
+    to ``None`` (pure-NumPy offline mode) on any anomaly.
     """
     cache_key = compiler or "__auto__"
     with _NATIVE_CHORD_LOCK:
@@ -371,47 +459,91 @@ def load_native_chord_lib(compiler: Optional[str] = None) -> Optional[ctypes.CDL
             return _NATIVE_CHORD_CACHE[cache_key]
 
         c_src = Path(__file__).resolve().parent / "csrc" / "jubilee_chord.c"
-        if not c_src.is_file():
+        try:
+            if not c_src.is_file() or c_src.resolve(strict=True) != c_src.absolute():
+                _NATIVE_CHORD_CACHE[cache_key] = None
+                return None
+            st_src = os.lstat(str(c_src))
+            if stat.S_ISLNK(st_src.st_mode) or not stat.S_ISREG(st_src.st_mode):
+                _NATIVE_CHORD_CACHE[cache_key] = None
+                return None
+            src_bytes = c_src.read_bytes()
+        except OSError:
             _NATIVE_CHORD_CACHE[cache_key] = None
             return None
 
         cc_candidates: List[str] = []
         if compiler:
-            cc_candidates.append(compiler)
+            resolved_cc = shutil.which(compiler)
+            if resolved_cc:
+                cc_candidates.append(resolved_cc)
+            elif Path(compiler).is_file():
+                cc_candidates.append(compiler)
         else:
             for name in ("clang", "gcc", "cc"):
                 found = shutil.which(name)
                 if found:
                     cc_candidates.append(found)
-            elan_clang = (
-                Path.home()
-                / ".elan"
-                / "toolchains"
-                / "leanprover--lean4---v4.36.0"
-                / "bin"
-                / ("clang.exe" if os.name == "nt" else "clang")
-            )
-            if elan_clang.is_file():
-                cc_candidates.append(str(elan_clang))
+            elan_root = Path.home() / ".elan" / "toolchains"
+            if elan_root.is_dir():
+                clang_name = "clang.exe" if os.name == "nt" else "clang"
+                for tc in sorted(elan_root.iterdir(), reverse=True):
+                    cand = tc / "bin" / clang_name
+                    if cand.is_file():
+                        cc_candidates.append(str(cand))
 
         if not cc_candidates:
             _NATIVE_CHORD_CACHE[cache_key] = None
             return None
 
-        from .splice_radix import _compile_and_verify_native_shared_lib
+        suffix = ".dll" if os.name == "nt" else ".so"
+        src_hash = hashlib.sha256(src_bytes).hexdigest()[:16]
+        try:
+            priv_dir = Path(tempfile.mkdtemp(prefix="jubilee_chord_priv_")).resolve(strict=True)
+            _NATIVE_CHORD_TEMPDIRS.append(str(priv_dir))
+            if os.name != "nt":
+                os.chmod(str(priv_dir), 0o700)
+        except OSError:
+            _NATIVE_CHORD_CACHE[cache_key] = None
+            return None
 
-        lib_path = _compile_and_verify_native_shared_lib(
-            c_src,
-            "jubilee_chord",
-            cc_candidates,
-            (["-march=native", "-fopenmp"], ["-march=native"], []),
-        )
-        if lib_path is None:
+        lib_path = priv_dir / f"jubilee_chord_{src_hash}_{secrets.token_hex(8)}{suffix}"
+        compiled = False
+        expected_size = 0
+        expected_sha = ""
+        for cc in cc_candidates:
+            for extra_flags in (["-march=native", "-fopenmp"], ["-march=native"], []):
+                cmd = [cc, "-std=c99", "-O3", *extra_flags, "-shared"]
+                if os.name != "nt":
+                    cmd.append("-fPIC")
+                cmd.extend([str(c_src), "-o", str(lib_path)])
+                try:
+                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+                except OSError:
+                    continue
+                if proc.returncode == 0 and lib_path.is_file():
+                    try:
+                        bin_bytes = lib_path.read_bytes()
+                        if len(bin_bytes) > 0:
+                            expected_size = len(bin_bytes)
+                            expected_sha = hashlib.sha256(bin_bytes).hexdigest()
+                            compiled = True
+                            break
+                    except OSError:
+                        continue
+            if compiled:
+                break
+
+        if not compiled:
+            _NATIVE_CHORD_CACHE[cache_key] = None
+            return None
+
+        lib = _load_verified_chord_cdll(lib_path, expected_size, expected_sha)
+        if lib is None:
             _NATIVE_CHORD_CACHE[cache_key] = None
             return None
 
         try:
-            lib = ctypes.CDLL(str(lib_path))
             p = ctypes.c_void_p
             u32 = ctypes.c_uint32
             i64 = ctypes.c_int64
@@ -1437,9 +1569,13 @@ class FixedAnchorChordIndex:
             b_t = np.ascontiguousarray(b_clean.T, dtype=np.float64)
             b_t.setflags(write=False)
             self._basis_t_f64: Optional[np.ndarray] = b_t
+            b_abs_t = np.ascontiguousarray(np.abs(b_t), dtype=np.float64)
+            b_abs_t.setflags(write=False)
+            self._abs_basis_t_f64: Optional[np.ndarray] = b_abs_t
         else:
             self._basis_f64 = None
             self._basis_t_f64 = None
+            self._abs_basis_t_f64 = None
 
         if poles is None:
             q_poles = make_epoch0_poles(dim, n_poles, seed=seed)
@@ -1504,6 +1640,7 @@ class FixedAnchorChordIndex:
         self._slab_cache_rev: int = -1
         self._mut_epoch: int = 0
         self._slab_cache_epoch: int = -1
+        self._basis_exact_int: Optional[List[List[int]]] = None
 
     @property
     def n_poles(self) -> int:
@@ -1516,6 +1653,184 @@ class FixedAnchorChordIndex:
     @property
     def prefix_dim(self) -> Optional[int]:
         return self._prefix_dim
+
+    def _get_basis_exact_ints(self) -> List[List[int]]:
+        """Lazily convert ``self._basis_t_f64`` to exact common-denominator dyadic integers."""
+        if self._basis_exact_int is None:
+            assert_basis = self._basis_t_f64
+            if assert_basis is None:
+                return []
+            d = self.dim
+            ratios = [[float(assert_basis[r, c]).as_integer_ratio() for c in range(d)] for r in range(d)]
+            max_den = max(den for row in ratios for _, den in row)
+            self._basis_exact_int = [
+                [num * (max_den // den) for num, den in row]
+                for row in ratios
+            ]
+        return self._basis_exact_int
+
+    def _quantize_transformed_exact_bigint(self, vec_1d: np.ndarray) -> np.ndarray:
+        """Exact arbitrary-precision dyadic basis product + Q15 midpoint ties-to-even rounding (`W1-10-S01-F01`)."""
+        d = self.dim
+        if vec_1d.dtype.kind == "f":
+            if not np.isfinite(vec_1d).all():
+                raise ValueError("nonfinite vector")
+            ratios = [float(x).as_integer_ratio() for x in vec_1d]
+            den = max(t for _, t in ratios)
+            vx = [m * (den // t) for m, t in ratios]
+        else:
+            vx = [int(x) for x in vec_1d]
+        b_ints = self._get_basis_exact_ints()
+        ys = [0] * d
+        for k in range(d):
+            vk = vx[k]
+            if vk == 0:
+                continue
+            row_b = b_ints[k]
+            for j in range(d):
+                ys[j] += vk * row_b[j]
+        norm2 = sum(y * y for y in ys)
+        if not norm2:
+            raise ValueError("zero vector")
+        out: List[int] = []
+        for y in ys:
+            n = S2 * y * y
+            u = math.isqrt(n // norm2)
+            gap = 4 * n - (2 * u + 1) ** 2 * norm2
+            u += int(gap > 0 or (gap == 0 and u % 2 == 1))
+            out.append(-u if y < 0 else u)
+        res = np.array(out, dtype=np.int16)
+        res.setflags(write=False)
+        return res
+
+    def _quantize_single_with_basis(self, vec: Any) -> np.ndarray:
+        """Batch-size-invariant Q15 quantization with basis transform (`W1-10-S01-F01`)."""
+        if self._basis_t_f64 is None:
+            return quantize_q15(vec, self.dim)
+        raw_in = np.asarray(vec)
+        if raw_in.dtype.kind not in "fiu" or raw_in.dtype.itemsize > 8 or raw_in.size != self.dim:
+            raise ValueError("invalid embedding")
+        raw_in = raw_in.reshape(-1)
+        if raw_in.dtype.kind == "f" and not np.isfinite(raw_in).all():
+            raise ValueError("invalid embedding")
+        if not np.any(raw_in):
+            raise ValueError("zero vector")
+        if raw_in.dtype in _FAST_QUANT_DTYPES and self._abs_basis_t_f64 is not None:
+            af = raw_in.astype(np.float64, copy=False)
+            abs_af = np.abs(af)
+            in_max = float(abs_af.max())
+            if 1e-100 <= in_max <= 1e100:
+                t_vec = af @ self._basis_t_f64
+                abs_dot = abs_af @ self._abs_basis_t_f64
+                if np.isfinite(t_vec).all() and np.isfinite(abs_dot).all():
+                    abs_t = np.abs(t_vec)
+                    max_abs = float(abs_t.max())
+                    if 1e-100 <= max_abs <= 1e100 and max_abs >= in_max * 1e-6:
+                        _, exp = math.frexp(max_abs)
+                        scaled = np.ldexp(t_vec, -exp)
+                        norm2_f = float(np.dot(scaled, scaled))
+                        if norm2_f > 0.0 and math.isfinite(norm2_f):
+                            norm_f = math.sqrt(norm2_f)
+                            # Higham forward-error bound on DGEMV/DGEMM dot-product cancellation (`W2-09-S04-F02`)
+                            gamma_d = 4.0 * float(max(1, self.dim)) * 2.220446049250313e-16
+                            err_scaled = np.ldexp(abs_dot * gamma_d, -exp)
+                            err_norm = float(math.sqrt(float(np.dot(err_scaled, err_scaled))))
+                            if math.isfinite(err_norm) and err_norm < 0.01 * norm_f:
+                                inv_norm = float(S) / norm_f
+                                y = inv_norm * scaled
+                                abs_y = np.abs(y)
+                                rounded_abs = np.rint(abs_y)
+                                err_y = (
+                                    2.0
+                                    * inv_norm
+                                    * (err_scaled + (np.abs(scaled) * (err_norm / norm_f)))
+                                    + 1e-4
+                                )
+                                if (
+                                    float((np.abs(abs_y - rounded_abs) + err_y).max()) <= 0.4995
+                                    and float(rounded_abs.max()) <= float(S)
+                                ):
+                                    res = np.copysign(rounded_abs, t_vec).astype(np.int16)
+                                    res.setflags(write=False)
+                                    return res
+        return self._quantize_transformed_exact_bigint(raw_in)
+
+    def _quantize_batch_with_basis(self, vecs: Any) -> np.ndarray:
+        """Batch-size-invariant Q15 quantization with basis transform (`W1-10-S01-F01`, `W2-09-S04-F02`)."""
+        if self._basis_t_f64 is None:
+            return _quantize_q15_batch(np.asarray(vecs), self.dim)
+        arr = np.asarray(vecs)
+        if arr.ndim != 2 or arr.shape[1] != self.dim or arr.dtype.kind not in "fiu" or arr.dtype.itemsize > 8:
+            raise ValueError("invalid batch embeddings")
+        n = arr.shape[0]
+        if n == 0:
+            out_empty = np.empty((0, self.dim), dtype=np.int16)
+            out_empty.setflags(write=False)
+            return out_empty
+        if arr.dtype.kind == "f" and not np.isfinite(arr).all():
+            raise ValueError("invalid batch embeddings")
+        out = np.empty((n, self.dim), dtype=np.int16)
+        if arr.dtype not in _FAST_QUANT_DTYPES or self._abs_basis_t_f64 is None:
+            for i in range(n):
+                out[i] = self._quantize_transformed_exact_bigint(arr[i])
+            out.setflags(write=False)
+            return out
+        af = arr.astype(np.float64, copy=False)
+        abs_af = np.abs(af)
+        in_max = abs_af.max(axis=1)
+        if bool(np.any(in_max == 0.0)):
+            raise ValueError("zero vector")
+        t_mat = af @ self._basis_t_f64
+        abs_dot_mat = abs_af @ self._abs_basis_t_f64
+        finite_row = np.all(np.isfinite(t_mat), axis=1) & np.all(np.isfinite(abs_dot_mat), axis=1)
+        abs_t = np.abs(t_mat)
+        max_abs = np.where(finite_row, abs_t.max(axis=1), 0.0)
+        well_scaled = (
+            finite_row
+            & (in_max >= 1e-100)
+            & (in_max <= 1e100)
+            & (max_abs >= 1e-100)
+            & (max_abs <= 1e100)
+            & (max_abs >= in_max * 1e-6)
+        )
+        fast_idx = np.flatnonzero(well_scaled)
+        fallback_idx = list(np.flatnonzero(~well_scaled).tolist())
+        if fast_idx.size > 0:
+            sub = t_mat[fast_idx]
+            sub_abs_dot = abs_dot_mat[fast_idx]
+            _, exps = np.frexp(max_abs[fast_idx])
+            scaled = np.ldexp(sub, -exps[:, None])
+            norm2 = np.einsum("ij,ij->i", scaled, scaled)
+            norm = np.sqrt(norm2)
+            gamma_d = 4.0 * float(max(1, self.dim)) * 2.220446049250313e-16
+            err_scaled = np.ldexp(sub_abs_dot * gamma_d, -exps[:, None])
+            err_norm = np.sqrt(np.einsum("ij,ij->i", err_scaled, err_scaled))
+            inv_norm = float(S) / norm
+            y = scaled * inv_norm[:, None]
+            abs_y = np.abs(y)
+            rounded_abs = np.rint(abs_y)
+            err_y = (
+                2.0
+                * inv_norm[:, None]
+                * (err_scaled + np.abs(scaled) * (err_norm / norm)[:, None])
+                + 1e-4
+            )
+            safe = (
+                np.isfinite(err_norm)
+                & (err_norm < 0.01 * norm)
+                & ((np.abs(abs_y - rounded_abs) + err_y).max(axis=1) <= 0.4995)
+                & (rounded_abs.max(axis=1) <= float(S))
+            )
+            ok_pos = np.flatnonzero(safe)
+            if ok_pos.size > 0:
+                out[fast_idx[ok_pos]] = np.copysign(rounded_abs[ok_pos], sub[ok_pos]).astype(np.int16)
+            bad_pos = np.flatnonzero(~safe)
+            if bad_pos.size > 0:
+                fallback_idx.extend(fast_idx[bad_pos].tolist())
+        for i in fallback_idx:
+            out[i] = self._quantize_transformed_exact_bigint(arr[i])
+        out.setflags(write=False)
+        return out
 
     def _transform_single(self, vec: Any) -> Any:
         if self._basis_t_f64 is None:
@@ -1741,7 +2056,7 @@ class FixedAnchorChordIndex:
         """Deterministically quantize ``vec`` to Q15 and enroll ``sid`` into its Epoch-0 cell."""
         key_sid = _string(sid)
         role = f"skill_role:{key_sid}" if role_key is None else _string(role_key)
-        x = quantize_q15(self._transform_single(vec), self.dim)
+        x = self._quantize_single_with_basis(vec)
         x_f64 = x.astype(np.float64)
         ps = np.rint(self._poles_f64 @ x_f64).astype(np.int64)
         cell = int(np.argmax(ps))
@@ -1809,8 +2124,7 @@ class FixedAnchorChordIndex:
         if n == 0:
             return []
 
-        raw_vecs = self._transform_batch(np.asarray(vectors))
-        q_mat = _quantize_q15_batch(raw_vecs, self.dim)
+        q_mat = self._quantize_batch_with_basis(vectors)
         if q_mat.shape[0] != n:
             raise ValueError("vectors row count must match sids length")
 
@@ -1950,7 +2264,7 @@ class FixedAnchorChordIndex:
         if n_probe is not None and (type(n_probe) is not int or n_probe < 1):
             raise ValueError("n_probe must be positive int or None")
 
-        q = quantize_q15(self._transform_single(query), self.dim)
+        q = self._quantize_single_with_basis(query)
         q_f64 = q.astype(np.float64)
         q2 = dot_q15(q, q)
         angles = np.rint(self._poles_f64 @ q_f64).astype(np.int64)
@@ -2283,7 +2597,7 @@ class FixedAnchorChordIndex:
                 if n_probe is not None
                 else min(len(active_slabs), max(1, int(math.isqrt(len(self.poles)))))
             )
-            ann_cells: List[Tuple[int, int, int, _CellSlab]] = []
+            ann_cells: List[Tuple[int, int, _CellSlab]] = []
             for slab in active_slabs:
                 cid = slab.cell_id
                 u = _exact_upper_bound(
@@ -2298,13 +2612,14 @@ class FixedAnchorChordIndex:
                     slab.head_hi,
                     slab.max_tail_r2,
                 )
-                ann_cells.append((-u, -int(angles[cid]), cid, slab))
-            ann_cells.sort(key=lambda t: (t[0], t[1], t[2]))
+                # Strictly obey documented (-chord_bound, pole_index) tie order (W1-10-S01-F06)
+                ann_cells.append((-u, cid, slab))
+            ann_cells.sort(key=lambda t: (t[0], t[1]))
             selected = ann_cells[:probe_limit]
             stats["cells_pruned"] = len(ann_cells) - len(selected)
-            stats["blocks_pruned"] = sum(len(item[3].blocks) for item in ann_cells[probe_limit:])
+            stats["blocks_pruned"] = sum(len(item[2].blocks) for item in ann_cells[probe_limit:])
 
-            for neg_u, _, cid, slab in selected:
+            for neg_u, cid, slab in selected:
                 if len(top) == top_k and (neg_u, slab.min_sid) >= top[-1]:
                     stats["cells_pruned"] += 1
                     stats["blocks_pruned"] += len(slab.blocks)

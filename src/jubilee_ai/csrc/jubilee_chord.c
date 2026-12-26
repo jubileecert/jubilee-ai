@@ -88,10 +88,10 @@ API int chord_scan(const i8 *high, const u8 *low, const u32 *e2, const i16 *q,
     return 0;
 }
 
-/* Exact integer ceil(sqrt(n)) for any 64-bit unsigned integer (zero floats). */
-static u32 chord_isqrt_ceil_u64(u64 n) {
+/* Exact integer ceil(sqrt(n)) for any 64-bit unsigned integer (zero floats, no u32 truncation). */
+static u64 chord_isqrt_ceil_u64(u64 n) {
     u64 x, y;
-    if (n == 0ULL) return 0u;
+    if (n == 0ULL) return 0ULL;
     x = 1ULL << 32;
     if (n < x) {
         x = n;
@@ -101,9 +101,34 @@ static u32 chord_isqrt_ceil_u64(u64 n) {
         if (y >= x) break;
         x = y;
     }
-    while (x * x > n) x--;
+    while (x > 0ULL && x > n / x) x--;
     if (x * x < n) x++;
-    return (u32)x;
+    return x;
+}
+
+/* ISO C99 defined floor division by 2^s (matches two's-complement arithmetic shift without UB). */
+static int chord_div_floor_pow2(int x, u8 s) {
+    int mask = (1 << s) - 1;
+    if (x >= 0) return x >> s;
+    return -(((-x) + mask) >> s);
+}
+
+/* Overflow-free check of (a - b) <= 0 and (a - b) < rhs (for rhs >= 0) for arbitrary int64 a, b. */
+static int chord_sub_le0(i64 a, i64 b) {
+    return a <= b;
+}
+
+static int chord_sub_lt_nonneg(i64 a, i64 b, i64 rhs) {
+    if (a <= b) return 1;
+    return ((u64)a - (u64)b) < (u64)rhs;
+}
+
+static i64 chord_sub_pos_sat(i64 a, i64 b) {
+    u64 diff;
+    if (a <= b) return 0LL;
+    diff = (u64)a - (u64)b;
+    if (diff > 9223372036854775807ULL) return 9223372036854775807LL;
+    return (i64)diff;
 }
 
 static u8 chord_pick_shift_row(const i16 *row, u32 d) {
@@ -224,7 +249,7 @@ API int chord_pack_hi8_adaptive(
         half = 1 << (sx - 1u);
         for (j = 0; j < d; j++) {
             int v = (int)row[j];
-            int qv = (v + half) >> sx;
+            int qv = chord_div_floor_pow2(v + half, sx);
             int r;
             if (qv > 127) qv = 127;
             if (qv < -127) qv = -127;
@@ -233,8 +258,8 @@ API int chord_pack_hi8_adaptive(
             h2 += (u64)((i64)qv * (i64)qv);
             e2 += (u64)((i64)r * (i64)r);
         }
-        sq_h2[i] = chord_isqrt_ceil_u64(h2);
-        sq_e2[i] = chord_isqrt_ceil_u64(e2);
+        sq_h2[i] = (u32)chord_isqrt_ceil_u64(h2);
+        sq_e2[i] = (u32)chord_isqrt_ceil_u64(e2);
     }
     return err;
 }
@@ -291,7 +316,7 @@ API int chord_pack_hi4_adaptive(
         half = 1 << (s4 - 1u);
         for (j = 0; j < d; j += 2u) {
             int v0 = (int)row[j];
-            int q0 = (v0 + half) >> s4;
+            int q0 = chord_div_floor_pow2(v0 + half, s4);
             int r0;
             u8 lo_nib, hi_nib = 8u;
             if (q0 > 7) q0 = 7;
@@ -302,7 +327,7 @@ API int chord_pack_hi4_adaptive(
             lo_nib = (u8)(q0 + 8);
             if (j + 1u < d) {
                 int v1 = (int)row[j + 1u];
-                int q1 = (v1 + half) >> s4;
+                int q1 = chord_div_floor_pow2(v1 + half, s4);
                 int r1;
                 if (q1 > 7) q1 = 7;
                 if (q1 < -7) q1 = -7;
@@ -313,8 +338,8 @@ API int chord_pack_hi4_adaptive(
             }
             prow[j >> 1] = (u8)(lo_nib | (hi_nib << 4));
         }
-        sq_h4[i] = chord_isqrt_ceil_u64(h2);
-        sq_e4[i] = chord_isqrt_ceil_u64(e2);
+        sq_h4[i] = (u32)chord_isqrt_ceil_u64(h2);
+        sq_e4[i] = (u32)chord_isqrt_ceil_u64(e2);
     }
     return err;
 }
@@ -339,7 +364,7 @@ API int chord_scan_hi8_adaptive(
     i64 *score,
     u32 *out_refined_count
 ) {
-    i8 q_hi[65536];
+    i8 q_hi[2048];
     u8 sq;
     int q_half;
     u64 q2 = 0ULL;
@@ -363,18 +388,18 @@ API int chord_scan_hi8_adaptive(
     q_half = 1 << (sq - 1u);
     for (j = 0; j < d; j++) {
         int v = (int)q_i16[j];
-        int qv = (v + q_half) >> sq;
+        int qv = chord_div_floor_pow2(v + q_half, sq);
         int r;
         if (qv > 127) qv = 127;
         if (qv < -127) qv = -127;
-        q_hi[j] = (i8)qv;
+        if (j < 2048u) q_hi[j] = (i8)qv;
         r = v - qv * (1 << sq);
         q2 += (u64)((i64)v * (i64)v);
         eq2 += (u64)((i64)r * (i64)r);
     }
     if (q2 == 0ULL) return -3;
-    sq_q2 = chord_isqrt_ceil_u64(q2);
-    sq_eq = chord_isqrt_ceil_u64(eq2);
+    sq_q2 = (u32)chord_isqrt_ceil_u64(q2);
+    sq_eq = (u32)chord_isqrt_ceil_u64(eq2);
 
 #ifdef _OPENMP
     if (n >= 4096u && top_k > 0u && omp_get_max_threads() > 1) {
@@ -417,11 +442,20 @@ API int chord_scan_hi8_adaptive(
                     err = -4;
                     continue;
                 }
-                for (jj = 0; jj < d; jj++) {
-                    c += (int)hrow[jj] * (int)q_hi[jj];
+                if (d <= 2048u) {
+                    for (jj = 0; jj < d; jj++) {
+                        c += (int)hrow[jj] * (int)q_hi[jj];
+                    }
+                } else {
+                    for (jj = 0; jj < d; jj++) {
+                        int qv = chord_div_floor_pow2((int)q_i16[jj] + q_half, sq);
+                        if (qv > 127) qv = 127;
+                        if (qv < -127) qv = -127;
+                        c += (int)hrow[jj] * qv;
+                    }
                 }
-                ub = ((i64)c * (1LL << (sx + sq)))
-                   + ((i64)((u64)sq_eq * (u64)sq_h2[ii]) * (1LL << sx))
+                ub = (i64)c * (1LL << (sx + sq))
+                   + ((i64)sq_eq * (i64)sq_h2[ii]) * (1LL << sx)
                    + ((i64)sq_q2 * (i64)sq_e2[ii]);
                 if (ub < lfloor) {
                     keep[ii] = 0u;
@@ -459,11 +493,20 @@ API int chord_scan_hi8_adaptive(
             int c = 0;
             i64 ub, exact_dot;
             if (sx < 5u || sx > 8u) return -4;
-            for (j = 0; j < d; j++) {
-                c += (int)hrow[j] * (int)q_hi[j];
+            if (d <= 2048u) {
+                for (j = 0; j < d; j++) {
+                    c += (int)hrow[j] * (int)q_hi[j];
+                }
+            } else {
+                for (j = 0; j < d; j++) {
+                    int qv = chord_div_floor_pow2((int)q_i16[j] + q_half, sq);
+                    if (qv > 127) qv = 127;
+                    if (qv < -127) qv = -127;
+                    c += (int)hrow[j] * qv;
+                }
             }
-            ub = ((i64)c * (1LL << (sx + sq)))
-               + ((i64)((u64)sq_eq * (u64)sq_h2[i]) * (1LL << sx))
+            ub = (i64)c * (1LL << (sx + sq))
+               + ((i64)sq_eq * (i64)sq_h2[i]) * (1LL << sx)
                + ((i64)sq_q2 * (i64)sq_e2[i]);
             if (ub < floor_val) {
                 keep[i] = 0u;
@@ -512,7 +555,7 @@ API int chord_scan_hi4_hi8_cascade(
     u32 *out_s1_surv,
     u32 *out_s2_surv
 ) {
-    i8 q_hi[65536];
+    i8 q_hi[2048];
     u8 sq;
     int q_half;
     u64 q2 = 0ULL;
@@ -537,18 +580,18 @@ API int chord_scan_hi4_hi8_cascade(
     q_half = 1 << (sq - 1u);
     for (j = 0; j < d; j++) {
         int v = (int)q_i16[j];
-        int qv = (v + q_half) >> sq;
+        int qv = chord_div_floor_pow2(v + q_half, sq);
         int r;
         if (qv > 127) qv = 127;
         if (qv < -127) qv = -127;
-        q_hi[j] = (i8)qv;
+        if (j < 2048u) q_hi[j] = (i8)qv;
         r = v - qv * (1 << sq);
         q2 += (u64)((i64)v * (i64)v);
         eq2 += (u64)((i64)r * (i64)r);
     }
     if (q2 == 0ULL) return -3;
-    sq_q2 = chord_isqrt_ceil_u64(q2);
-    sq_eq = chord_isqrt_ceil_u64(eq2);
+    sq_q2 = (u32)chord_isqrt_ceil_u64(q2);
+    sq_eq = (u32)chord_isqrt_ceil_u64(eq2);
 
     /* Quick 256-row strided seed when n >= 1024 and top_k > 0 */
     if (n >= 1024u && top_k > 0u) {
@@ -600,19 +643,42 @@ API int chord_scan_hi4_hi8_cascade(
                 continue;
             }
             /* Stage 1: 0.5 byte/dim hi4 x hi8 dot */
-            for (jj = 0; jj + 1u < d; jj += 2u) {
-                u8 packed = p4[jj >> 1];
-                int h0 = (int)(packed & 0x0Fu) - 8;
-                int h1 = (int)(packed >> 4) - 8;
-                c4 += h0 * (int)q_hi[jj] + h1 * (int)q_hi[jj + 1u];
+            if (d <= 2048u) {
+                for (jj = 0; jj + 1u < d; jj += 2u) {
+                    u8 packed = p4[jj >> 1];
+                    int h0 = (int)(packed & 0x0Fu) - 8;
+                    int h1 = (int)(packed >> 4) - 8;
+                    c4 += h0 * (int)q_hi[jj] + h1 * (int)q_hi[jj + 1u];
+                }
+                if (d & 1u) {
+                    u8 packed = p4[d >> 1];
+                    int h0 = (int)(packed & 0x0Fu) - 8;
+                    c4 += h0 * (int)q_hi[d - 1u];
+                }
+            } else {
+                for (jj = 0; jj + 1u < d; jj += 2u) {
+                    u8 packed = p4[jj >> 1];
+                    int h0 = (int)(packed & 0x0Fu) - 8;
+                    int h1 = (int)(packed >> 4) - 8;
+                    int qv0 = chord_div_floor_pow2((int)q_i16[jj] + q_half, sq);
+                    int qv1 = chord_div_floor_pow2((int)q_i16[jj + 1u] + q_half, sq);
+                    if (qv0 > 127) qv0 = 127;
+                    if (qv0 < -127) qv0 = -127;
+                    if (qv1 > 127) qv1 = 127;
+                    if (qv1 < -127) qv1 = -127;
+                    c4 += h0 * qv0 + h1 * qv1;
+                }
+                if (d & 1u) {
+                    u8 packed = p4[d >> 1];
+                    int h0 = (int)(packed & 0x0Fu) - 8;
+                    int qv0 = chord_div_floor_pow2((int)q_i16[d - 1u] + q_half, sq);
+                    if (qv0 > 127) qv0 = 127;
+                    if (qv0 < -127) qv0 = -127;
+                    c4 += h0 * qv0;
+                }
             }
-            if (d & 1u) {
-                u8 packed = p4[d >> 1];
-                int h0 = (int)(packed & 0x0Fu) - 8;
-                c4 += h0 * (int)q_hi[d - 1u];
-            }
-            ub4 = ((i64)c4 * (1LL << (s4 + sq)))
-                + ((i64)((u64)sq_eq * (u64)sq_h4[ii]) * (1LL << s4))
+            ub4 = (i64)c4 * (1LL << (s4 + sq))
+                + ((i64)sq_eq * (i64)sq_h4[ii]) * (1LL << s4)
                 + ((i64)sq_q2 * (i64)sq_e4[ii]);
             if (ub4 < lfloor) {
                 keep[ii] = 0u;
@@ -634,11 +700,20 @@ API int chord_scan_hi4_hi8_cascade(
                     err = -4;
                     continue;
                 }
-                for (jj = 0; jj < d; jj++) {
-                    c8 += (int)hrow[jj] * (int)q_hi[jj];
+                if (d <= 2048u) {
+                    for (jj = 0; jj < d; jj++) {
+                        c8 += (int)hrow[jj] * (int)q_hi[jj];
+                    }
+                } else {
+                    for (jj = 0; jj < d; jj++) {
+                        int qv = chord_div_floor_pow2((int)q_i16[jj] + q_half, sq);
+                        if (qv > 127) qv = 127;
+                        if (qv < -127) qv = -127;
+                        c8 += (int)hrow[jj] * qv;
+                    }
                 }
-                ub8 = ((i64)c8 * (1LL << (s8 + sq)))
-                    + ((i64)((u64)sq_eq * (u64)sq_h8[ii]) * (1LL << s8))
+                ub8 = (i64)c8 * (1LL << (s8 + sq))
+                    + ((i64)sq_eq * (i64)sq_h8[ii]) * (1LL << s8)
                     + ((i64)sq_q2 * (i64)sq_e8[ii]);
                 if (ub8 < lfloor) {
                     keep[ii] = 0u;
@@ -707,7 +782,7 @@ API int chord_ghost_calibrate_exact_c99(
         u32 i = (u32)ii;
         const i16 *q0 = p0_i16 + (u64)i * (u64)d;
         const i16 *q1 = p1_i16 + (u64)i * (u64)d;
-        i8 q0_hi[65536];
+        i8 q0_hi[2048];
         u8 sq0 = chord_pick_shift_row(q0, d);
         int q0_half = 1 << (sq0 - 1u);
         u64 q0_2 = 0ULL, eq0_2 = 0ULL;
@@ -719,24 +794,24 @@ API int chord_ghost_calibrate_exact_c99(
 
         for (k = 0; k < d; k++) {
             int v = (int)q0[k];
-            int qv = (v + q0_half) >> sq0;
+            int qv = chord_div_floor_pow2(v + q0_half, sq0);
             int r;
             if (qv > 127) qv = 127;
             if (qv < -127) qv = -127;
-            q0_hi[k] = (i8)qv;
+            if (k < 2048u) q0_hi[k] = (i8)qv;
             r = v - qv * (1 << sq0);
             q0_2 += (u64)((i64)v * (i64)v);
             eq0_2 += (u64)((i64)r * (i64)r);
         }
-        sq_q0 = chord_isqrt_ceil_u64(q0_2);
-        sq_eq0 = chord_isqrt_ceil_u64(eq0_2);
+        sq_q0 = (u32)chord_isqrt_ceil_u64(q0_2);
+        sq_eq0 = (u32)chord_isqrt_ceil_u64(eq0_2);
 
         for (j = 0; j < n; j++) {
             u64 base;
             const i8 *hrow;
             u8 sx;
             int c = 0;
-            i64 ub0, s0, s1, adj;
+            i64 ub0, s0, s1, adj, min_s;
             if (j == i) continue;
             base = (u64)j * (u64)d;
             hrow = d0_hi8 + base;
@@ -748,13 +823,22 @@ API int chord_ghost_calibrate_exact_c99(
                 err = -4;
                 break;
             }
-            for (k = 0; k < d; k++) {
-                c += (int)hrow[k] * (int)q0_hi[k];
+            if (d <= 2048u) {
+                for (k = 0; k < d; k++) {
+                    c += (int)hrow[k] * (int)q0_hi[k];
+                }
+            } else {
+                for (k = 0; k < d; k++) {
+                    int qv = chord_div_floor_pow2((int)q0[k] + q0_half, sq0);
+                    if (qv > 127) qv = 127;
+                    if (qv < -127) qv = -127;
+                    c += (int)hrow[k] * qv;
+                }
             }
-            ub0 = ((i64)c * (1LL << (sx + sq0)))
-                + ((i64)((u64)sq_eq0 * (u64)d0_sq_h2[j]) * (1LL << sx))
+            ub0 = (i64)c * (1LL << (sx + sq0))
+                + ((i64)sq_eq0 * (i64)d0_sq_h2[j]) * (1LL << sx)
                 + ((i64)sq_q0 * (i64)d0_sq_e2[j]);
-            if (ub0 - doc_bias[j] < v2 || ub0 - doc_bias[j] <= 0LL) {
+            if (chord_sub_le0(ub0, doc_bias[j]) || chord_sub_lt_nonneg(ub0, doc_bias[j], v2)) {
                 continue;
             }
             loc_ref++;
@@ -768,7 +852,8 @@ API int chord_ghost_calibrate_exact_c99(
                     s1 += (i64)x1[k] * (i64)q1[k];
                 }
             }
-            adj = (s0 < s1 ? s0 : s1) - doc_bias[j];
+            min_s = (s0 < s1 ? s0 : s1);
+            adj = chord_sub_pos_sat(min_s, doc_bias[j]);
             if (adj <= 0LL) continue;
             if (adj > v1) {
                 v2 = v1;
@@ -808,7 +893,7 @@ API int chord_ghost_calibrate_exact_c99(
                     s0 += (i64)x0[k] * (i64)q0[k];
                     s1 += (i64)x1[k] * (i64)q1[k];
                 }
-                adj_j = (s0 < s1 ? s0 : s1) - doc_bias[j];
+                adj_j = chord_sub_pos_sat((s0 < s1 ? s0 : s1), doc_bias[j]);
                 if (adj_j <= ans) continue;
                 for (m = 0; m < n; m++) {
                     u64 base_m;
@@ -822,7 +907,7 @@ API int chord_ghost_calibrate_exact_c99(
                         t0 += (i64)y0[k] * (i64)q0[k];
                         t1 += (i64)y1[k] * (i64)q1[k];
                     }
-                    adj_m = (t0 < t1 ? t0 : t1) - doc_bias[m];
+                    adj_m = chord_sub_pos_sat((t0 < t1 ? t0 : t1), doc_bias[m]);
                     if (adj_m == adj_j) {
                         freq++;
                         if (freq > 1u) break;

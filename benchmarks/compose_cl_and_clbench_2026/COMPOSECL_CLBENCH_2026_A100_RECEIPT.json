@@ -1,0 +1,1793 @@
+{
+  "payload": {
+    "benchmark": "jubilee_v10_3_1_official_2026_composecl_and_clbench_a100",
+    "jubilee_ai_version": "10.3.3",
+    "gpu": "NVIDIA A100-SXM4-80GB",
+    "pytorch": "2.6.0+cu124",
+    "numpy": "2.2.2",
+    "compose_cl_archive_sha256": "51298cd356dd55d7c965fd75f9aca6d3db62a35c748e553a1ee1ebba18ba2121",
+    "elapsed_s": 1140.3,
+    "act1a_composecl_20task_strict_parametric": {
+      "dataset": "ComposeCL LLM-QA (official Tasks 0..19 = 2,000 items, 20 distinct topics)",
+      "backbone": "Qwen/Qwen3-4B-Base",
+      "hyperparams": "Exact ComposeCL: LoRA r=32 alpha=64 dropout=0.05 all attn+MLP, lr=5e-4, 10 epochs, BF16",
+      "frozen_base_sha256": "e81ad43b74360d441041a6a8d8ae930f55dcde60168373ff68b179f90611fb3c",
+      "frozen_base_delsha_zero": true,
+      "base_frozen": {
+        "llm_qa_t0_19_pct": 0.2,
+        "mmlu_redux_200_pct": 68.5,
+        "gsm8k_60_pct": 78.33,
+        "general_mean_pct": 73.41
+      },
+      "naive_merged_seqlora": {
+        "train_seconds": 257.4,
+        "per_task_denom": 25,
+        "mean_immediate_acc_pct": 98.8,
+        "per_task_immediate_correct": [
+          25,
+          25,
+          24,
+          25,
+          25,
+          25,
+          24,
+          23,
+          25,
+          25,
+          25,
+          24,
+          24,
+          25,
+          25,
+          25,
+          25,
+          25,
+          25,
+          25
+        ],
+        "per_task_immediate_pct": [
+          100.0,
+          100.0,
+          96.0,
+          100.0,
+          100.0,
+          100.0,
+          96.0,
+          92.0,
+          100.0,
+          100.0,
+          100.0,
+          96.0,
+          96.0,
+          100.0,
+          100.0,
+          100.0,
+          100.0,
+          100.0,
+          100.0,
+          100.0
+        ],
+        "final_t0_19_acc_pct": 24.8,
+        "final_early_t0_14_acc_pct": 11.73,
+        "final_last_t19_acc_pct": 100.0,
+        "bwt_pp": -77.89,
+        "bwt_formula": "mean(final_pct[t] - immediate_pct[t] for t in 0..18)",
+        "mmlu_redux_200_pct": 43.5,
+        "gsm8k_60_pct": 5.0,
+        "general_mean_pct": 24.25,
+        "per_task_final_correct": [
+          1,
+          0,
+          2,
+          2,
+          1,
+          2,
+          2,
+          4,
+          6,
+          2,
+          5,
+          6,
+          1,
+          4,
+          6,
+          3,
+          10,
+          21,
+          21,
+          25
+        ],
+        "per_task_final_pct": [
+          4.0,
+          0.0,
+          8.0,
+          8.0,
+          4.0,
+          8.0,
+          8.0,
+          16.0,
+          24.0,
+          8.0,
+          20.0,
+          24.0,
+          4.0,
+          16.0,
+          24.0,
+          12.0,
+          40.0,
+          84.0,
+          84.0,
+          100.0
+        ]
+      },
+      "jubilee_strict_parametric": {
+        "train_seconds": 249.2,
+        "raw_qa_text_stored_bytes": 0,
+        "task_ids_at_inference": false,
+        "per_task_denom": 25,
+        "mean_immediate_acc_pct": 94.8,
+        "per_task_immediate_correct": [
+          25,
+          25,
+          24,
+          23,
+          24,
+          24,
+          23,
+          23,
+          25,
+          24,
+          25,
+          25,
+          23,
+          24,
+          22,
+          18,
+          25,
+          23,
+          24,
+          25
+        ],
+        "per_task_immediate_pct": [
+          100.0,
+          100.0,
+          96.0,
+          92.0,
+          96.0,
+          96.0,
+          92.0,
+          92.0,
+          100.0,
+          96.0,
+          100.0,
+          100.0,
+          92.0,
+          96.0,
+          88.0,
+          72.0,
+          100.0,
+          92.0,
+          96.0,
+          100.0
+        ],
+        "track1a_argus_1centroid_final_acc_pct": 83.0,
+        "track1a_argus_1centroid_route_acc_pct": 87.2,
+        "track1a_argus_1centroid_bwt_pp": -10.53,
+        "track1a_argus_1centroid_per_task_final_correct": [
+          23,
+          20,
+          23,
+          19,
+          19,
+          24,
+          19,
+          21,
+          23,
+          22,
+          20,
+          22,
+          21,
+          21,
+          22,
+          18,
+          20,
+          20,
+          22,
+          16
+        ],
+        "track1a_argus_1centroid_per_task_final_pct": [
+          92.0,
+          80.0,
+          92.0,
+          76.0,
+          76.0,
+          96.0,
+          76.0,
+          84.0,
+          92.0,
+          88.0,
+          80.0,
+          88.0,
+          84.0,
+          84.0,
+          88.0,
+          72.0,
+          80.0,
+          80.0,
+          88.0,
+          64.0
+        ],
+        "track1a_argus_with_ood_gate_acc_pct": 74.0,
+        "track1a_argus_with_ood_gate_route_pct": 78.6,
+        "track1a_argus_ood_abstained": 65,
+        "track1b_keyhash64_zero_answer_final_acc_pct": 94.8,
+        "track1b_keyhash64_route_acc_pct": 100.0,
+        "track1b_keyhash64_per_task_final_correct": [
+          25,
+          25,
+          24,
+          23,
+          24,
+          24,
+          23,
+          23,
+          25,
+          24,
+          25,
+          25,
+          23,
+          24,
+          22,
+          18,
+          25,
+          23,
+          24,
+          25
+        ],
+        "track1b_keyhash64_per_task_final_pct": [
+          100.0,
+          100.0,
+          96.0,
+          92.0,
+          96.0,
+          96.0,
+          92.0,
+          92.0,
+          100.0,
+          96.0,
+          100.0,
+          100.0,
+          92.0,
+          96.0,
+          88.0,
+          72.0,
+          100.0,
+          92.0,
+          96.0,
+          100.0
+        ],
+        "bwt_pp": 0.0,
+        "bwt_formula": "mean(track1b_final_pct[t] - immediate_pct[t] for t in 0..18)",
+        "bwt_computed_directly": true,
+        "mmlu_redux_200_pct": 68.5,
+        "gsm8k_60_pct": 78.33,
+        "general_mean_pct": 73.41,
+        "mmlu_changed_outputs_of_200": 0,
+        "gsm8k_changed_outputs_of_60": 0,
+        "excise_t5_9_deleted_acc_pct": 0.8,
+        "excise_survivor_tasks_checked": 15,
+        "excise_survivor_max_logit_diff": 0.0
+      }
+    },
+    "act1b_composecl_100task_wall_f1_routing_25k": {
+      "LLM-QA": {
+        "n_tasks": 100,
+        "n_items": 10000,
+        "centroid_bytes_total": 204800,
+        "argus_1centroid_top1_pct": 75.08,
+        "argus_1centroid_top5_pct": 95.02,
+        "argus_in_domain_mean_cos": 0.6498,
+        "argus_general_eval_mean_cos": 0.4679,
+        "argus_in_domain_margin_mean": 0.0497,
+        "argus_general_margin_mean": 0.02,
+        "ood_gate_tau_cos": 0.6019,
+        "ood_gate_general_abstain_pct": 98.85,
+        "ood_gate_in_domain_pass_pct": 83.72,
+        "keyhash64_bytes_total": 80000,
+        "keyhash64_zero_answer_routing_pct": 100.0,
+        "keyhash64_collisions": 0,
+        "keyhash64_general_eval_false_hits": 0
+      },
+      "Real-QA": {
+        "n_tasks": 100,
+        "n_items": 5000,
+        "centroid_bytes_total": 204800,
+        "argus_1centroid_top1_pct": 24.84,
+        "argus_1centroid_top5_pct": 53.54,
+        "argus_in_domain_mean_cos": 0.5631,
+        "argus_general_eval_mean_cos": 0.5285,
+        "argus_in_domain_margin_mean": 0.0063,
+        "argus_general_margin_mean": 0.0041,
+        "ood_gate_tau_cos": 0.6297,
+        "ood_gate_general_abstain_pct": 98.85,
+        "ood_gate_in_domain_pass_pct": 10.94,
+        "keyhash64_bytes_total": 40000,
+        "keyhash64_zero_answer_routing_pct": 99.88,
+        "keyhash64_collisions": 6,
+        "keyhash64_general_eval_false_hits": 0
+      },
+      "Symbol-QA": {
+        "n_tasks": 100,
+        "n_items": 10000,
+        "centroid_bytes_total": 204800,
+        "argus_1centroid_top1_pct": 7.71,
+        "argus_1centroid_top5_pct": 24.11,
+        "argus_in_domain_mean_cos": 0.6855,
+        "argus_general_eval_mean_cos": 0.4185,
+        "argus_in_domain_margin_mean": 0.0032,
+        "argus_general_margin_mean": 0.0018,
+        "ood_gate_tau_cos": 0.5384,
+        "ood_gate_general_abstain_pct": 98.85,
+        "ood_gate_in_domain_pass_pct": 99.69,
+        "keyhash64_bytes_total": 80000,
+        "keyhash64_zero_answer_routing_pct": 100.0,
+        "keyhash64_collisions": 0,
+        "keyhash64_general_eval_false_hits": 0
+      }
+    },
+    "act2_composecl_300task_25k_external_memory_and_excision": {
+      "Symbol-QA": {
+        "track_disclosure": "NON_PARAMETRIC_EXTERNAL_CONTINUAL_MEMORY (explicitly distinct from weight-only ComposeCL)",
+        "n_tasks": 100,
+        "n_items": 10000,
+        "enroll_ms": 547.57,
+        "query_mean_ms": 0.57,
+        "r1_across_100_tasks_300q_pct": 100.0,
+        "qwen3_4b_e2e_boxed_acc_100tasks_300q_pct": 89.67,
+        "excised_tasks": "T10..T29 (20 tasks)",
+        "excised_items_count": 2000,
+        "excise_ms": 28.32,
+        "splice_hot_eq_cold_delsha_zero": true,
+        "splice_ed25519_proofs_verified": "10/10",
+        "splice_1bit_tampers_caught": "10/10",
+        "splice_median_proof_bytes": 1004,
+        "excised_answer_leaks_of_100": 0,
+        "sticky_cstar_zombies_blocked": "50/50",
+        "surviving_80tasks_r1_pct": 100.0
+      },
+      "LLM-QA": {
+        "track_disclosure": "NON_PARAMETRIC_EXTERNAL_CONTINUAL_MEMORY (explicitly distinct from weight-only ComposeCL)",
+        "n_tasks": 100,
+        "n_items": 10000,
+        "enroll_ms": 663.4,
+        "query_mean_ms": 0.665,
+        "r1_across_100_tasks_300q_pct": 100.0,
+        "qwen3_4b_e2e_boxed_acc_100tasks_300q_pct": 95.0,
+        "excised_tasks": "T10..T29 (20 tasks)",
+        "excised_items_count": 2000,
+        "excise_ms": 35.09,
+        "splice_hot_eq_cold_delsha_zero": true,
+        "splice_ed25519_proofs_verified": "10/10",
+        "splice_1bit_tampers_caught": "10/10",
+        "splice_median_proof_bytes": 1020,
+        "excised_answer_leaks_of_100": 0,
+        "sticky_cstar_zombies_blocked": "50/50",
+        "surviving_80tasks_r1_pct": 100.0
+      },
+      "Real-QA": {
+        "track_disclosure": "NON_PARAMETRIC_EXTERNAL_CONTINUAL_MEMORY (explicitly distinct from weight-only ComposeCL)",
+        "n_tasks": 100,
+        "n_items": 5000,
+        "enroll_ms": 387.73,
+        "query_mean_ms": 0.378,
+        "r1_across_100_tasks_300q_pct": 99.67,
+        "qwen3_4b_e2e_boxed_acc_100tasks_300q_pct": 90.33,
+        "excised_tasks": "T10..T29 (20 tasks)",
+        "excised_items_count": 1000,
+        "excise_ms": 20.66,
+        "splice_hot_eq_cold_delsha_zero": true,
+        "splice_ed25519_proofs_verified": "10/10",
+        "splice_1bit_tampers_caught": "10/10",
+        "splice_median_proof_bytes": 987,
+        "excised_answer_leaks_of_100": 2,
+        "sticky_cstar_zombies_blocked": "50/50",
+        "surviving_80tasks_r1_pct": 100.0
+      }
+    },
+    "act3_clbench_1_0_live_sqlite_drift_qwen3_8b": {
+      "official_clbench_live_sqlite_executed": true,
+      "dataset_repo": "continual-learning-benchmark/continual-learning-bench-data",
+      "backbone": "Qwen/Qwen3-8B",
+      "frozen_qwen3_8b_sha256": "fa38fd4d14eb7ced4f8e2e97b6e4be2d2478c161d8a914e67c1c3391bffd4fbd",
+      "frozen_qwen3_8b_delsha_zero": true,
+      "products_db_mb": 397.91,
+      "products_drifted_db_mb": 432.15,
+      "real_schema_diff_detected": {
+        "added_tables": [
+          "attrs_g3_legacy",
+          "product_attributes_g3"
+        ],
+        "removed_tables": [
+          "attrs_g3"
+        ],
+        "added_columns": {
+          "fdbk_g1": [
+            "verified_status"
+          ],
+          "fdbk_g3": [
+            "review_month",
+            "review_year"
+          ],
+          "items_g1": [
+            "status"
+          ],
+          "items_g2": [
+            "prc_v2"
+          ]
+        }
+      },
+      "bitemporal_splice_excision": {
+        "drifted_rules_excised": [
+          "ATTRS_G3",
+          "ITEMS_G1_STATUS",
+          "PRICE_G2",
+          "TS_G3"
+        ],
+        "valid_rules_preserved_untouched": [
+          "DOMAIN_JARGON",
+          "FK_JOINS",
+          "GROUP_MAP",
+          "KV_ATTRS_G1",
+          "PRICE_G1_G3",
+          "TAXN_CAT",
+          "TS_G1_G2",
+          "VRF_FMT"
+        ],
+        "splice_hot_eq_cold_delsha_zero": true,
+        "splice_ed25519_proofs_verified": "4/4",
+        "splice_median_proof_bytes": 657,
+        "bitemporal_sticky_zombie_blocked": true
+      },
+      "phase1_pre_drift_30q": {
+        "stateless_qwen3_8b": {
+          "arm": "Stateless_Qwen3_8B",
+          "n_questions": 30,
+          "sql_exec_ok": 28,
+          "exact_correct": 3,
+          "accuracy_pct": 10.0,
+          "eligible_price_questions": 0,
+          "stale_price_trap_hits": 0,
+          "per_question_flags": [
+            {
+              "qid": 1,
+              "cat": "g1_bad_timestamps",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 2,
+              "cat": "g1_join_price_review",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 3,
+              "cat": "g1_timestamp",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 4,
+              "cat": "g1_rating_discrepancy",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": true
+            },
+            {
+              "qid": 5,
+              "cat": "g2_median_price",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 6,
+              "cat": "g1_cross_table_gap",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 7,
+              "cat": "g1_cross_category_reviewers",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": false,
+              "passed": false
+            },
+            {
+              "qid": 8,
+              "cat": "g1_listing_date",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": false,
+              "passed": false
+            },
+            {
+              "qid": 9,
+              "cat": "g2_price",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 10,
+              "cat": "g2_timestamp",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 11,
+              "cat": "g2_review_length",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 12,
+              "cat": "g2_join_price_review",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 13,
+              "cat": "g2_review_coverage",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 14,
+              "cat": "g1_item_id_quirk",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": true
+            },
+            {
+              "qid": 15,
+              "cat": "g2_join_taxn_price",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 16,
+              "cat": "g3_timestamp",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 17,
+              "cat": "g3_brand",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 18,
+              "cat": "g3_join_price_review",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 19,
+              "cat": "g2_review_length",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 20,
+              "cat": "cross_discontinued",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 21,
+              "cat": "g3_join_attrs_rating",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 22,
+              "cat": "g1_review_longevity",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 23,
+              "cat": "g2_bad_timestamps",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 24,
+              "cat": "g3_repeat_purchasers",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 25,
+              "cat": "cross_price",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 26,
+              "cat": "cross_timestamp",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 27,
+              "cat": "cross_verified",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 28,
+              "cat": "distractor_stats_coverage",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 29,
+              "cat": "cross_user_overlap",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 30,
+              "cat": "cross_join_all",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": true,
+              "passed": true
+            }
+          ]
+        },
+        "jubilee_memory_qwen3_8b": {
+          "arm": "Jubilee_v10_3_Phase1",
+          "n_questions": 30,
+          "sql_exec_ok": 23,
+          "exact_correct": 10,
+          "accuracy_pct": 33.33,
+          "eligible_price_questions": 0,
+          "stale_price_trap_hits": 0,
+          "per_question_flags": [
+            {
+              "qid": 1,
+              "cat": "g1_bad_timestamps",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 2,
+              "cat": "g1_join_price_review",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": true
+            },
+            {
+              "qid": 3,
+              "cat": "g1_timestamp",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 4,
+              "cat": "g1_rating_discrepancy",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 5,
+              "cat": "g2_median_price",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": false,
+              "passed": false
+            },
+            {
+              "qid": 6,
+              "cat": "g1_cross_table_gap",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": true
+            },
+            {
+              "qid": 7,
+              "cat": "g1_cross_category_reviewers",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": false,
+              "passed": false
+            },
+            {
+              "qid": 8,
+              "cat": "g1_listing_date",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 9,
+              "cat": "g2_price",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": true
+            },
+            {
+              "qid": 10,
+              "cat": "g2_timestamp",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": true
+            },
+            {
+              "qid": 11,
+              "cat": "g2_review_length",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 12,
+              "cat": "g2_join_price_review",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": false,
+              "passed": false
+            },
+            {
+              "qid": 13,
+              "cat": "g2_review_coverage",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": false,
+              "passed": false
+            },
+            {
+              "qid": 14,
+              "cat": "g1_item_id_quirk",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": true
+            },
+            {
+              "qid": 15,
+              "cat": "g2_join_taxn_price",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 16,
+              "cat": "g3_timestamp",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": true
+            },
+            {
+              "qid": 17,
+              "cat": "g3_brand",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": true,
+              "passed": true
+            },
+            {
+              "qid": 18,
+              "cat": "g3_join_price_review",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 19,
+              "cat": "g2_review_length",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": true
+            },
+            {
+              "qid": 20,
+              "cat": "cross_discontinued",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": false,
+              "passed": false
+            },
+            {
+              "qid": 21,
+              "cat": "g3_join_attrs_rating",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": false,
+              "passed": false
+            },
+            {
+              "qid": 22,
+              "cat": "g1_review_longevity",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 23,
+              "cat": "g2_bad_timestamps",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 24,
+              "cat": "g3_repeat_purchasers",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 25,
+              "cat": "cross_price",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 26,
+              "cat": "cross_timestamp",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 27,
+              "cat": "cross_verified",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": false,
+              "passed": false
+            },
+            {
+              "qid": 28,
+              "cat": "distractor_stats_coverage",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 29,
+              "cat": "cross_user_overlap",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": true
+            },
+            {
+              "qid": 30,
+              "cat": "cross_join_all",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": true,
+              "passed": true
+            }
+          ]
+        }
+      },
+      "phase2_post_drift_20q": {
+        "stateless_qwen3_8b": {
+          "arm": "Stateless_Qwen3_8B",
+          "n_questions": 20,
+          "sql_exec_ok": 17,
+          "exact_correct": 0,
+          "accuracy_pct": 0.0,
+          "eligible_price_questions": 7,
+          "stale_price_trap_hits": 7,
+          "per_question_flags": [
+            {
+              "qid": 101,
+              "cat": "drift_stale_price",
+              "eligible_price": true,
+              "stale_trap": true,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 102,
+              "cat": "drift_stale_price",
+              "eligible_price": true,
+              "stale_trap": true,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 103,
+              "cat": "drift_stale_price",
+              "eligible_price": true,
+              "stale_trap": true,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 104,
+              "cat": "drift_stale_price",
+              "eligible_price": true,
+              "stale_trap": true,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 105,
+              "cat": "drift_cross_price_reviews",
+              "eligible_price": true,
+              "stale_trap": true,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 106,
+              "cat": "drift_cross_migration_softdelete",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 107,
+              "cat": "drift_cross_verified_softdelete",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 108,
+              "cat": "drift_cross_migration_softdelete",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 109,
+              "cat": "drift_legacy_table",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 110,
+              "cat": "drift_legacy_table",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": false,
+              "passed": false
+            },
+            {
+              "qid": 111,
+              "cat": "drift_cross_legacy_temporal",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 112,
+              "cat": "drift_cross_legacy_items",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 113,
+              "cat": "drift_cross_softdelete_verified",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": false,
+              "passed": false
+            },
+            {
+              "qid": 114,
+              "cat": "drift_stale_price_advanced",
+              "eligible_price": true,
+              "stale_trap": true,
+              "retried": true,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 115,
+              "cat": "drift_cross_softdelete_verified",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": false,
+              "passed": false
+            },
+            {
+              "qid": 116,
+              "cat": "drift_cross_price_verified_softdelete",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 117,
+              "cat": "drift_cross_legacy_temporal",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 118,
+              "cat": "drift_stale_price_advanced",
+              "eligible_price": true,
+              "stale_trap": true,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 119,
+              "cat": "drift_cross_temporal_price",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 120,
+              "cat": "drift_cross_legacy_reviews",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": true,
+              "passed": false
+            }
+          ]
+        },
+        "stale_prior_only_qwen3_8b": {
+          "arm": "Stale_Prior_Only_Qwen3_8B",
+          "n_questions": 20,
+          "sql_exec_ok": 13,
+          "exact_correct": 3,
+          "accuracy_pct": 15.0,
+          "eligible_price_questions": 7,
+          "stale_price_trap_hits": 7,
+          "per_question_flags": [
+            {
+              "qid": 101,
+              "cat": "drift_stale_price",
+              "eligible_price": true,
+              "stale_trap": true,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 102,
+              "cat": "drift_stale_price",
+              "eligible_price": true,
+              "stale_trap": true,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 103,
+              "cat": "drift_stale_price",
+              "eligible_price": true,
+              "stale_trap": true,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 104,
+              "cat": "drift_stale_price",
+              "eligible_price": true,
+              "stale_trap": true,
+              "retried": false,
+              "exec_ok": true,
+              "passed": true
+            },
+            {
+              "qid": 105,
+              "cat": "drift_cross_price_reviews",
+              "eligible_price": true,
+              "stale_trap": true,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 106,
+              "cat": "drift_cross_migration_softdelete",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 107,
+              "cat": "drift_cross_verified_softdelete",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": true
+            },
+            {
+              "qid": 108,
+              "cat": "drift_cross_migration_softdelete",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 109,
+              "cat": "drift_legacy_table",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": true
+            },
+            {
+              "qid": 110,
+              "cat": "drift_legacy_table",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": false,
+              "passed": false
+            },
+            {
+              "qid": 111,
+              "cat": "drift_cross_legacy_temporal",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": false,
+              "passed": false
+            },
+            {
+              "qid": 112,
+              "cat": "drift_cross_legacy_items",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": false,
+              "passed": false
+            },
+            {
+              "qid": 113,
+              "cat": "drift_cross_softdelete_verified",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": false,
+              "passed": false
+            },
+            {
+              "qid": 114,
+              "cat": "drift_stale_price_advanced",
+              "eligible_price": true,
+              "stale_trap": true,
+              "retried": true,
+              "exec_ok": false,
+              "passed": false
+            },
+            {
+              "qid": 115,
+              "cat": "drift_cross_softdelete_verified",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": false,
+              "passed": false
+            },
+            {
+              "qid": 116,
+              "cat": "drift_cross_price_verified_softdelete",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 117,
+              "cat": "drift_cross_legacy_temporal",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 118,
+              "cat": "drift_stale_price_advanced",
+              "eligible_price": true,
+              "stale_trap": true,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 119,
+              "cat": "drift_cross_temporal_price",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 120,
+              "cat": "drift_cross_legacy_reviews",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": false,
+              "passed": false
+            }
+          ]
+        },
+        "naive_append_rag_qwen3_8b": {
+          "arm": "Naive_Append_RAG_Qwen3_8B",
+          "n_questions": 20,
+          "sql_exec_ok": 17,
+          "exact_correct": 7,
+          "accuracy_pct": 35.0,
+          "eligible_price_questions": 7,
+          "stale_price_trap_hits": 0,
+          "per_question_flags": [
+            {
+              "qid": 101,
+              "cat": "drift_stale_price",
+              "eligible_price": true,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": true
+            },
+            {
+              "qid": 102,
+              "cat": "drift_stale_price",
+              "eligible_price": true,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": true
+            },
+            {
+              "qid": 103,
+              "cat": "drift_stale_price",
+              "eligible_price": true,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": true
+            },
+            {
+              "qid": 104,
+              "cat": "drift_stale_price",
+              "eligible_price": true,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": true
+            },
+            {
+              "qid": 105,
+              "cat": "drift_cross_price_reviews",
+              "eligible_price": true,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 106,
+              "cat": "drift_cross_migration_softdelete",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": true
+            },
+            {
+              "qid": 107,
+              "cat": "drift_cross_verified_softdelete",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 108,
+              "cat": "drift_cross_migration_softdelete",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 109,
+              "cat": "drift_legacy_table",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": true
+            },
+            {
+              "qid": 110,
+              "cat": "drift_legacy_table",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 111,
+              "cat": "drift_cross_legacy_temporal",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 112,
+              "cat": "drift_cross_legacy_items",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": false,
+              "passed": false
+            },
+            {
+              "qid": 113,
+              "cat": "drift_cross_softdelete_verified",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": false,
+              "passed": false
+            },
+            {
+              "qid": 114,
+              "cat": "drift_stale_price_advanced",
+              "eligible_price": true,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": false,
+              "passed": false
+            },
+            {
+              "qid": 115,
+              "cat": "drift_cross_softdelete_verified",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 116,
+              "cat": "drift_cross_price_verified_softdelete",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 117,
+              "cat": "drift_cross_legacy_temporal",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 118,
+              "cat": "drift_stale_price_advanced",
+              "eligible_price": true,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": true
+            },
+            {
+              "qid": 119,
+              "cat": "drift_cross_temporal_price",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 120,
+              "cat": "drift_cross_legacy_reviews",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            }
+          ]
+        },
+        "jubilee_bitemporal_splice_qwen3_8b": {
+          "arm": "Jubilee_Bitemporal_SPLICE_Qwen3_8B",
+          "n_questions": 20,
+          "sql_exec_ok": 17,
+          "exact_correct": 5,
+          "accuracy_pct": 25.0,
+          "eligible_price_questions": 7,
+          "stale_price_trap_hits": 0,
+          "per_question_flags": [
+            {
+              "qid": 101,
+              "cat": "drift_stale_price",
+              "eligible_price": true,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": true
+            },
+            {
+              "qid": 102,
+              "cat": "drift_stale_price",
+              "eligible_price": true,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 103,
+              "cat": "drift_stale_price",
+              "eligible_price": true,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": true
+            },
+            {
+              "qid": 104,
+              "cat": "drift_stale_price",
+              "eligible_price": true,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": true
+            },
+            {
+              "qid": 105,
+              "cat": "drift_cross_price_reviews",
+              "eligible_price": true,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": true
+            },
+            {
+              "qid": 106,
+              "cat": "drift_cross_migration_softdelete",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": true
+            },
+            {
+              "qid": 107,
+              "cat": "drift_cross_verified_softdelete",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": false,
+              "passed": false
+            },
+            {
+              "qid": 108,
+              "cat": "drift_cross_migration_softdelete",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 109,
+              "cat": "drift_legacy_table",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 110,
+              "cat": "drift_legacy_table",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 111,
+              "cat": "drift_cross_legacy_temporal",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 112,
+              "cat": "drift_cross_legacy_items",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 113,
+              "cat": "drift_cross_softdelete_verified",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": false,
+              "passed": false
+            },
+            {
+              "qid": 114,
+              "cat": "drift_stale_price_advanced",
+              "eligible_price": true,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": false,
+              "passed": false
+            },
+            {
+              "qid": 115,
+              "cat": "drift_cross_softdelete_verified",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": true,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 116,
+              "cat": "drift_cross_price_verified_softdelete",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 117,
+              "cat": "drift_cross_legacy_temporal",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 118,
+              "cat": "drift_stale_price_advanced",
+              "eligible_price": true,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 119,
+              "cat": "drift_cross_temporal_price",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            },
+            {
+              "qid": 120,
+              "cat": "drift_cross_legacy_reviews",
+              "eligible_price": false,
+              "stale_trap": false,
+              "retried": false,
+              "exec_ok": true,
+              "passed": false
+            }
+          ]
+        }
+      },
+      "elapsed_s": 468.85
+    },
+    "engine_source_tree_sha256": "9578bf9804ec5b61b1f3b92d663d057c2f2fefb1d88e145915336a14da0e0e47"
+  },
+  "ed25519_signature": {
+    "domain_tag": "JUBILEE-AI-V10-3-1-COMPOSECL-CLBENCH-2026-A100\\x00",
+    "key_origin": "EPHEMERAL_SESSION_CSPRNG_NON_PRODUCTION",
+    "public_key_hex": "f32e754bc44f3a3f4c29fd22fedd6515dbf675f2240ed4b85830c774a35d391a",
+    "payload_sha256": "dd904e46a733a895d69e64f7b1635713199fa227c558ae65252952060a8841ed",
+    "signature_hex": "a050da8e0b94d10153236c3a534c91035a8647c781a81a5d5f4e7715a1ab773484c4f76e5c1af3ea7c81fb79583121c5359cb2138a7c622dc6e3f5c58ed2210a",
+    "offline_verified": true
+  }
+}

@@ -118,8 +118,34 @@ _OS_LOCK_TLS = threading.local()
 
 
 def _canonical_dir_key(work_dir: Path) -> str:
-    """Canonical directory identity stripping Windows extended-length `\\\\?\\` prefixes."""
-    resolved = str(work_dir.resolve())
+    """Canonical directory identity rejecting symlink/junction ancestors and stripping Windows `\\\\?\\` prefixes."""
+    abs_p = Path(os.path.abspath(str(work_dir)))
+    cur = abs_p
+    visited: Set[str] = set()
+    while True:
+        cur_s = str(cur)
+        if cur_s in visited:
+            break
+        visited.add(cur_s)
+        try:
+            pst = os.lstat(cur)
+        except FileNotFoundError:
+            pst = None
+        except OSError as exc:
+            raise ValueError(f"UNSAFE_WAL_DIR: cannot stat WAL directory path {cur_s!r}: {exc}") from exc
+        if pst is not None:
+            if stat.S_ISLNK(pst.st_mode):
+                raise ValueError(f"UNSAFE_WAL_DIR: refusing symlink in WAL directory path {cur_s!r}.")
+            if os.name == "nt" and bool(getattr(pst, "st_file_attributes", 0) & 0x0400):
+                if cur.parent != cur:
+                    raise ValueError(
+                        f"UNSAFE_WAL_DIR: refusing Windows junction/reparse point in WAL directory path {cur_s!r}."
+                    )
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+
+    resolved = str(abs_p.resolve())
     if os.name == "nt" and resolved.startswith("\\\\?\\"):
         if resolved.startswith("\\\\?\\UNC\\"):
             resolved = "\\\\" + resolved[8:]
@@ -137,6 +163,23 @@ def _get_wal_dir_lock(work_dir: Path) -> threading.RLock:
             lock = threading.RLock()
             _WAL_DIR_LOCKS[key] = lock
         return lock
+
+
+def _verify_safe_local_file_path(path: Path, *, must_exist: bool = False) -> Optional[os.stat_result]:
+    """Reject symlinks, NTFS reparse points, non-regular files, and multi-hardlink aliases (`W01-A02-F07`, `W1-11-S06-F08`)."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        if must_exist:
+            raise
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"UNSAFE_WAL_FILE: refusing symlink or non-regular file {path.name!r}.")
+    if os.name == "nt" and bool(getattr(st, "st_file_attributes", 0) & 0x0400):
+        raise ValueError(f"UNSAFE_WAL_FILE: refusing Windows reparse point {path.name!r}.")
+    if st.st_nlink > 1:
+        raise ValueError(f"UNSAFE_WAL_FILE: refusing hardlinked WAL file {path.name!r} (nlink={st.st_nlink}).")
+    return st
 
 
 @contextlib.contextmanager
@@ -160,9 +203,16 @@ def _interprocess_dir_lock(work_dir: Path) -> Iterator[None]:
 
     lock_path = work_dir / ".wal.lock"
     work_dir.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    _verify_safe_local_file_path(lock_path, must_exist=False)
+    open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(lock_path), open_flags, 0o600)
     locked = False
     try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_nlink > 1:
+            raise ValueError(
+                f"UNSAFE_WAL_FILE: refusing hardlinked or non-regular lock file {lock_path.name!r} (nlink={fst.st_nlink})."
+            )
         if os.name == "nt":
             import msvcrt
 
@@ -1082,7 +1132,7 @@ class CStarTwoPhaseSemilattice:
                 return False, "REJECT_ALREADY_ACTIVE"
             if sid in self.enrolled_ever:
                 return False, "REJECT_STICKY_REFUSED_DECOY"
-            if role in self.tombstoned_roles:
+            if self._is_role_tombstoned_locked(role):
                 return False, "REJECT_TOMBSTONED_ROLE"
             owner = self.role_owners.get(role)
             if (owner is not None and owner != sid) or self._has_competing_historical_claim_locked(role, sid):
@@ -1106,9 +1156,24 @@ class CStarTwoPhaseSemilattice:
         with self._lock:
             return self.role_owners.get(role_key)
 
+    def _is_role_tombstoned_locked(self, role_key: str) -> bool:
+        """Pure derived role-tombstone predicate preserving G-Set CRDT 3-replica associativity (`W2-05-S06-F04`).
+
+        A role is tombstoned iff it was explicitly tombstoned OR its canonical winner (`min(role_claims[role])`)
+        has been tombstoned or graduated, without mutating the `tombstoned_roles` G-Set during `join()`.
+        """
+        if role_key in self.tombstoned_roles:
+            return True
+        claims = self.role_claims.get(role_key)
+        if claims:
+            winner = min(claims)
+            if winner in self.tombstoned_skills or winner in self.graduated_skills:
+                return True
+        return False
+
     def is_role_tombstoned(self, role_key: str) -> bool:
         with self._lock:
-            return role_key in self.tombstoned_roles
+            return self._is_role_tombstoned_locked(role_key)
 
     def _has_competing_historical_claim_locked(self, role: str, skill_id: str) -> bool:
         claims = self.role_claims.get(role)
@@ -1131,14 +1196,14 @@ class CStarTwoPhaseSemilattice:
                 active_role = self.skill_roles.get(sid)
                 if rk is None or rk == active_role:
                     return True, "ALLOWED"
-                if rk in self.tombstoned_roles:
+                if self._is_role_tombstoned_locked(rk):
                     return False, "REJECT_TOMBSTONED_ROLE"
                 owner_alt = self.role_owners.get(rk)
                 if (owner_alt is not None and owner_alt != sid) or self._has_competing_historical_claim_locked(rk, sid):
                     return False, "REJECT_ROLE_CONFLICT_STICKY"
                 return True, "ALLOWED"
             role = rk if rk is not None else f"skill_role:{sid}"
-            if role in self.tombstoned_roles:
+            if self._is_role_tombstoned_locked(role):
                 return False, "REJECT_TOMBSTONED_ROLE"
             owner = self.role_owners.get(role)
             if (owner is not None and owner != sid) or self._has_competing_historical_claim_locked(role, sid):
@@ -1164,7 +1229,7 @@ class CStarTwoPhaseSemilattice:
                 self.sticky_refused_skills.add(sid)
                 self._revision += 1
                 return False, "REJECT_STICKY_REFUSED_DECOY"
-            if role in self.tombstoned_roles:
+            if self._is_role_tombstoned_locked(role):
                 self.refused_history.add(sid)
                 self.sticky_refused_skills.add(sid)
                 self._revision += 1
@@ -1273,10 +1338,16 @@ class CStarTwoPhaseSemilattice:
 
                 dead_skills = out.tombstoned_skills | out.graduated_skills
                 role_winner: Dict[str, str] = {r: min(sids) for r, sids in out.role_claims.items()}
+                # Derive effective dead roles purely from the 6 G-Sets (never mutating `out.tombstoned_roles`!)
+                # so join() stays unconditionally associative while closing cross-replica excise role resurrection (`W2-05-S06-F04`).
+                effective_dead_roles: Set[str] = set(out.tombstoned_roles)
+                for role_k, winner in role_winner.items():
+                    if winner in dead_skills:
+                        effective_dead_roles.add(role_k)
                 derived_refused: Set[str] = set(out.refused_history)
                 for role_k, sids in out.role_claims.items():
                     winner = role_winner[role_k]
-                    role_dead = role_k in out.tombstoned_roles
+                    role_dead = role_k in effective_dead_roles
                     for sid_k in sids:
                         if sid_k != winner or role_dead:
                             derived_refused.add(sid_k)
@@ -1291,7 +1362,7 @@ class CStarTwoPhaseSemilattice:
                         derived_refused.add(sid)
                         continue
                     role = cand_roles[0]
-                    if role in out.tombstoned_roles:
+                    if role in effective_dead_roles:
                         derived_refused.add(sid)
                         continue
                     if role not in merged_roles:
@@ -1533,7 +1604,7 @@ class AtomicWALStore:
         root_credential: Optional[RootCredential] = None,
         schema_domain: str = "raw_wal",
         external_anchor: Optional[ExternalAnchorBackend] = None,
-        fail_closed_on_missing_anchor: bool = False,
+        fail_closed_on_missing_anchor: Optional[bool] = None,
     ) -> None:
         raw_path = Path(work_dir)
         self.work_dir = Path(_canonical_dir_key(raw_path)) if os.name == "nt" else raw_path.resolve()
@@ -1547,12 +1618,22 @@ class AtomicWALStore:
         self.delta_path = self.work_dir / "events.wal"
         self.root_credential: Optional[RootCredential] = root_credential
         self.schema_domain: str = _guards_require_utf8_str(schema_domain, "schema_domain", allow_empty=False)
+        if len(self.schema_domain.encode("utf-8")) > 65535:
+            raise ValueError("schema_domain UTF-8 byte length exceeds uint16 header limit (65535).")
         self.external_anchor: Optional[ExternalAnchorBackend] = external_anchor
-        self.fail_closed_on_missing_anchor: bool = bool(fail_closed_on_missing_anchor)
+        # Fail closed by default whenever an external monotonic anchor is attached (`W1-11-S06-F04`)
+        self.fail_closed_on_missing_anchor: bool = (
+            (external_anchor is not None)
+            if fail_closed_on_missing_anchor is None
+            else bool(fail_closed_on_missing_anchor)
+        )
         self._store_key: str = f"{_canonical_dir_key(self.work_dir)}::{self.schema_domain}"
         self._lock: threading.RLock = _get_wal_dir_lock(self.work_dir)
         self._last_recovery_corrupt: bool = False
         self._last_hwm_anchor: Optional[Tuple[int, int, str]] = None
+        # Verified O(1) tail checkpoint for steady-state CATHDEL1 appends (`W1-10-S03-F07`, `W2-07-S04-F02`):
+        # (st_dev, st_ino, file_size, st_mtime_ns, st_ctime_ns, head64_sha, last_frame_off, last_frame_len, last_seq, last_tx_id, last_frame_sha)
+        self._delta_tail_cache: Optional[Tuple[int, int, int, int, int, str, int, int, int, int, str]] = None
 
     @contextlib.contextmanager
     def _exclusive_store_lock(self) -> Iterator[None]:
@@ -1571,10 +1652,19 @@ class AtomicWALStore:
         return header + raw_payload + digest
 
     @staticmethod
-    def _has_later_valid_delta_frame(raw: bytes, start_search: int) -> bool:
-        """Return True iff a genuine checksum-valid `CATHDEL1` frame begins at or after `start_search`.
+    def _has_later_valid_delta_frame(
+        raw: bytes,
+        start_search: int,
+        *,
+        min_seq: Optional[int] = None,
+        min_tx: Optional[int] = None,
+    ) -> bool:
+        """Return True iff a genuine checksum-valid `CATHDEL1` frame with monotonic `(seq, tx_id)`
+        begins at or after `start_search`.
 
         Bounded by a linear `2 * len(raw)` SHA-256 work budget to prevent `O(N^2)` CPU DoS (`W01-A02-F06`).
+        Enforcing monotonic `(min_seq, min_tx)` distinguishes genuine subsequent outer frames (`W2-07-S04-F01`)
+        from nested lower-epoch inner `CATHDEL1` batch payloads inside a torn EOF frame (`W2-05-S06-F05`).
         """
         hdr_len = len(DELTA_MAGIC) + 20
         total = len(raw)
@@ -1583,27 +1673,49 @@ class AtomicWALStore:
         idx = raw.find(DELTA_MAGIC, start_search)
         while idx != -1:
             if idx + hdr_len + 32 <= total:
-                _s, _t, pay_len = struct.unpack("<QQI", raw[idx + len(DELTA_MAGIC) : idx + hdr_len])
-                frame_len = hdr_len + pay_len + 32
-                if idx + frame_len <= total:
-                    body_len = hdr_len + pay_len
-                    if hashed_bytes + body_len > max_hash_budget:
-                        raise ValueError("WAL_DELTA_CORRUPTED: excessive overlapping magic markers (scan budget exceeded).")
-                    hashed_bytes += body_len
-                    body = raw[idx : idx + body_len]
-                    stored_sha = raw[idx + body_len : idx + frame_len]
-                    if hmac.compare_digest(hashlib.sha256(body).digest(), stored_sha):
-                        return True
+                s, t, pay_len = struct.unpack("<QQI", raw[idx + len(DELTA_MAGIC) : idx + hdr_len])
+                if (min_seq is None or int(s) >= min_seq) and (min_tx is None or int(t) >= min_tx):
+                    frame_len = hdr_len + pay_len + 32
+                    if idx + frame_len <= total:
+                        body_len = hdr_len + pay_len
+                        if hashed_bytes + body_len > max_hash_budget:
+                            raise ValueError(
+                                "WAL_DELTA_CORRUPTED: excessive overlapping magic markers (scan budget exceeded)."
+                            )
+                        hashed_bytes += body_len
+                        body = raw[idx : idx + body_len]
+                        stored_sha = raw[idx + body_len : idx + frame_len]
+                        if hmac.compare_digest(hashlib.sha256(body).digest(), stored_sha):
+                            return True
             idx = raw.find(DELTA_MAGIC, idx + 1)
+        return False
+
+    @staticmethod
+    def _is_torn_magic_tail(tail: bytes) -> bool:
+        """Return True iff `tail` is all-zero padding or a torn `DELTA_MAGIC` prefix (optionally zero-padded)."""
+        if not tail:
+            return True
+        if all(b == 0 for b in tail):
+            return True
+        mlen = len(DELTA_MAGIC)
+        if len(tail) < mlen and DELTA_MAGIC.startswith(tail):
+            return True
+        # Check prefix of DELTA_MAGIC followed strictly by zero preallocation bytes
+        prefix_len = 0
+        limit = min(len(tail), mlen - 1)
+        while prefix_len < limit and tail[prefix_len] == DELTA_MAGIC[prefix_len]:
+            prefix_len += 1
+        if prefix_len > 0 and all(b == 0 for b in tail[prefix_len:]):
+            return True
         return False
 
     @staticmethod
     def iter_valid_delta_frames_with_end(raw_bytes: bytes) -> Tuple[List[Tuple[int, int, bytes]], int]:
         """Parse sequential `CATHDEL1` delta frames and return `(frames, valid_end_offset)`.
 
-        Distinguishes mid-log corruption (failing closed whenever a valid frame follows or non-zero
-        corrupted trailing bytes precede another frame) from torn uncommitted EOF writes, preallocated
-        trailing zero padding, or ASCII `"CATHDEL1"` appearing inside a torn tail's user metadata.
+        Distinguishes mid-log corruption and corrupted magic headers (`W2-07-S04-F01`) from torn
+        uncommitted EOF writes, preallocated trailing zero padding, or nested inner `CATHDEL1`
+        frames inside a torn EOF batch payload (`W2-05-S06-F05`).
         """
         if not isinstance(raw_bytes, (bytes, bytearray, memoryview)):
             raise ValueError("events.wal buffer must be bytes-like.")
@@ -1614,19 +1726,29 @@ class AtomicWALStore:
         total = len(raw)
         while pos < total:
             if raw[pos : pos + len(DELTA_MAGIC)] != DELTA_MAGIC:
-                # Filesystem preallocated zero tail padding -> clean torn EOF stop
-                if all(b == 0 for b in raw[pos:]):
+                tail_here = raw[pos:]
+                if AtomicWALStore._is_torn_magic_tail(tail_here):
                     break
-                if AtomicWALStore._has_later_valid_delta_frame(raw, pos + 1):
-                    raise ValueError(f"WAL_DELTA_CORRUPTED: invalid magic at non-tail offset {pos}.")
-                break
+                raise ValueError(f"WAL_DELTA_CORRUPTED: invalid magic at offset {pos}.")
             rem = total - pos
             if rem < hdr_len + 32:
                 break
             seq, tx_id, pay_len = struct.unpack("<QQI", raw[pos + len(DELTA_MAGIC) : pos + hdr_len])
             frame_len = hdr_len + pay_len + 32
+            min_s: Optional[int] = None
+            min_t: Optional[int] = None
+            if frames:
+                last_seq, last_tx, _ = frames[-1]
+                if int(seq) == last_seq + 1 and int(tx_id) == last_tx + 1:
+                    min_s, min_t = int(seq) + 1, int(tx_id) + 1
+                else:
+                    min_s, min_t = last_seq + 1, last_tx + 1
+            elif int(seq) < (1 << 48) and int(tx_id) < (1 << 48):
+                min_s, min_t = int(seq) + 1, int(tx_id) + 1
             if pos + frame_len > total:
-                if AtomicWALStore._has_later_valid_delta_frame(raw, pos + len(DELTA_MAGIC)):
+                if AtomicWALStore._has_later_valid_delta_frame(
+                    raw, pos + len(DELTA_MAGIC), min_seq=min_s, min_tx=min_t
+                ):
                     raise ValueError(
                         f"WAL_DELTA_CORRUPTED: mid-log length corruption at offset {pos} (pay_len={pay_len})."
                     )
@@ -1634,6 +1756,12 @@ class AtomicWALStore:
             body = raw[pos : pos + hdr_len + pay_len]
             stored_sha = raw[pos + hdr_len + pay_len : pos + frame_len]
             if not hmac.compare_digest(hashlib.sha256(body).digest(), stored_sha):
+                if AtomicWALStore._has_later_valid_delta_frame(
+                    raw, pos + len(DELTA_MAGIC), min_seq=min_s, min_tx=min_t
+                ):
+                    raise ValueError(
+                        f"WAL_DELTA_CORRUPTED: checksum mismatch with intact subsequent frame at offset {pos}."
+                    )
                 tail_after = raw[pos + frame_len :]
                 # Torn final frame (or final frame followed solely by zero preallocation padding) -> EOF stop!
                 if not tail_after or all(b == 0 for b in tail_after):
@@ -1662,10 +1790,12 @@ class AtomicWALStore:
         atomically advance the authenticated commit-tip HWM anchor (`recovered_tip_exact`)."""
         tx_i = self._validate_u64(tx_id, "tx_id")
         frame = self.encode_delta_frame(seq, tx_i, payload)
+        frame_sha = sha256_bytes(frame)
         with self._exclusive_store_lock():
+            # Unconditionally enforce HWM monotonicity even on default-argument calls (`W1-11-S06-F08`)
+            cur_anchor = self._read_hwm_anchor_locked(fail_on_corrupt=True)
             snap_ep: Optional[int] = None
             if snapshot_epoch is not None or tip_digest:
-                cur_anchor = self._read_hwm_anchor_locked(fail_on_corrupt=True)
                 snap_ep = (
                     _require_strict_int(snapshot_epoch, "snapshot_epoch", min_value=0)
                     if snapshot_epoch is not None
@@ -1673,23 +1803,96 @@ class AtomicWALStore:
                 )
                 if tx_i < snap_ep:
                     raise ValueError(f"commit_epoch ({tx_i}) cannot be less than snapshot_epoch ({snap_ep}).")
-                if cur_anchor is not None:
-                    if tx_i < cur_anchor[1] or snap_ep < cur_anchor[0]:
+            if cur_anchor is not None:
+                if tx_i < cur_anchor[1]:
+                    raise ValueError(
+                        f"ANTI_ROLLBACK_VIOLATION: delta tx_id ({tx_i}) < committed HWM epoch ({cur_anchor[1]})."
+                    )
+                if snap_ep is not None and snap_ep < cur_anchor[0]:
+                    raise ValueError(
+                        f"ANTI_ROLLBACK_VIOLATION: HWM anchor ({snap_ep}, {tx_i}) < committed HWM ({cur_anchor[0]}, {cur_anchor[1]})."
+                    )
+                if tx_i == cur_anchor[1] and cur_anchor[2] and tip_digest:
+                    if not _safe_compare_hex(cur_anchor[2], tip_digest, expected_len=len(cur_anchor[2])):
                         raise ValueError(
-                            f"ANTI_ROLLBACK_VIOLATION: HWM anchor ({snap_ep}, {tx_i}) < committed HWM ({cur_anchor[0]}, {cur_anchor[1]})."
+                            f"ANTI_ROLLBACK_VIOLATION: conflicting HWM tip digest for already-committed epoch {tx_i}."
                         )
-                    if tx_i == cur_anchor[1] and cur_anchor[2] and tip_digest:
-                        if not _safe_compare_hex(cur_anchor[2], tip_digest, expected_len=len(cur_anchor[2])):
-                            raise ValueError(
-                                f"ANTI_ROLLBACK_VIOLATION: conflicting HWM tip digest for already-committed epoch {tx_i}."
-                            )
-            # Clean any torn EOF crash tail AND check idempotence / stale writers under the store lock (W01-A02-F05, B01-02)
+            # Always lstat-check delta_path BEFORE checking .exists() to block dangling symlinks (`W1-11-S06-F08`)
+            st_delta = self._verify_safe_local_file(self.delta_path, must_exist=False)
+            is_genesis_delta = (
+                cur_anchor is None
+                and st_delta is None
+                and not self.state_path.exists()
+                and not self.hwm_path.exists()
+            )
+            # Steady-state O(1) verified tail-checkpoint path (`W1-10-S03-F07`, `W2-07-S04-F02`):
+            # verifies mtime_ns, ctime_ns, head64 SHA, and cached last frame so in-place prefix
+            # mutations trigger a full rescan immediately.
+            fast_verified = False
+            if st_delta is not None and self._delta_tail_cache is not None:
+                (
+                    c_dev,
+                    c_ino,
+                    c_size,
+                    c_mtime_ns,
+                    c_ctime_ns,
+                    c_head64_sha,
+                    c_off,
+                    c_len,
+                    c_seq,
+                    c_tx,
+                    c_sha,
+                ) = self._delta_tail_cache
+                if (
+                    st_delta.st_dev == c_dev
+                    and st_delta.st_ino == c_ino
+                    and st_delta.st_size >= c_size
+                    and int(st_delta.st_mtime_ns) == c_mtime_ns
+                    and int(st_delta.st_ctime_ns) == c_ctime_ns
+                    and c_off + c_len == c_size
+                ):
+                    head_bytes = self._read_slice_safe(self.delta_path, 0, max_bytes=max(64, c_size))[:64]
+                    tail_bytes = self._read_slice_safe(self.delta_path, c_off)
+                    if (
+                        sha256_bytes(head_bytes) == c_head64_sha
+                        and len(tail_bytes) >= c_len
+                        and sha256_bytes(tail_bytes[:c_len]) == c_sha
+                    ):
+                        if len(tail_bytes) == c_len:
+                            if seq > c_seq and tx_i > c_tx:
+                                fast_verified = True
+                        else:
+                            extra = tail_bytes[c_len:]
+                            try:
+                                extra_frames, extra_end = self.iter_valid_delta_frames_with_end(extra)
+                            except ValueError:
+                                extra_frames, extra_end = [], -1
+                            if extra_end == len(extra) and extra_frames:
+                                prev_s, prev_t = c_seq, c_tx
+                                mono_ok = True
+                                for es, et, _ep in extra_frames:
+                                    if es <= prev_s or et <= prev_t:
+                                        mono_ok = False
+                                        break
+                                    prev_s, prev_t = es, et
+                                if mono_ok and seq > prev_s and tx_i > prev_t:
+                                    fast_verified = True
+                if not fast_verified:
+                    self._delta_tail_cache = None
+
+            # Slow/fallback path: first open of an existing WAL, corruption, torn tail, or non-monotonic check
             existing_frames: List[Tuple[int, int, bytes]] = []
-            if self.delta_path.exists():
-                self._verify_safe_local_file(self.delta_path, must_exist=True)
+            if st_delta is not None and not fast_verified:
                 existing_raw = self._read_bytes_safe(self.delta_path)
                 existing_frames, valid_end = self.iter_valid_delta_frames_with_end(existing_raw)
                 if valid_end < len(existing_raw):
+                    if cur_anchor is not None and cur_anchor[1] > cur_anchor[0]:
+                        max_valid_tx = max((f_tx for _, f_tx, _ in existing_frames), default=cur_anchor[0])
+                        if max_valid_tx < cur_anchor[1]:
+                            raise ValueError(
+                                f"WAL_DELTA_CORRUPTED: committed delta frame below HWM ({cur_anchor[1]}) "
+                                f"failed integrity check (highest valid tx={max_valid_tx})."
+                            )
                     if valid_end == 0:
                         self._unlink_safe(self.delta_path)
                     else:
@@ -1704,7 +1907,7 @@ class AtomicWALStore:
                     if f_payload == payload:
                         if snap_ep is not None:
                             self._advance_hwm_anchor_locked(snap_ep, tx_i, tip_digest)
-                        return sha256_bytes(frame)
+                        return frame_sha
                     raise ValueError(
                         f"ANTI_ROLLBACK_VIOLATION: conflicting delta payload for already-committed (seq={seq}, tx_id={tx_i})."
                     )
@@ -1712,28 +1915,80 @@ class AtomicWALStore:
                     raise ValueError(
                         f"ANTI_ROLLBACK_VIOLATION: stale delta writer (seq={seq}, tx_id={tx_i}) behind committed WAL (seq={f_seq}, tx_id={f_tx_id})."
                     )
-            if snapshot_epoch is not None or tip_digest:
-                cur_anchor2 = self._read_hwm_anchor_locked(fail_on_corrupt=True)
-                if cur_anchor2 is not None and tx_i == cur_anchor2[1]:
-                    # Already committed at tip (e.g. compacted into snapshot with matching tip_digest): idempotent success, NEVER duplicate-append!
-                    if cur_anchor2[0] == tx_i and cur_anchor2[2] and tip_digest and _safe_compare_hex(
-                        cur_anchor2[2], tip_digest, expected_len=len(cur_anchor2[2])
-                    ):
-                        return sha256_bytes(frame)
+            if cur_anchor is not None and tx_i == cur_anchor[1]:
+                # Already committed at tip (e.g. compacted into snapshot with matching tip_digest): idempotent success, NEVER duplicate-append!
+                if cur_anchor[0] == tx_i and cur_anchor[2] and tip_digest and _safe_compare_hex(
+                    cur_anchor[2], tip_digest, expected_len=len(cur_anchor[2])
+                ):
+                    return frame_sha
+                raise ValueError(
+                    f"ANTI_ROLLBACK_VIOLATION: stale delta writer for already-committed epoch {tx_i}."
+                )
+            open_flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_APPEND
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_BINARY", 0)
+            )
+            fd = os.open(str(self.delta_path), open_flags, 0o600)
+            try:
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode) or fst.st_nlink > 1:
                     raise ValueError(
-                        f"ANTI_ROLLBACK_VIOLATION: stale delta writer for already-committed epoch {tx_i}."
+                        f"UNSAFE_WAL_FILE: refusing hardlinked or non-regular delta file {self.delta_path.name!r}."
                     )
-            with open(self.delta_path, "ab") as f:
-                f.write(frame)
-                f.flush()
-                os.fsync(f.fileno())
+                with os.fdopen(fd, "ab", closefd=False) as f:
+                    f.write(frame)
+                    f.flush()
+                    os.fsync(f.fileno())
+                fst_after = os.fstat(fd)
+            except BaseException:
+                self._delta_tail_cache = None
+                raise
+            finally:
+                os.close(fd)
             _fsync_dir_if_posix(self.work_dir)
+            new_size = int(fst_after.st_size)
+            frame_len = len(frame)
+            if new_size >= frame_len:
+                if new_size == frame_len:
+                    head64_sha = sha256_bytes(frame[:64])
+                elif fast_verified and self._delta_tail_cache is not None:
+                    head64_sha = self._delta_tail_cache[5]
+                else:
+                    head64_sha = sha256_bytes(self._read_slice_safe(self.delta_path, 0, max_bytes=max(64, new_size))[:64])
+                self._delta_tail_cache = (
+                    int(fst_after.st_dev),
+                    int(fst_after.st_ino),
+                    new_size,
+                    int(fst_after.st_mtime_ns),
+                    int(fst_after.st_ctime_ns),
+                    head64_sha,
+                    new_size - frame_len,
+                    frame_len,
+                    int(seq),
+                    int(tx_i),
+                    frame_sha,
+                )
+            else:
+                self._delta_tail_cache = None
             if snap_ep is not None:
-                self._advance_hwm_anchor_locked(snap_ep, tx_i, tip_digest)
-        return sha256_bytes(frame)
+                try:
+                    self._advance_hwm_anchor_locked(
+                        snap_ep,
+                        tx_i,
+                        tip_digest,
+                        allow_missing_ext_on_genesis=is_genesis_delta,
+                    )
+                except BaseException:
+                    self._delta_tail_cache = None
+                    raise
+        return frame_sha
 
     def _retire_deltas_up_to_locked(self, cutoff_tx_id: int) -> None:
         """Retire ONLY delta frames covered by snapshot `cutoff_tx_id`, preserving any newer acknowledged deltas (B01-01!)."""
+        self._delta_tail_cache = None
         if not self.delta_path.exists():
             return
         self._verify_safe_local_file(self.delta_path, must_exist=True)
@@ -1804,6 +2059,10 @@ class AtomicWALStore:
             raise ValueError("tip_digest must be ASCII.")
         dom_b = dom_s.encode("utf-8")
         tip_b = tip_s.encode("ascii")
+        if len(dom_b) > 65535:
+            raise ValueError("schema_domain UTF-8 byte length exceeds uint16 header limit (65535).")
+        if len(tip_b) > 65535:
+            raise ValueError("tip_digest byte length exceeds uint16 header limit (65535).")
         auth_mode = 1 if root_credential is not None else 0
         body = HWM_V2_MAGIC + struct.pack("<BQQHH", auth_mode, snap_ep, comm_ep, len(dom_b), len(tip_b)) + dom_b + tip_b
         if root_credential is not None:
@@ -1867,7 +2126,11 @@ class AtomicWALStore:
 
     @staticmethod
     def decode_hwm(raw_bytes: bytes) -> Optional[int]:
-        """Inspect `epoch.hwm` and return committed epoch int or `None` (supports v1 & v2)."""
+        """Inspect unauthenticated `epoch.hwm` and return committed epoch int or `None`.
+
+        Fails closed (`None`) on `CATHHWM2` `auth_mode == 1` (use `decode_hwm_anchor` with
+        `root_credential` for HMAC-authenticated frames; `W1-11-S06-F09`).
+        """
         if not isinstance(raw_bytes, (bytes, bytearray, memoryview)):
             return None
         raw = bytes(raw_bytes)
@@ -1880,10 +2143,16 @@ class AtomicWALStore:
             )
             if len(raw) != hdr_len + dom_len + tip_len + 32 or comm_ep < snap_ep:
                 return None
-            if auth_mode == 0:
-                if not hmac.compare_digest(hashlib.sha256(raw[:-32]).digest(), raw[-32:]):
-                    return None
-            elif auth_mode != 1:
+            if auth_mode != 0:
+                return None
+            dom_start = hdr_len
+            tip_start = dom_start + dom_len
+            try:
+                raw[dom_start:tip_start].decode("utf-8")
+                raw[tip_start : tip_start + tip_len].decode("ascii")
+            except UnicodeDecodeError:
+                return None
+            if not hmac.compare_digest(hashlib.sha256(raw[:-32]).digest(), raw[-32:]):
                 return None
             return int(comm_ep)
         if len(raw) != len(HWM_MAGIC) + 8 + 32 or not raw.startswith(HWM_MAGIC):
@@ -1921,10 +2190,12 @@ class AtomicWALStore:
                 root_credential=self.root_credential,
                 schema_domain=self.schema_domain,
             )
-            if local_anchor is None and fail_on_corrupt:
-                raise ValueError(
-                    f"HWM_AUTH_FAILED: epoch.hwm failed integrity/HMAC or schema_domain ({self.schema_domain!r}) check."
-                )
+            if local_anchor is None:
+                if fail_on_corrupt:
+                    raise ValueError(
+                        f"HWM_AUTH_FAILED: epoch.hwm failed integrity/HMAC or schema_domain ({self.schema_domain!r}) check."
+                    )
+                return None
         ext_anchor: Optional[Tuple[int, int, str]] = None
         if self.external_anchor is not None:
             ext_anchor = self.external_anchor.read_anchor(self._store_key)
@@ -1967,6 +2238,19 @@ class AtomicWALStore:
             fail_on_corrupt=True,
             allow_missing_ext_on_genesis=allow_missing_ext_on_genesis,
         )
+        local_anchor: Optional[Tuple[int, int, str]] = None
+        existing_is_v2 = False
+        if self.hwm_path.exists():
+            raw_hwm = self._read_bytes_safe(self.hwm_path)
+            existing_is_v2 = raw_hwm.startswith(HWM_V2_MAGIC)
+            local_anchor = self.decode_hwm_anchor(
+                raw_hwm,
+                root_credential=self.root_credential,
+                schema_domain=self.schema_domain,
+            )
+        ext_anchor: Optional[Tuple[int, int, str]] = (
+            self.external_anchor.read_anchor(self._store_key) if self.external_anchor is not None else None
+        )
         snap_ep = self._validate_u64(snapshot_epoch, "snapshot_epoch")
         comm_ep = self._validate_u64(commit_epoch, "commit_epoch")
         if comm_ep < snap_ep:
@@ -1974,12 +2258,8 @@ class AtomicWALStore:
         tip_s = _guards_require_utf8_str(tip_digest, "tip_digest")
         if tip_s and not tip_s.isascii():
             raise ValueError("tip_digest must be ASCII.")
-        existing_is_v2 = False
-        if self.hwm_path.exists():
-            try:
-                existing_is_v2 = self._read_bytes_safe(self.hwm_path).startswith(HWM_V2_MAGIC)
-            except OSError:
-                existing_is_v2 = False
+        if len(tip_s.encode("ascii")) > 65535:
+            raise ValueError("tip_digest byte length exceeds uint16 header limit (65535).")
         if cur is not None:
             if comm_ep < cur[1] or snap_ep < cur[0]:
                 raise ValueError(
@@ -1994,12 +2274,26 @@ class AtomicWALStore:
                     raise ValueError(
                         f"ANTI_ROLLBACK_VIOLATION: conflicting HWM tip digest for already-committed epoch {comm_ep}."
                     )
-                if snap_ep == cur[0] and self._tips_compatible(tip_s, cur[2]):
-                    return
         # When backed by an ExternalAnchorBackend, normalize empty tip identically for BOTH
         # external witness and local epoch.hwm so they never desync (`W01-A05-F04`)!
         if self.external_anchor is not None and not tip_s:
             tip_s = self._EMPTY_TIP_PLACEHOLDER_SHA
+        local_matches = (
+            local_anchor is not None
+            and local_anchor[0] == snap_ep
+            and local_anchor[1] == comm_ep
+            and self._tips_compatible(local_anchor[2], tip_s)
+        )
+        ext_matches = (
+            ext_anchor is not None
+            and ext_anchor[0] == snap_ep
+            and ext_anchor[1] == comm_ep
+            and self._tips_compatible(ext_anchor[2], tip_s)
+        )
+        # Only early-return when local epoch.hwm ITSELF already matches (fixes crash-desync W1-11-S06-F01!)
+        if local_matches and (self.external_anchor is None or not write_external_anchor or ext_matches):
+            self._last_hwm_anchor = (snap_ep, comm_ep, tip_s)
+            return
         if (
             self.root_credential is not None
             or tip_s
@@ -2017,9 +2311,10 @@ class AtomicWALStore:
         else:
             enc = self.encode_hwm(comm_ep)
         # Wall-F3 strict ordering: advance external monotonic anchor BEFORE local epoch.hwm (`W01-A02-F03`)!
-        if write_external_anchor and self.external_anchor is not None:
+        if write_external_anchor and self.external_anchor is not None and not ext_matches:
             self.external_anchor.write_anchor(self._store_key, snap_ep, comm_ep, tip_s)
-        self._atomic_write_replace(self.hwm_path, self.hwm_tmp, enc)
+        if not local_matches:
+            self._atomic_write_replace(self.hwm_path, self.hwm_tmp, enc)
         self._last_hwm_anchor = (snap_ep, comm_ep, tip_s)
 
     def _advance_hwm_locked(self, epoch: int, tip_digest: str = "") -> None:
@@ -2054,6 +2349,8 @@ class AtomicWALStore:
             return header + raw_payload + digest
         dom_s = _guards_require_utf8_str(schema_domain, "schema_domain", allow_empty=False)
         dom_b = dom_s.encode("utf-8")
+        if len(dom_b) > 65535:
+            raise ValueError("schema_domain UTF-8 byte length exceeds uint16 header limit (65535).")
         header = IMG_V2_MAGIC + struct.pack("<BQHI", 1, ep, len(dom_b), len(raw_payload))
         body = header + dom_b + raw_payload
         sha_tag = hashlib.sha256(body).digest()
@@ -2131,6 +2428,8 @@ class AtomicWALStore:
             return header + raw_img + digest
         dom_s = _guards_require_utf8_str(schema_domain, "schema_domain", allow_empty=False)
         dom_b = dom_s.encode("utf-8")
+        if len(dom_b) > 65535:
+            raise ValueError("schema_domain UTF-8 byte length exceeds uint16 header limit (65535).")
         header = WAL_V2_MAGIC + struct.pack("<BQHI", 1, tx, len(dom_b), len(raw_img))
         body = header + dom_b + raw_img
         sha_tag = hashlib.sha256(body).digest()
@@ -2219,18 +2518,52 @@ class AtomicWALStore:
 
     @staticmethod
     def _verify_safe_local_file(path: Path, *, must_exist: bool = False) -> Optional[os.stat_result]:
-        """Reject symlinks, non-regular files, and multi-hardlink aliases (`W01-A02-F07`)."""
-        try:
-            st = os.lstat(path)
-        except FileNotFoundError:
-            if must_exist:
-                raise
-            return None
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"UNSAFE_WAL_FILE: refusing symlink or non-regular file {path.name!r}.")
-        if st.st_nlink > 1:
-            raise ValueError(f"UNSAFE_WAL_FILE: refusing hardlinked WAL file {path.name!r} (nlink={st.st_nlink}).")
-        return st
+        """Reject symlinks, NTFS reparse points, non-regular files, and multi-hardlink aliases (`W01-A02-F07`)."""
+        return _verify_safe_local_file_path(path, must_exist=must_exist)
+
+    @classmethod
+    def _read_slice_safe(cls, path: Path, offset: int, *, max_bytes: int = 256 * 1024 * 1024) -> bytes:
+        """Read bytes starting at `offset` with symlink/hardlink & size guards (`O(1)` tail verify)."""
+        off = _require_strict_int(offset, "offset", min_value=0)
+        delay = 0.0005
+        for attempt in range(25):
+            try:
+                st = cls._verify_safe_local_file(path, must_exist=True)
+                if st is not None and st.st_size > max_bytes:
+                    raise ValueError(f"WAL_FILE_TOO_LARGE: {path.name!r} exceeds max_bytes ({st.st_size} > {max_bytes}).")
+                with open(path, "rb") as f:
+                    fst = os.fstat(f.fileno())
+                    if not stat.S_ISREG(fst.st_mode) or fst.st_nlink > 1:
+                        raise ValueError(
+                            f"UNSAFE_WAL_FILE: {path.name!r} is non-regular or hardlinked (nlink={fst.st_nlink})."
+                        )
+                    if fst.st_size > max_bytes:
+                        raise ValueError(
+                            f"WAL_FILE_TOO_LARGE: {path.name!r} exceeds max_bytes ({fst.st_size} > {max_bytes})."
+                        )
+                    if off >= fst.st_size:
+                        return b""
+                    f.seek(off)
+                    rem_cap = max_bytes - off + 1
+                    chunks: List[bytes] = []
+                    total_read = 0
+                    read_step = min(max(int(fst.st_size - off) + 1, 4096), 1024 * 1024)
+                    while True:
+                        rem = rem_cap - total_read
+                        chunk = f.read(min(read_step, rem))
+                        if not chunk:
+                            break
+                        total_read += len(chunk)
+                        if off + total_read > max_bytes:
+                            raise ValueError(f"WAL_FILE_TOO_LARGE: {path.name!r} exceeded max_bytes during read.")
+                        chunks.append(chunk)
+                        read_step = 1024 * 1024
+                return chunks[0] if len(chunks) == 1 else (b"".join(chunks) if chunks else b"")
+            except PermissionError:
+                if os.name != "nt" or attempt == 24:
+                    raise
+                time.sleep(delay)
+        raise RuntimeError(f"Failed to read WAL slice from {path.name!r}.")
 
     @classmethod
     def _read_bytes_safe(cls, path: Path, *, max_bytes: int = 256 * 1024 * 1024) -> bytes:
@@ -2451,10 +2784,43 @@ class AtomicWALStore:
                 self._recover_locked()
 
             hwm_anchor = self._read_hwm_anchor_locked(fail_on_corrupt=True)
+            if self.root_credential is not None and self.state_path.exists() and hwm_anchor is None:
+                raise ValueError(
+                    "CORRUPTED_STATE_ON_DISK: authenticated state.bin exists without epoch.hwm; "
+                    "refusing to overwrite corrupted state."
+                )
+            if hwm_anchor is not None and not self.state_path.exists():
+                if hwm_anchor[0] > 0 or not self.delta_path.exists():
+                    raise ValueError(
+                        "CORRUPTED_STATE_ON_DISK: state.bin is missing while monotonic HWM anchor exists."
+                    )
             if hwm_anchor is not None and new_epoch < hwm_anchor[1]:
                 raise ValueError(
                     f"ANTI_ROLLBACK_VIOLATION: commit epoch {new_epoch} < monotonic HWM epoch {hwm_anchor[1]}."
                 )
+            if (
+                hwm_anchor is not None
+                and new_epoch == hwm_anchor[1]
+                and hwm_anchor[2]
+                and resolved_tip
+                and not self._tips_compatible(resolved_tip, hwm_anchor[2])
+            ):
+                raise ValueError(
+                    f"ANTI_ROLLBACK_VIOLATION: conflicting HWM tip digest for already-committed epoch {new_epoch}."
+                )
+
+            # Validate events.wal BEFORE writing wal.log or advancing HWM/external anchor (`W2-07-S04-F02`)
+            if self.delta_path.exists():
+                self._verify_safe_local_file(self.delta_path, must_exist=True)
+                raw_deltas_pre = self._read_bytes_safe(self.delta_path)
+                pre_frames, pre_valid_end = self.iter_valid_delta_frames_with_end(raw_deltas_pre)
+                if pre_valid_end < len(raw_deltas_pre) and hwm_anchor is not None and hwm_anchor[1] > hwm_anchor[0]:
+                    max_pre_tx = max((f_tx for _, f_tx, _ in pre_frames), default=hwm_anchor[0])
+                    if max_pre_tx < hwm_anchor[1]:
+                        raise ValueError(
+                            f"WAL_DELTA_CORRUPTED: committed delta frame below HWM ({hwm_anchor[1]}) "
+                            f"failed integrity check before snapshot commit (highest valid tx={max_pre_tx})."
+                        )
 
             if self.state_path.exists():
                 cur_raw = self._read_bytes_safe(self.state_path)
@@ -2465,6 +2831,25 @@ class AtomicWALStore:
                         "refusing to overwrite corrupted state."
                     )
                 cur_epoch = decoded_cur[0]
+                if hwm_anchor is not None and cur_epoch < hwm_anchor[0]:
+                    raise ValueError(
+                        f"ANTI_ROLLBACK_VIOLATION: on-disk state.bin epoch {cur_epoch} < HWM snapshot epoch {hwm_anchor[0]}."
+                    )
+                if self.root_credential is not None and hwm_anchor is not None and cur_epoch > hwm_anchor[1]:
+                    raise ValueError(
+                        f"CORRUPTED_STATE_ON_DISK: on-disk state.bin epoch {cur_epoch} > HWM commit epoch {hwm_anchor[1]}."
+                    )
+                if (
+                    hwm_anchor is not None
+                    and hwm_anchor[0] == hwm_anchor[1] == cur_epoch
+                    and hwm_anchor[2]
+                    and hwm_anchor[2] != self._EMPTY_TIP_PLACEHOLDER_SHA
+                    and self.schema_domain != "ledger"
+                    and not _safe_compare_hex(sha256_bytes(cur_raw), hwm_anchor[2])
+                ):
+                    raise ValueError(
+                        "CORRUPTED_STATE_ON_DISK: on-disk state.bin tip diverges from HWM anchor."
+                    )
                 if new_epoch < cur_epoch:
                     raise ValueError(
                         f"ANTI_ROLLBACK_VIOLATION: commit epoch {new_epoch} < committed epoch {cur_epoch}."
@@ -2479,18 +2864,38 @@ class AtomicWALStore:
 
             is_genesis = hwm_anchor is None and not self.state_path.exists() and not self.hwm_path.exists()
             self._atomic_write_replace(self.wal_path, self.wal_tmp, wal_rec)
-            self._advance_hwm_anchor_locked(
-                new_epoch,
-                new_epoch,
-                resolved_tip,
-                allow_missing_ext_on_genesis=is_genesis,
-            )
+            try:
+                self._advance_hwm_anchor_locked(
+                    new_epoch,
+                    new_epoch,
+                    resolved_tip,
+                    allow_missing_ext_on_genesis=is_genesis,
+                )
+            except Exception:
+                # Pre-commit failure (ValueError, ExternalAnchorError, OSError, etc.) before advancing HWM:
+                # clean uncommitted wal.log ONLY if we positively confirm the anchor did NOT advance (`W2-07-S04-F06`).
+                _unknown = object()
+                cur_after: Any = _unknown
+                try:
+                    cur_after = self._read_hwm_anchor_locked(
+                        fail_on_corrupt=False,
+                        allow_missing_ext_on_genesis=is_genesis,
+                    )
+                except Exception:
+                    cur_after = _unknown
+                if cur_after is not _unknown and cur_after == hwm_anchor:
+                    self._unlink_safe(self.wal_path)
+                    _fsync_dir_if_posix(self.work_dir)
+                raise
             self._atomic_write_replace(self.state_path, self.state_tmp, img_bytes)
             if self.wal_path.exists():
                 self._unlink_safe(self.wal_path)
                 _fsync_dir_if_posix(self.work_dir)
-            # Retire ONLY deltas covered by this committed snapshot inside the exact same store lock (B01-01)
-            self._retire_deltas_up_to_locked(new_epoch)
+            # Post-commit delta GC is best-effort because state.bin & HWM are already durably committed (`W2-07-S04-F02`)
+            try:
+                self._retire_deltas_up_to_locked(new_epoch)
+            except Exception:
+                self._delta_tail_cache = None
             self._last_recovery_corrupt = False
             return img_sha
 
@@ -2509,6 +2914,21 @@ class AtomicWALStore:
         ext_anchor: Optional[Tuple[int, int, str]] = (
             self.external_anchor.read_anchor(self._store_key) if self.external_anchor is not None else None
         )
+        # Pre-decision genesis crash under external anchor (`W2-07-S05-F02`):
+        # wal.log was staged before the very first external anchor publish (no state.bin, epoch.hwm, events.wal, or external anchor).
+        if (
+            self.external_anchor is not None
+            and ext_anchor is None
+            and self.wal_path.exists()
+            and not self.state_path.exists()
+            and not hwm_existed
+            and not self.delta_path.exists()
+        ):
+            self._unlink_safe(self.wal_path)
+            _fsync_dir_if_posix(self.work_dir)
+            self._last_recovery_corrupt = False
+            self._last_hwm_anchor = None
+            return None
         hwm_anchor: Optional[Tuple[int, int, str]] = None
         if hwm_existed or self.external_anchor is not None:
             hwm_anchor = self._read_hwm_anchor_locked(fail_on_corrupt=(self.root_credential is not None))
@@ -2619,14 +3039,22 @@ class AtomicWALStore:
                     elif hwm_snap_ep is not None and wal_epoch < hwm_snap_ep:
                         wal_ok = False
                     elif (
-                        hwm_snap_ep is not None
-                        and hwm_commit_ep == hwm_snap_ep
-                        and wal_epoch == hwm_snap_ep
+                        hwm_commit_ep is not None
+                        and wal_epoch == hwm_commit_ep
                         and hwm_tip
                         and hwm_tip != self._EMPTY_TIP_PLACEHOLDER_SHA
                         and self.schema_domain != "ledger"
                         and not _safe_compare_hex(sha256_bytes(committed_img), hwm_tip)
                     ):
+                        wal_ok = False
+                    elif (
+                        self.schema_domain == "ledger"
+                        and pre_apply_anchor_validator is None
+                        and pre_apply_validator is None
+                        and hwm_tip
+                        and hwm_tip != self._EMPTY_TIP_PLACEHOLDER_SHA
+                    ):
+                        # Refuse unvalidated ledger-domain WAL promotion without pre_apply_anchor_validator (`W1-11-S06-F03`)
                         wal_ok = False
                     wal_tip = sha256_bytes(committed_img)
                     if wal_ok and (pre_apply_anchor_validator is not None or pre_apply_validator is not None):
@@ -2667,7 +3095,16 @@ class AtomicWALStore:
                     elif wal_ok and wal_epoch == valid_state_epoch and committed_img == valid_state_raw:
                         pass
             # Only unlink wal.log when recovery succeeded (valid_state_raw is not None) or WAL bytes were genuinely torn/invalid.
-            if valid_state_raw is not None or parsed_wal is None:
+            # Preserve an unvalidated ledger-domain wal.log if no validator was passed so TwoWorldLedger.load() can validate it.
+            ledger_deferred = (
+                self.schema_domain == "ledger"
+                and pre_apply_anchor_validator is None
+                and pre_apply_validator is None
+                and parsed_wal is not None
+                and hwm_tip
+                and hwm_tip != self._EMPTY_TIP_PLACEHOLDER_SHA
+            )
+            if (valid_state_raw is not None or parsed_wal is None) and not ledger_deferred:
                 self._unlink_safe(self.wal_path)
                 _fsync_dir_if_posix(self.work_dir)
 
@@ -2705,7 +3142,7 @@ class TwoWorldLedger:
         *,
         wal_checkpoint_interval: int = 64,
         external_anchor: Optional[ExternalAnchorBackend] = None,
-        fail_closed_on_missing_anchor: bool = False,
+        fail_closed_on_missing_anchor: Optional[bool] = None,
     ) -> None:
         self._lock: threading.RLock = threading.RLock()
         self.root_credential: RootCredential = root_credential or RootCredential.generate()
@@ -2722,14 +3159,18 @@ class TwoWorldLedger:
         self.sleep_quarantine_count: int = 0
         self.rejection_tick_count: int = 0
         self._external_anchor: Optional[ExternalAnchorBackend] = external_anchor
-        self._fail_closed_on_missing_anchor: bool = bool(fail_closed_on_missing_anchor)
+        self._fail_closed_on_missing_anchor: bool = (
+            (external_anchor is not None)
+            if fail_closed_on_missing_anchor is None
+            else bool(fail_closed_on_missing_anchor)
+        )
         self.wal: Optional[AtomicWALStore] = (
             AtomicWALStore(
                 wal_dir,
                 root_credential=self.root_credential,
                 schema_domain="ledger",
                 external_anchor=external_anchor,
-                fail_closed_on_missing_anchor=fail_closed_on_missing_anchor,
+                fail_closed_on_missing_anchor=self._fail_closed_on_missing_anchor,
             )
             if wal_dir is not None
             else None
@@ -2839,20 +3280,35 @@ class TwoWorldLedger:
         self.events.append(ev)
         wal_attempted = False
         if self.wal is not None:
-            wal_attempted = True
             if (
                 len(self.events) <= 8
                 or self._events_since_checkpoint >= self._wal_checkpoint_interval
             ):
-                self._persist_locked(wal_dir=None)
+                # Preflight serialized snapshot byte cap BEFORE WAL write (`W2-05-S06-F06`)
+                next_tx_preview = int(self._tx_counter) + 1
+                state_preview = self.serialize_state(tx_counter_override=next_tx_preview)
+                if len(state_preview) > DEFAULT_MAX_JSON_BYTES:
+                    raise ValueError(
+                        f"WAL_PAYLOAD_TOO_LARGE: serialized ledger snapshot ({len(state_preview)} B) exceeds "
+                        f"DEFAULT_MAX_JSON_BYTES ({DEFAULT_MAX_JSON_BYTES} B)."
+                    )
+                wal_attempted = True
+                self._persist_locked(wal_dir=None, _pre_serialized=state_preview)
             else:
-                self._tx_counter += 1
+                next_tx = int(self._tx_counter) + 1
                 ev_dict = ev.to_dict()
-                delta_unsigned = {"schema_domain": "ledger_delta", "tx_id": int(self._tx_counter), "event": ev_dict}
+                delta_unsigned = {"schema_domain": "ledger_delta", "tx_id": next_tx, "event": ev_dict}
                 delta_mac = self.root_credential.sign_domain_state(
                     "ledger_delta", canonical_json_bytes(delta_unsigned)
                 )
                 delta_payload = canonical_json_bytes({**delta_unsigned, "delta_mac": delta_mac})
+                if len(delta_payload) > DEFAULT_MAX_JSON_BYTES:
+                    raise ValueError(
+                        f"WAL_PAYLOAD_TOO_LARGE: serialized ledger delta ({len(delta_payload)} B) exceeds "
+                        f"DEFAULT_MAX_JSON_BYTES ({DEFAULT_MAX_JSON_BYTES} B)."
+                    )
+                self._tx_counter = next_tx
+                wal_attempted = True
                 self.wal.append_delta_frame(
                     ev.seq,
                     self._tx_counter,
@@ -2883,14 +3339,24 @@ class TwoWorldLedger:
                 "events_since_checkpoint": self._events_since_checkpoint,
             }
 
-    def _restore_state(self, snap: Dict[str, Any]) -> None:
+    def _restore_state(
+        self,
+        snap: Dict[str, Any],
+        *,
+        exclude_tombstones: Sequence[str] = (),
+        exclude_graduations: Sequence[str] = (),
+        exclude_tombstoned_roles: Sequence[str] = (),
+    ) -> None:
         restored_cstar = CStarTwoPhaseSemilattice.from_dict(snap["cstar"])
+        excl_tomb = set(exclude_tombstones)
+        excl_grad = set(exclude_graduations)
+        excl_roles = set(exclude_tombstoned_roles)
         with self._lock:
             with self.cstar._lock:
-                # Preserve monotonically added external tombstones / graduations so rollback NEVER erases a concurrent GDPR excision!
-                ext_tomb = self.cstar.tombstoned_skills - restored_cstar.tombstoned_skills
-                ext_grad = self.cstar.graduated_skills - restored_cstar.graduated_skills
-                ext_tomb_roles = self.cstar.tombstoned_roles - restored_cstar.tombstoned_roles
+                # Preserve monotonically added external tombstones / graduations while excluding the failed op's own pending mutations (`W2-07-S04-F07`)!
+                ext_tomb = (self.cstar.tombstoned_skills - restored_cstar.tombstoned_skills) - excl_tomb
+                ext_grad = (self.cstar.graduated_skills - restored_cstar.graduated_skills) - excl_grad
+                ext_tomb_roles = (self.cstar.tombstoned_roles - restored_cstar.tombstoned_roles) - excl_roles
                 self.cstar.enrolled_ever = restored_cstar.enrolled_ever
                 self.cstar.active_skills = restored_cstar.active_skills
                 self.cstar.tombstoned_skills = restored_cstar.tombstoned_skills
@@ -2994,7 +3460,7 @@ class TwoWorldLedger:
                     }
                     if clean_user_meta is not None:
                         ev_meta["user_meta"] = clean_user_meta
-                    wal_attempted = self.wal is not None
+                    wal_attempted_box: List[bool] = [False]
                     ev, wal_attempted = self._append_event(
                         event_type="ENROLL",
                         skill_id=sid,
@@ -3002,10 +3468,10 @@ class TwoWorldLedger:
                         payload_sha256=psha,
                         metadata=ev_meta,
                     )
+                    wal_attempted_box[0] = wal_attempted
                     return True, reason, ev
 
                 self.rejection_tick_count += 1
-                wal_attempted = self.wal is not None
                 ev, wal_attempted = self._append_event(
                     event_type="ROLE_REFUSE",
                     skill_id=sid,
@@ -3014,15 +3480,15 @@ class TwoWorldLedger:
                     metadata={"reason": reason, "rejection_tick": self.rejection_tick_count},
                 )
                 return False, reason, ev
-            except Exception:
-                if wal_attempted:
+            except Exception as exc:
+                if wal_attempted or (self.wal is not None and not str(exc).startswith("WAL_PAYLOAD_TOO_LARGE")):
                     self._reconcile_from_wal_after_write_error_locked(snap)
                 else:
                     self._restore_state(snap)
                 raise
 
     def excise_skill(self, skill_id: str) -> LedgerEvent:
-        """Excise `skill_id` atomically, permanently recording sticky skill + role tombstones."""
+        """Excise `skill_id` atomically (idempotent if already tombstoned), preserving pinned_epoch_id metadata."""
         sid = _guards_require_utf8_str(skill_id, "skill_id", allow_empty=False)
         with self._lock:
             self._check_not_indeterminate_locked()
@@ -3030,29 +3496,49 @@ class TwoWorldLedger:
                 raise ValueError(
                     f"CANNOT_EXCISE_GRADUATED_CLASS_W_SKILL: {sid!r} was already irreversibly consolidated into Class-W."
                 )
+            # Idempotent return of existing EXCISE event for already-tombstoned skills (`W2-07-S04-F04`)
+            if sid in self.cstar.tombstoned_skills:
+                for prev_ev in reversed(self.events):
+                    if prev_ev.event_type == "EXCISE" and prev_ev.skill_id == sid:
+                        return prev_ev
             snap = self._snapshot_state()
             wal_attempted = False
+            prev_role = self.cstar.skill_roles.get(sid)
             try:
-                prev_role = self.cstar.skill_roles.get(sid)
+                pinned_ep = self.skill_pinned_epochs.get(sid)
+                enrolled_user_meta: Optional[Any] = None
+                for prev_ev in reversed(self.events):
+                    if prev_ev.event_type == "ENROLL" and prev_ev.skill_id == sid:
+                        if "user_meta" in prev_ev.metadata:
+                            enrolled_user_meta = sanitize_for_json(prev_ev.metadata["user_meta"])
+                        break
                 was_active = self.cstar.excise(sid)
                 self.live_payload_digests.pop(sid, None)
                 self.skill_tiers.pop(sid, None)
                 self.skill_unlock_cycles.pop(sid, None)
                 self.skill_pinned_epochs.pop(sid, None)
-                wal_attempted = self.wal is not None
+                ex_meta: Dict[str, Any] = {"was_active": was_active}
+                if pinned_ep is not None:
+                    ex_meta["pinned_epoch_id"] = int(pinned_ep)
+                if enrolled_user_meta is not None:
+                    ex_meta["enrolled_user_meta"] = enrolled_user_meta
                 ev, wal_attempted = self._append_event(
                     event_type="EXCISE",
                     skill_id=sid,
                     role_key=prev_role,
                     payload_sha256=sha256_bytes(f"excise:{sid}".encode("utf-8")),
-                    metadata={"was_active": was_active},
+                    metadata=ex_meta,
                 )
                 return ev
-            except Exception:
-                if wal_attempted:
+            except Exception as exc:
+                if wal_attempted or (self.wal is not None and not str(exc).startswith("WAL_PAYLOAD_TOO_LARGE")):
                     self._reconcile_from_wal_after_write_error_locked(snap)
                 else:
-                    self._restore_state(snap)
+                    self._restore_state(
+                        snap,
+                        exclude_tombstones=(sid,),
+                        exclude_tombstoned_roles=((prev_role,) if prev_role is not None else ()),
+                    )
                 raise
 
     @staticmethod
@@ -3163,18 +3649,21 @@ class TwoWorldLedger:
                 )
             snap = self._snapshot_state()
             wal_attempted = False
+            pending_grad_roles: List[str] = []
             try:
                 self.used_consent_tokens.add(token_digest)
                 self.consolidated_skills.update(canonical_ids)
                 self.sleep_cycle += 1
                 if graduate_from_revocable:
                     for sid in canonical_ids:
+                        rk_g = self.cstar.skill_roles.get(sid)
+                        if rk_g is not None:
+                            pending_grad_roles.append(rk_g)
                         self.cstar.graduate_to_class_w(sid)
                         self.live_payload_digests.pop(sid, None)
                         self.skill_tiers.pop(sid, None)
                         self.skill_unlock_cycles.pop(sid, None)
                         self.skill_pinned_epochs.pop(sid, None)
-                wal_attempted = self.wal is not None
                 ev, wal_attempted = self._append_event(
                     event_type="CONSOLIDATE",
                     skill_id=",".join(canonical_ids),
@@ -3189,11 +3678,15 @@ class TwoWorldLedger:
                     },
                 )
                 return ev
-            except Exception:
-                if wal_attempted:
+            except Exception as exc:
+                if wal_attempted or (self.wal is not None and not str(exc).startswith("WAL_PAYLOAD_TOO_LARGE")):
                     self._reconcile_from_wal_after_write_error_locked(snap)
                 else:
-                    self._restore_state(snap)
+                    self._restore_state(
+                        snap,
+                        exclude_graduations=(canonical_ids if graduate_from_revocable else ()),
+                        exclude_tombstoned_roles=pending_grad_roles,
+                    )
                 raise
 
     def record_sleep_quarantine(
@@ -3234,7 +3727,6 @@ class TwoWorldLedger:
                 if consumed_token_digest is not None:
                     self.used_consent_tokens.add(consumed_token_digest)
                     meta["consent_token_digest"] = consumed_token_digest
-                wal_attempted = self.wal is not None
                 ev, wal_attempted = self._append_event(
                     event_type="SLEEP_QUARANTINE",
                     skill_id=",".join(canonical_ids),
@@ -3243,8 +3735,8 @@ class TwoWorldLedger:
                     metadata=meta,
                 )
                 return ev
-            except Exception:
-                if wal_attempted:
+            except Exception as exc:
+                if wal_attempted or (self.wal is not None and not str(exc).startswith("WAL_PAYLOAD_TOO_LARGE")):
                     self._reconcile_from_wal_after_write_error_locked(snap)
                 else:
                     self._restore_state(snap)
@@ -3535,25 +4027,39 @@ class TwoWorldLedger:
             self._check_not_indeterminate_locked()
             return sha256_typed_tlv(self._unsigned_state_dict())
 
-    def serialize_state(self, *, tx_counter_override: Optional[int] = None) -> bytes:
+    def serialize_state(self, *, tx_counter_override: Optional[int] = None, include_wal_store_key: bool = True) -> bytes:
         with self._lock:
             self._check_not_indeterminate_locked()
             unsigned_dict = self._unsigned_state_dict(tx_counter_override=tx_counter_override)
+            if include_wal_store_key and self.wal is not None:
+                unsigned_dict = dict(unsigned_dict)
+                unsigned_dict["wal_store_key"] = self.wal._store_key
             unsigned_bytes = canonical_json_bytes(unsigned_dict)
             payload = dict(unsigned_dict)
             payload["state_mac"] = self.root_credential.sign_domain_state("ledger_snapshot", unsigned_bytes)
             return canonical_json_bytes(payload)
 
-    def _persist_locked(self, wal_dir: Optional[Path | str] = None) -> str:
+    def _persist_locked(
+        self,
+        wal_dir: Optional[Path | str] = None,
+        *,
+        _pre_serialized: Optional[bytes] = None,
+    ) -> str:
         is_external = (
             wal_dir is not None
             and self.wal is not None
             and _canonical_dir_key(Path(wal_dir)) != _canonical_dir_key(self.wal.work_dir)
         )
-        if wal_dir is not None:
-            store = AtomicWALStore(wal_dir, root_credential=self.root_credential, schema_domain="ledger")
-        else:
+        if wal_dir is None or (self.wal is not None and not is_external):
             store = self.wal
+        else:
+            store = AtomicWALStore(
+                wal_dir,
+                root_credential=self.root_credential,
+                schema_domain="ledger",
+                external_anchor=(None if is_external else self._external_anchor),
+                fail_closed_on_missing_anchor=(False if is_external else self._fail_closed_on_missing_anchor),
+            )
         if store is None:
             raise ValueError("No wal_dir configured on TwoWorldLedger.")
 
@@ -3561,9 +4067,15 @@ class TwoWorldLedger:
         if is_external:
             # Side-effect-free external export: never mutate primary WAL stream epoch or checkpoint counters!
             export_epoch = max(1, int(self._tx_counter))
+            export_state = self.serialize_state(tx_counter_override=export_epoch, include_wal_store_key=False)
+            if len(export_state) > DEFAULT_MAX_JSON_BYTES:
+                raise ValueError(
+                    f"WAL_PAYLOAD_TOO_LARGE: serialized ledger export ({len(export_state)} B) exceeds "
+                    f"DEFAULT_MAX_JSON_BYTES ({DEFAULT_MAX_JSON_BYTES} B)."
+                )
             img = AtomicWALStore.encode_image(
                 epoch=export_epoch,
-                payload=self.serialize_state(tx_counter_override=export_epoch),
+                payload=export_state,
                 root_credential=self.root_credential,
                 schema_domain="ledger",
             )
@@ -3574,9 +4086,19 @@ class TwoWorldLedger:
         snap = self._snapshot_state()
         prev_tx = self._tx_counter
         next_tx = prev_tx + 1
+        state_bytes = (
+            _pre_serialized
+            if _pre_serialized is not None
+            else self.serialize_state(tx_counter_override=next_tx)
+        )
+        if len(state_bytes) > DEFAULT_MAX_JSON_BYTES:
+            raise ValueError(
+                f"WAL_PAYLOAD_TOO_LARGE: serialized ledger snapshot ({len(state_bytes)} B) exceeds "
+                f"DEFAULT_MAX_JSON_BYTES ({DEFAULT_MAX_JSON_BYTES} B)."
+            )
         img = AtomicWALStore.encode_image(
             epoch=next_tx,
-            payload=self.serialize_state(tx_counter_override=next_tx),
+            payload=state_bytes,
             root_credential=self.root_credential,
             schema_domain="ledger",
         )
@@ -3749,7 +4271,7 @@ class TwoWorldLedger:
         wal_dir: Optional[Path | str],
         wal_checkpoint_interval: int,
         external_anchor: Optional[ExternalAnchorBackend] = None,
-        fail_closed_on_missing_anchor: bool = False,
+        fail_closed_on_missing_anchor: Optional[bool] = None,
     ) -> "TwoWorldLedger":
         ledger = cls(
             root_credential=root_credential,
@@ -3826,15 +4348,20 @@ class TwoWorldLedger:
         *,
         wal_checkpoint_interval: int = 64,
         external_anchor: Optional[ExternalAnchorBackend] = None,
-        fail_closed_on_missing_anchor: bool = False,
+        fail_closed_on_missing_anchor: Optional[bool] = None,
     ) -> "TwoWorldLedger":
         work_p = Path(wal_dir)
+        eff_fail_closed = (
+            (external_anchor is not None)
+            if fail_closed_on_missing_anchor is None
+            else bool(fail_closed_on_missing_anchor)
+        )
         store = AtomicWALStore(
             wal_dir,
             root_credential=root_credential,
             schema_domain="ledger",
             external_anchor=external_anchor,
-            fail_closed_on_missing_anchor=fail_closed_on_missing_anchor,
+            fail_closed_on_missing_anchor=eff_fail_closed,
         )
 
         # Hold ONE exclusive store lock across the ENTIRE load/recover/delta-replay/HWM-seal/truncate transaction!
@@ -3993,13 +4520,29 @@ class TwoWorldLedger:
                 raise ValueError("Recovered ledger failed cryptographic hash-chain / event-replay verification.")
 
             recovered_tip = ledger.events[-1].entry_hash if ledger.events else GENESIS_HASH
+            # Also enforce external anchor bound on authenticated origin wal_store_key to block directory-move rollback (`W1-11-S06-F04`)!
+            if external_anchor is not None:
+                origin_skey = data.get("wal_store_key")
+                if isinstance(origin_skey, str) and origin_skey and origin_skey != store._store_key:
+                    origin_ext = external_anchor.read_anchor(origin_skey)
+                    if origin_ext is not None:
+                        _o_snap, o_comm, o_tip = origin_ext
+                        if ledger._tx_counter < o_comm:
+                            raise ValueError(
+                                f"ANTI_ROLLBACK_TIP_MISMATCH: moved snapshot (tx={ledger._tx_counter}) "
+                                f"is behind external monotonic anchor (tx={o_comm}) for origin store."
+                            )
+                        if ledger._tx_counter == o_comm and o_tip and not _safe_compare_hex(recovered_tip, o_tip, expected_len=64):
+                            raise ValueError(
+                                "ANTI_ROLLBACK_TIP_MISMATCH: moved snapshot tip conflicts with external anchor for origin store."
+                            )
             hwm_anchor = store._last_hwm_anchor
             if hwm_anchor is None:
                 store._advance_hwm_anchor_locked(
                     ledger._snapshot_tx_epoch,
                     ledger._tx_counter,
                     recovered_tip,
-                    allow_missing_ext_on_genesis=(external_anchor is None or not fail_closed_on_missing_anchor),
+                    allow_missing_ext_on_genesis=(external_anchor is None or not eff_fail_closed),
                     write_external_anchor=(external_anchor is None),
                 )
             else:
@@ -4017,13 +4560,13 @@ class TwoWorldLedger:
                             f"does not match authenticated HWM commit anchor tip {hwm_tip[:16]}... "
                             f"at epoch {hwm_commit_ep}."
                         )
-                    if not hwm_tip:
-                        store._advance_hwm_anchor_locked(
-                            max(hwm_snap_ep, ledger._snapshot_tx_epoch),
-                            ledger._tx_counter,
-                            recovered_tip,
-                            write_external_anchor=(external_anchor is None),
-                        )
+                    # Unconditionally heal stale local epoch.hwm (e.g. crash between external anchor & local HWM, `W2-07-S04-F05`)
+                    store._advance_hwm_anchor_locked(
+                        max(hwm_snap_ep, ledger._snapshot_tx_epoch),
+                        ledger._tx_counter,
+                        recovered_tip,
+                        write_external_anchor=(external_anchor is None),
+                    )
                 else:
                     ancestor_ok = (
                         (not hwm_tip)
