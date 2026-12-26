@@ -19,9 +19,11 @@ import hashlib
 import math
 import struct
 import threading
+from collections.abc import Sequence as AbcSequence
 from dataclasses import dataclass
+from enum import Enum
 from fractions import Fraction
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -32,7 +34,37 @@ SCALE = 512
 LIMIT = 1024
 
 
+def _reject_masked_or_bool(obj: Any, name: str, seen: Optional[Set[int]] = None, depth: int = 0) -> None:
+    if depth > 64:
+        raise ValueError(f"{name} exceeded maximum nesting depth")
+    if isinstance(obj, np.ma.MaskedArray):
+        raise ValueError(f"{name} forbids MaskedArray inputs")
+    if isinstance(obj, (bool, np.bool_, Enum)):
+        raise ValueError(f"{name} forbids bool/Enum elements")
+    if isinstance(obj, (str, bytes, bytearray, memoryview, dict, set, frozenset)):
+        raise ValueError(f"{name} must be numeric, not {type(obj).__name__}")
+    if isinstance(obj, np.ndarray):
+        if obj.dtype == np.bool_:
+            raise ValueError(f"{name} forbids boolean dtype")
+        if obj.dtype == object and obj.size > 0:
+            for item in obj.flat:
+                _reject_masked_or_bool(item, name, seen=seen, depth=depth + 1)
+        return
+    if isinstance(obj, AbcSequence):
+        s = set() if seen is None else seen
+        oid = id(obj)
+        if oid in s:
+            raise ValueError(f"{name} forbids cyclic container inputs")
+        s.add(oid)
+        try:
+            for item in obj:
+                _reject_masked_or_bool(item, name, seen=s, depth=depth + 1)
+        finally:
+            s.remove(oid)
+
+
 def _matrix(x: Any, d: Optional[int] = None) -> np.ndarray:
+    _reject_masked_or_bool(x, "matrix")
     a = np.asarray(x)
     if (
         a.ndim != 2
@@ -64,6 +96,7 @@ def codes(rows: Any) -> np.ndarray:
 
 
 def query_code(x: Any) -> np.ndarray:
+    _reject_masked_or_bool(x, "query_code")
     a = np.asarray(x)
     if a.ndim != 1:
         raise ValueError("a single vector is required")
@@ -93,6 +126,7 @@ def _dot(a: np.ndarray, x: np.ndarray) -> np.ndarray:
 
 def rank_cut(scores: Any, t: int) -> int:
     """Strict `>` cut implementing `1 + count(cal >= score) <= t` including ties."""
+    _reject_masked_or_bool(scores, "scores")
     scores_arr = np.asarray(scores)
     if scores_arr.ndim != 1 or not scores_arr.size or scores_arr.dtype.kind not in "iu":
         raise ValueError("integer calibrators")
@@ -455,6 +489,7 @@ class DualViewCStarRouterV4:
     def route_batch(self, features: Any, *, use_index: bool = True) -> List[Optional[str]]:
         if type(use_index) is not bool:
             raise ValueError("use_index must be bool")
+        _reject_masked_or_bool(features, "features")
         mat = np.asarray(features)
         if mat.ndim != 2:
             raise ValueError("expected 2D feature batch")
@@ -869,6 +904,7 @@ class AbelianRidgeDiscriminantBank:
             chol_L = self._chol_L
             b_mat = self._b_matrix_f64
             sorted_ids = self._sorted_ids
+        _reject_masked_or_bool(x, "x")
         arr = np.asarray(x, dtype=np.float64).reshape(-1)
         if arr.shape[0] != self.dim or not np.all(np.isfinite(arr)):
             return {}

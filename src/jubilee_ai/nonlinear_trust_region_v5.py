@@ -166,7 +166,8 @@ class ConstantFreeSoftmaxTrustRegionRouter:
             da = require_finite_array(d, "deltas[]").reshape(-1)
             _require(da.shape == z0.shape, f"delta shape {da.shape} != base_logits shape {z0.shape}")
             clean_deltas.append(da)
-        z0_shifted = z0 - float(np.max(z0))
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            z0_shifted = z0 - float(np.max(z0))
         p0 = _softmax(z0_shifted)
         grad = p0.copy()
         grad[tidx] -= 1.0
@@ -185,16 +186,24 @@ class ConstantFreeSoftmaxTrustRegionRouter:
             return False, float("inf"), 0.0
         if not (c_sum < two_r_sum):
             return False, c_sum, two_r_sum
-        # Verify post-composition finiteness and strict finite-precision cross-entropy descent
-        z_after = z0_shifted + d_sum
-        if not bool(np.all(np.isfinite(z_after))):
+        # Verify post-composition strict finite-precision cross-entropy descent without false negatives on
+        # deep-tail -inf shifted coordinates (c_sum < two_r_sum guarantees ||d_sum|| < 6.0, `W5-02-S03-F09`)
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            z_after = z0_shifted + d_sum
+            m0 = float(np.max(z0_shifted))
+            m1 = float(np.max(z_after))
+            if not (math.isfinite(m0) and math.isfinite(m1)):
+                return False, c_sum, two_r_sum
+            lse0 = math.log(float(np.sum(np.exp(z0_shifted - m0))))
+            lse1 = math.log(float(np.sum(np.exp(z_after - m1))))
+        if not (math.isfinite(lse0) and math.isfinite(lse1)):
             return False, c_sum, two_r_sum
-        try:
-            ce_before = softmax_cross_entropy(z0_shifted, tidx)
-            ce_after = softmax_cross_entropy(z_after, tidx)
-        except ValueError:
-            return False, c_sum, two_r_sum
-        return bool(ce_after < ce_before), c_sum, two_r_sum
+        if math.isfinite(float(z0_shifted[tidx])) and math.isfinite(float(z_after[tidx])):
+            ce_before = (m0 - float(z0_shifted[tidx])) + lse0
+            ce_after = (m1 - float(z_after[tidx])) + lse1
+            return bool(math.isfinite(ce_before) and math.isfinite(ce_after) and ce_after < ce_before), c_sum, two_r_sum
+        delta_ce = (m1 - m0) - float(d_sum[tidx]) + (lse1 - lse0)
+        return bool(math.isfinite(delta_ce) and delta_ce < 0.0), c_sum, two_r_sum
 
     def route_and_compose(
         self,
@@ -358,12 +367,25 @@ class SupportAtomCompatibilityGraph:
     def enroll(self, skill_id: int, support_atoms: Iterable[int], signature_int: np.ndarray) -> int:
         """Atomically enroll skill and check ONLY skills sharing a support atom (`O(s * posting_len)`)."""
         sid = require_strict_int(skill_id, "skill_id")
-        raw_sig = np.asarray(signature_int)
-        if raw_sig.dtype == np.bool_ or raw_sig.dtype.kind not in ("i", "u", "O"):
-            raise ValueError(f"signature_int must be strict integer sequence/array, got dtype={raw_sig.dtype}.")
-        flat_vals = raw_sig.reshape(-1).tolist()
+        flat_vals: List[int] = []
+
+        def _extract_strict_ints(obj: object) -> None:
+            if isinstance(obj, np.ndarray):
+                if obj.dtype == np.bool_ or obj.dtype.kind not in ("i", "u", "O"):
+                    raise ValueError(f"signature_int must be strict integer sequence/array, got dtype={obj.dtype}.")
+                for item in obj.reshape(-1).tolist():
+                    flat_vals.append(require_strict_int(item, "signature_int[]"))
+            elif isinstance(obj, (str, bytes, bytearray, memoryview, dict, set, frozenset)):
+                raise ValueError(f"signature_int must be strict integer sequence/array, got {type(obj).__name__}.")
+            elif isinstance(obj, (list, tuple)):
+                for item in obj:
+                    _extract_strict_ints(item)
+            else:
+                flat_vals.append(require_strict_int(obj, "signature_int[]"))
+
+        _extract_strict_ints(signature_int)
         _require(len(flat_vals) >= 1, "signature_int must be non-empty")
-        sig_tuple = tuple(require_strict_int(v, "signature_int[]") for v in flat_vals)
+        sig_tuple = tuple(flat_vals)
         if self._sigs:
             ref_dim = len(next(iter(self._sigs.values())))
             _require(len(sig_tuple) == ref_dim, f"signature_int length {len(sig_tuple)} != {ref_dim}")
@@ -497,11 +519,11 @@ def sparse_multitoken_margin_preserved(
     m0_v = require_finite_float(base_margin_m0, "base_margin_m0")
     if b_v == 0.0 or h_v == 0 or d_v == 0.0:
         return bool(0.0 < m0_v), 0.0
-    if r_v > 1.0:
-        # Fast overflow screen: if rho^L alone exceeds binary64 range, bound > finite m0_v
-        if float(l_v) * math.log(r_v) > 720.0:
-            return False, float("inf")
     try:
+        if r_v > 1.0:
+            # Fast overflow screen: if rho^L alone exceeds binary64 range, bound > finite m0_v (`W5-02-S03-F09`)
+            if float(l_v) * math.log(r_v) > 720.0:
+                return False, float("inf")
         with localcontext() as ctx:
             ctx.prec = 80
             ctx.rounding = ROUND_CEILING

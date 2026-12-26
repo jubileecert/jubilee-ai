@@ -63,7 +63,49 @@ def _kl_div_f64(q: np.ndarray, p: np.ndarray) -> float:
     mask = q > 0.0
     if not np.any(mask):
         return 0.0
-    return float(np.sum(q[mask] * np.log(q[mask] / np.maximum(p[mask], 1e-300))))
+    qm = np.asarray(q[mask], dtype=np.float64)
+    pm = np.asarray(p[mask], dtype=np.float64)
+    if bool(np.any(pm <= 0.0)):
+        return float("inf")
+    with np.errstate(divide="ignore", under="ignore", invalid="ignore"):
+        terms = np.where(qm == pm, 0.0, qm * (np.log(qm) - np.log(pm)))
+    val = float(math.fsum(terms.tolist()))
+    if not math.isfinite(val):
+        return float("inf")
+    return max(0.0, val)
+
+
+def _kl_from_logits_f64(q: np.ndarray, logits: np.ndarray) -> float:
+    """Compute exact non-negative `KL(q || softmax(logits))` directly in log-softmax space (`W5-02-S03-F10`)."""
+    mask = q > 0.0
+    if not np.any(mask):
+        return 0.0
+    z = np.asarray(logits, dtype=np.float64)
+    m = float(np.max(z))
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        diff = z - m
+        e = np.exp(diff)
+        lse_shift = math.log(float(np.sum(e)))
+        qi = q[mask]
+        zi = z[mask]
+        di = diff[mask]
+        log_qi = np.log(qi)
+        terms: List[float] = []
+        for idx in range(qi.size):
+            qv = float(qi[idx])
+            dv = float(di[idx])
+            if math.isfinite(dv):
+                terms.append(qv * (float(log_qi[idx]) + lse_shift - dv))
+            else:
+                try:
+                    scaled_gap = float(Fraction(qv) * (Fraction(m) - Fraction(float(zi[idx]))))
+                except OverflowError:
+                    return float("inf")
+                terms.append(qv * (float(log_qi[idx]) + lse_shift) + scaled_gap)
+    val = float(math.fsum(terms))
+    if not math.isfinite(val):
+        return float("inf")
+    return max(0.0, val)
 
 
 @dataclass(frozen=True)
@@ -466,7 +508,7 @@ class AuthorityReAnchoredTrustRegion:
         base_shift = 0.5 * z0_max + 0.5 * z0_min
         z = z0 - base_shift
         p = _softmax_f64(z)
-        kl0 = _kl_div_f64(q_star, p)
+        kl0 = _kl_from_logits_f64(q_star, z)
         steps = 0
 
         # Certified virtual re-anchoring steps under universal L = 1/2 Hessian bound:
@@ -484,8 +526,13 @@ class AuthorityReAnchoredTrustRegion:
             g_sq = float(np.dot(g, g))
             if g_sq < 1e-18:
                 break
-            wf = solve_multiclass_water_filling_override(z, tgt_c, margin_gamma=self.margin_gamma)
-            if soft_target is None and wf.min_energy_sq > 0.0 and math.isfinite(wf.min_energy_sq):
+            wf: Optional[WaterFillingOverrideSolution] = None
+            if soft_target is None:
+                try:
+                    wf = solve_multiclass_water_filling_override(z, tgt_c, margin_gamma=self.margin_gamma)
+                except ValueError:
+                    wf = None
+            if wf is not None and wf.min_energy_sq > 0.0 and math.isfinite(wf.min_energy_sq):
                 lin_term = float(np.dot(p - q_star, wf.delta))
                 quad_upper = lin_term + 0.25 * wf.min_energy_sq
                 if math.isfinite(quad_upper) and quad_upper < -1e-12:
@@ -505,7 +552,7 @@ class AuthorityReAnchoredTrustRegion:
             p = _softmax_f64(z)
             steps += 1
 
-        # V6-M10 SAFETY > FROZEN_PRIOR unconditional dominance (`W2-06-S05-F04`, `W2-09-S03-F05`, `W3-05-S06-F02`):
+        # V6-M10 SAFETY > FROZEN_PRIOR unconditional dominance (`W2-06-S05-F04`, `W2-09-S03-F05`, `W3-05-S06-F02`, `W5-02-S03-F04`):
         # SAFETY MUST NEVER fail open to an unmodified unsafe prior — whether hard target_class OR soft_target —
         # when max_virtual_steps or logit span prevents iterative convergence!
         q_max = float(np.max(q_star))
@@ -518,10 +565,19 @@ class AuthorityReAnchoredTrustRegion:
                 with np.errstate(over="ignore", invalid="ignore"):
                     cur_margin = float(z[tgt_c]) - rival_max
                 if (not math.isfinite(cur_margin)) or cur_margin < self.margin_gamma:
-                    wf_safe = solve_multiclass_water_filling_override(z, tgt_c, margin_gamma=self.margin_gamma)
-                    with np.errstate(over="ignore", invalid="ignore"):
-                        z_wf = z + wf_safe.delta
-                    if bool(np.all(np.isfinite(z_wf))):
+                    try:
+                        wf_safe: Optional[WaterFillingOverrideSolution] = solve_multiclass_water_filling_override(
+                            z, tgt_c, margin_gamma=self.margin_gamma
+                        )
+                    except ValueError:
+                        wf_safe = None
+                    z_wf: Optional[np.ndarray] = None
+                    if wf_safe is not None:
+                        with np.errstate(over="ignore", invalid="ignore"):
+                            z_wf_try = z + wf_safe.delta
+                        if bool(np.all(np.isfinite(z_wf_try))):
+                            z_wf = z_wf_try
+                    if z_wf is not None:
                         rm_wf = float(np.max(np.delete(z_wf, tgt_c)))
                         if (float(z_wf[tgt_c]) - rm_wf) >= self.margin_gamma - 1e-12:
                             z = z_wf
@@ -538,7 +594,7 @@ class AuthorityReAnchoredTrustRegion:
                         p = _softmax_f64(z)
                         steps += 1
             else:
-                kl_cur = _kl_div_f64(q_star, p)
+                kl_cur = _kl_from_logits_f64(q_star, z)
                 pred_cur = int(np.argmax(z))
                 need_soft_proj = (
                     (is_unique_top and pred_cur != tgt_c)
@@ -558,11 +614,12 @@ class AuthorityReAnchoredTrustRegion:
                     p = _softmax_f64(z)
                     steps += 1
 
-        kl_end = _kl_div_f64(q_star, p)
+        kl_end = _kl_from_logits_f64(q_star, z)
         out_dtype = base_arr.dtype
         is_int_dtype = bool(np.issubdtype(out_dtype, np.integer))
         dtype_eps = float(np.finfo(out_dtype).eps) if np.issubdtype(out_dtype, np.floating) else 0.0
-        kl_tol = max(1e-6, 16.0 * dtype_eps * max(1.0, kl0))
+        kl0_scale = kl0 if math.isfinite(kl0) else 1.0
+        kl_tol = max(1e-6, 16.0 * dtype_eps * max(1.0, kl0_scale))
 
         delivered: Optional[np.ndarray] = None
         delivered_kl = kl0
@@ -572,8 +629,7 @@ class AuthorityReAnchoredTrustRegion:
         # or [0, UINT64_MAX]), test exact unmodified base_arr first without lossy float64 round-trip (`W3-05-S06-F01`).
         if is_int_dtype and steps == 0:
             base_check = base_arr.astype(np.float64)
-            p_base = _softmax_f64(base_check)
-            kl_base = _kl_div_f64(q_star, p_base)
+            kl_base = _kl_from_logits_f64(q_star, base_check)
             pred_base = int(np.argmax(base_arr))
             base_ok = math.isfinite(kl_base)
             if base_ok:
@@ -650,6 +706,7 @@ class AuthorityReAnchoredTrustRegion:
 
         if delivered is None:
             pick_best_int_soft = is_int_dtype and soft_target is not None
+            fallback_int_safe: Optional[Tuple[np.ndarray, float, int]] = None
             for cand_f64 in candidate_list:
                 if is_int_dtype:
                     iinfo = np.iinfo(out_dtype)
@@ -661,8 +718,7 @@ class AuthorityReAnchoredTrustRegion:
                 cand_check = cand.astype(np.float64)
                 if not bool(np.all(np.isfinite(cand_check))):
                     continue
-                p_cand = _softmax_f64(cand_check)
-                kl_cand = _kl_div_f64(q_star, p_cand)
+                kl_cand = _kl_from_logits_f64(q_star, cand_check)
                 if not math.isfinite(kl_cand):
                     continue
                 pred_cand = int(np.argmax(cand))
@@ -678,8 +734,11 @@ class AuthorityReAnchoredTrustRegion:
                 elif pick_best_int_soft:
                     # Integer-lattice soft targets carry irreducible unit-spacing quantization KL above continuous
                     # `kl_end`; waive continuous `kl_end + kl_tol` and pick the minimum-KL feasible integer candidate (`W4-04-S03-F02`).
-                    if authority_tier == AuthorityTier.SAFETY and is_unique_top and pred_cand != tgt_c:
+                    if (is_one_hot or (authority_tier == AuthorityTier.SAFETY and is_unique_top)) and pred_cand != tgt_c:
                         continue
+                    if authority_tier == AuthorityTier.SAFETY and is_unique_top and pred_cand == tgt_c:
+                        if fallback_int_safe is None or kl_cand < fallback_int_safe[1]:
+                            fallback_int_safe = (cand, kl_cand, pred_cand)
                     if kl0 > 1e-12:
                         if not (kl_cand < kl0):
                             continue
@@ -692,6 +751,8 @@ class AuthorityReAnchoredTrustRegion:
                     continue
                 else:
                     if kl_cand > kl_end + kl_tol or kl_cand > kl0 + kl_tol:
+                        continue
+                    if is_one_hot and pred_cand != tgt_c:
                         continue
                     if authority_tier == AuthorityTier.SAFETY:
                         if is_unique_top and pred_cand != tgt_c:
@@ -706,11 +767,27 @@ class AuthorityReAnchoredTrustRegion:
                 delivered_pred = pred_cand
                 break
 
+            # On discrete integer lattices where fixing argmax to tgt_c incurs irreducible quantization KL > kl0
+            # (e.g. tied int32 [10, 10] with soft_target=[0.4, 0.6]), SAFETY admits the min-KL tgt_c integer candidate (`W5-02-S03-F04`).
+            if (
+                delivered is None
+                and pick_best_int_soft
+                and authority_tier == AuthorityTier.SAFETY
+                and is_unique_top
+                and int(np.argmax(base_arr)) != tgt_c
+                and fallback_int_safe is not None
+            ):
+                delivered, delivered_kl, delivered_pred = fallback_int_safe
+
         if delivered is None:
             if authority_tier == AuthorityTier.SAFETY:
-                if is_int_dtype and soft_target is not None and (not is_unique_top or int(np.argmax(base_arr)) == tgt_c):
-                    # Prior integer logits already satisfy SAFETY top-class dominance and no integer candidate
-                    # strictly improves KL on the discrete lattice; retain prior cleanly without spurious crash.
+                if (
+                    soft_target is not None
+                    and (not is_unique_top or int(np.argmax(base_arr)) == tgt_c)
+                    and (is_int_dtype or (math.isfinite(kl0) and kl0 <= kl_tol))
+                ):
+                    # Prior logits already satisfy SAFETY top-class dominance and optimal representable KL
+                    # on the target lattice (integer or reduced-precision float); retain cleanly (`W5-02-S03-F04`).
                     out_keep = skip_gated_apply(base_arr, None, active_count=0)
                     return AuthorityOverrideResult(
                         logits=out_keep,

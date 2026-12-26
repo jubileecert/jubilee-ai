@@ -291,9 +291,12 @@ class PackedView:
 
     def __init__(self, view: View) -> None:
         check(type(view) is View)
+        view.policy.config()
         rows = tuple(r for r in view.rows if r.fact.prose)
         n = len(rows)
         dim = view.policy.dim
+        for r in rows:
+            check(type(r.fact.owners) is int and 0 < r.fact.owners < (1 << M))
         if n > 0:
             mat_i16 = np.asarray([vector(r.fact.v, dim) for r in rows], dtype="<i2")
             raw_matrix = mat_i16.tobytes()

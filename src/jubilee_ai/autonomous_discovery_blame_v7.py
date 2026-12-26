@@ -27,7 +27,8 @@ from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, 
 
 import numpy as np
 
-from .audit_ledger import canonical_json_bytes, sha256_bytes
+from ._guards import encode_typed_tlv
+from .audit_ledger import sha256_bytes
 
 
 def _require(cond: bool, msg: str) -> None:
@@ -100,6 +101,7 @@ class MDLVilleAutonomousNursery:
         self._episode_to_cand: Dict[str, str] = {}
         self._excised_episodes: Set[str] = set()
         self._net_ticks: Dict[str, int] = {}
+        self._unexcised_net_ticks: Dict[str, int] = {}
         self._peak_ticks: Dict[str, int] = {}
         self._born: Dict[str, bool] = {}
 
@@ -120,6 +122,9 @@ class MDLVilleAutonomousNursery:
                 return self.status(candidate_id)
             raise ValueError(f"Episode {episode_id!r} already processed or tombstoned.")
 
+        # Compute & validate ticks BEFORE any eviction or state mutation (`W5-02-S04-F11`)!
+        ticks = int(math.trunc(float(mdl_gain_bits) * float(self.tick_scale)))
+
         if candidate_id not in self._net_ticks:
             # Track active membership independently of historic spawn indices:
             # evict lowest-evidence unborn candidate at capacity, and assign a fresh Kraft charge
@@ -132,18 +137,26 @@ class MDLVilleAutonomousNursery:
             self._spawn_index[candidate_id] = self._spawn_counter
             self._episodes_by_cand[candidate_id] = {}
             self._net_ticks[candidate_id] = 0
+            self._unexcised_net_ticks[candidate_id] = 0
             self._peak_ticks[candidate_id] = 0
             self._born[candidate_id] = False
 
-        ticks = int(math.trunc(float(mdl_gain_bits) * float(self.tick_scale)))
         self._episodes_by_cand[candidate_id][episode_id] = ticks
         self._episode_to_cand[episode_id] = candidate_id
         self._net_ticks[candidate_id] += ticks
+        self._unexcised_net_ticks[candidate_id] += ticks
         if self._net_ticks[candidate_id] > self._peak_ticks[candidate_id]:
             self._peak_ticks[candidate_id] = self._net_ticks[candidate_id]
 
         thresh = self.effective_threshold_ticks(candidate_id)
-        if not self._born[candidate_id] and ticks > 0 and self._net_ticks[candidate_id] >= thresh:
+        # V7-M29 Ville Guard (`W5-02-S04-F03`): require BOTH un-excised cumulative evidence AND live evidence >= thresh
+        # so online selective deletion of negative episodes can NEVER inflate birth probability above alpha!
+        if (
+            not self._born[candidate_id]
+            and ticks > 0
+            and self._net_ticks[candidate_id] >= thresh
+            and self._unexcised_net_ticks[candidate_id] >= thresh
+        ):
             self._born[candidate_id] = True
         return self.status(candidate_id)
 
@@ -152,6 +165,7 @@ class MDLVilleAutonomousNursery:
         for eid in eps:
             self._episode_to_cand.pop(eid, None)
         self._net_ticks.pop(candidate_id, None)
+        self._unexcised_net_ticks.pop(candidate_id, None)
         self._peak_ticks.pop(candidate_id, None)
         self._born.pop(candidate_id, None)
         # Spawn index retained monotonically so Kraft spend is never recycled (`V7-M26`)!
@@ -161,14 +175,17 @@ class MDLVilleAutonomousNursery:
 
         Recomputes the surviving-prefix peak evidence identically to cold replay: never
         manufactures a new birth from an unborn candidate (even if deleting a negative-evidence
-        episode pushes surviving peak above threshold!), and deterministically un-births a born
+        episode pushes surviving peak above threshold!), never credits back excised negative
+        episodes toward future births (`W5-02-S04-F03`), and deterministically un-births a born
         skill iff its surviving-prefix peak drops below `effective_threshold_ticks`.
         """
         self._excised_episodes.add(episode_id)
         cid = self._episode_to_cand.pop(episode_id, None)
         if cid is None:
             return None
-        self._episodes_by_cand[cid].pop(episode_id)
+        removed_ticks = self._episodes_by_cand[cid].pop(episode_id)
+        if removed_ticks > 0:
+            self._unexcised_net_ticks[cid] -= removed_ticks
         running = 0
         peak = 0
         for ep_ticks in self._episodes_by_cand[cid].values():
@@ -203,15 +220,11 @@ class MDLVilleAutonomousNursery:
 
     def serve_digest(self) -> str:
         """Canonical ``D_serve`` digest depending ONLY on currently born skills & live evidence."""
-        payload = [
-            {
-                "id": cid,
-                "net": int(self._net_ticks[cid]),
-                "thresh": int(self.effective_threshold_ticks(cid)),
-            }
+        payload = tuple(
+            (cid, int(self._net_ticks[cid]), int(self.effective_threshold_ticks(cid)))
             for cid in self.born_skills
-        ]
-        return sha256_bytes(canonical_json_bytes(payload))
+        )
+        return sha256_bytes(encode_typed_tlv(("JUBILEE_V7_NURSERY_SERVE_V2", payload)))
 
     @staticmethod
     def blocked_prefix_scan_first_crossing(gains_ticks: Sequence[int], threshold_ticks: int, block_size: int = 8) -> int:
@@ -306,17 +319,17 @@ class WitnessDerivationDAG:
 
     @staticmethod
     def bind_witness_digest(skill_id: str, epoch: int, deps: Sequence[str], payload_sha256: str) -> str:
-        """Compute canonical ExecWitness FIRE-frame commitment binding ``deps`` to ``skill_id``."""
-        canon_deps = sorted(set(deps))
+        """Compute canonical ExecWitness FIRE-frame commitment binding ``deps`` to ``skill_id`` (`W5-02-S04-F06`)."""
+        canon_deps = tuple(sorted(set(deps)))
         return sha256_bytes(
-            canonical_json_bytes(
-                {
-                    "tag": "JUBILEE_V7_EXEC_WITNESS_FIRE_V1",
-                    "skill_id": skill_id,
-                    "epoch": int(epoch),
-                    "deps": canon_deps,
-                    "payload_sha256": payload_sha256,
-                }
+            encode_typed_tlv(
+                (
+                    "JUBILEE_V7_EXEC_WITNESS_FIRE_V2",
+                    str(skill_id),
+                    int(epoch),
+                    canon_deps,
+                    str(payload_sha256),
+                )
             )
         )
 
@@ -375,17 +388,17 @@ class WitnessDerivationDAG:
         return tuple(sorted(visited))
 
     def live_digest(self) -> str:
-        payload = [
-            {
-                "id": sid,
-                "ep": self._nodes[sid].epoch,
-                "deps": list(self._nodes[sid].deps),
-                "w": self._nodes[sid].witness_frame_sha256,
-                "p": self._nodes[sid].payload_sha256,
-            }
+        payload = tuple(
+            (
+                sid,
+                int(self._nodes[sid].epoch),
+                self._nodes[sid].deps,
+                self._nodes[sid].witness_frame_sha256,
+                self._nodes[sid].payload_sha256,
+            )
             for sid in sorted(self._nodes.keys())
-        ]
-        return sha256_bytes(canonical_json_bytes(payload))
+        )
+        return sha256_bytes(encode_typed_tlv(("JUBILEE_V7_WITNESS_DAG_V2", payload)))
 
     def surgical_quarantine(self, roots: Sequence[str]) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
         """Atomically excise ``Cone(roots)``, returning ``(quarantined, untouched_non_descendants)``."""

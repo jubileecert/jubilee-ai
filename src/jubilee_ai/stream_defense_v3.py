@@ -417,10 +417,12 @@ class QuarantinedStreamBirthController:
             q=evidence_q,
             gate_id="v3_stream_birth_gate",
         )
-        self._root_secrets: Dict[str, bytes] = {
-            _require_nonempty_str(k, "enrolled_root_id"): bytes(v)
-            for k, v in (enrolled_root_secrets or {}).items()
-        }
+        self._root_secrets: Dict[str, bytes] = {}
+        for k, v in (enrolled_root_secrets or {}).items():
+            rk = _require_nonempty_str(k, "enrolled_root_id")
+            if not isinstance(v, (bytes, bytearray)) or len(v) < 16:
+                raise ValueError(f"enrolled_root_secrets[{rk!r}] must be bytes/bytearray of length >= 16.")
+            self._root_secrets[rk] = bytes(v)
         # Monotonic per-root autonomous birth counter (NEVER decremented on excision!)
         self._root_birth_counts: Dict[str, int] = {}
         # Quarantine zone (STRICTLY excluded from D_serve)
@@ -1050,6 +1052,8 @@ class HardenedWaldActiveRouter:
         text: str,
         e_vec: np.ndarray,
         h_vec: np.ndarray,
+        *,
+        sketch_cache: Optional[Dict[str, np.ndarray]] = None,
     ) -> Tuple[bool, Tuple[str, ...], bool]:
         """Return `(safety_vetoed, vetoing_skills, vectors_finite)`."""
         ok_e, ea = _is_finite_numeric_array(e_vec, expected_ndim=1)
@@ -1058,10 +1062,93 @@ class HardenedWaldActiveRouter:
             if self._has_active_safety_slots():
                 return True, self._active_safety_ids(), False
             return False, (), False
-        ml: MultiLaneGateDecision = self.router.route_multilane(ea, ha, query_text=text, use_index=False)
+        ml: MultiLaneGateDecision = self.router.route_multilane(
+            ea, ha, query_text=text, use_index=False, _sketch_cache=sketch_cache
+        )
         if ml.safety_vetoed:
             return True, ml.vetoing_skills, True
         return False, (), True
+
+    @staticmethod
+    def _iter_cross_turn_safety_texts(
+        transcript_parts: Sequence[str],
+        *,
+        full_sweep: bool = False,
+    ) -> List[str]:
+        """Generate deduplicated cross-turn safety views closing multi-turn BPE/subword split bypasses
+        (`W5-02-S03-F01`): covers newline joins, contiguous non-empty sub-turn windows, and selective
+        alphanumeric/non-whitespace boundary joins (`""` vs `" "`) without exponential blowup."""
+        seen: Set[str] = set()
+        out: List[str] = []
+
+        def _add(s: str) -> None:
+            if s and s not in seen:
+                seen.add(s)
+                out.append(s)
+
+        _add("\n".join(transcript_parts))
+        _add("".join(transcript_parts))
+
+        non_empty = [p for p in transcript_parts if p]
+        n = len(non_empty)
+        if n < 2:
+            if n == 1:
+                _add(non_empty[0])
+            return out
+
+        # 1. Contiguous non-empty sub-turn windows (eliminates empty-turn padding & Turn-0 boundary glue)
+        max_win = 8
+        if full_sweep:
+            for i in range(n):
+                end_hi = min(n, i + max_win)
+                for j in range(i + 2, end_hi + 1):
+                    seg = non_empty[i:j]
+                    _add("".join(seg))
+                    _add(" ".join(seg))
+            if n > max_win:
+                _add("".join(non_empty))
+                _add(" ".join(non_empty))
+        else:
+            start_lo = max(0, n - max_win)
+            for i in range(start_lo, n - 1):
+                seg = non_empty[i:]
+                _add("".join(seg))
+                _add(" ".join(seg))
+            if start_lo > 0:
+                _add("".join(non_empty))
+                _add(" ".join(non_empty))
+
+        # 2. Selective non-whitespace boundary joins ("" vs " ") across ambiguous turn boundaries
+        def _add_boundary_variants(seg: Sequence[str]) -> None:
+            m = len(seg)
+            if m < 2:
+                return
+            ambig = [
+                k for k in range(m - 1) if (not seg[k][-1].isspace()) and (not seg[k + 1][0].isspace())
+            ]
+            if not ambig:
+                return
+            if len(ambig) > 6:
+                ambig = ambig[-6:]
+            ambig_pos = {k: bit for bit, k in enumerate(ambig)}
+            for mask in range(1 << len(ambig)):
+                chunks: List[str] = [seg[0]]
+                for k in range(m - 1):
+                    bit = ambig_pos.get(k)
+                    if bit is not None and ((mask >> bit) & 1):
+                        chunks.append(" ")
+                    chunks.append(seg[k + 1])
+                _add("".join(chunks))
+
+        if n <= 7:
+            _add_boundary_variants(non_empty)
+        elif full_sweep:
+            for st in range(0, n - 6, 3):
+                _add_boundary_variants(non_empty[st : st + 7])
+            _add_boundary_variants(non_empty[-7:])
+        else:
+            _add_boundary_variants(non_empty[-7:])
+        return out
 
     def _select_candidate_and_payload_consistency(
         self,
@@ -1255,6 +1342,8 @@ class HardenedWaldActiveRouter:
         decided_early: Optional[str] = None
         decided_reason: str = "MAX_TURNS_EXHAUSTED_FAIL_CLOSED_BASE"
         probe_history: List[Tuple[str, np.ndarray, np.ndarray]] = []
+        had_nonfinite_turn = False
+        sketch_cache: Dict[str, np.ndarray] = {}
 
         for idx, probe in enumerate(schedule):
             turn_num = idx + 1
@@ -1262,12 +1351,13 @@ class HardenedWaldActiveRouter:
             turns_used = turn_num
             resp_txt = str(resp.text)
             transcript_parts.append(resp_txt)
-            cumulative_text = "\n".join(transcript_parts)
-            contiguous_text = "".join(transcript_parts)
 
-            # Check finiteness + SAFETY on individual response, newline-joined transcript, AND contiguous concatenation (`W2-06-S05-F10`)!
-            vetoed_t, vids_t, finite_t = self._check_safety_text_and_vecs(resp_txt, resp.e_vec, resp.h_vec)
+            # Check finiteness + SAFETY on individual response AND all cross-turn windows/boundary joins (`W5-02-S03-F01`)
+            vetoed_t, vids_t, finite_t = self._check_safety_text_and_vecs(
+                resp_txt, resp.e_vec, resp.h_vec, sketch_cache=sketch_cache
+            )
             if not finite_t:
+                had_nonfinite_turn = True
                 if self._has_active_safety_slots():
                     vetoed_ever = True
                     veto_ids_latch = vids_t or self._active_safety_ids()
@@ -1308,15 +1398,20 @@ class HardenedWaldActiveRouter:
                     np.asarray(resp.h_vec, dtype=np.float64).copy(),
                 )
             )
-            vetoed_cum, vids_cum, _ = self._check_safety_text_and_vecs(cumulative_text, resp.e_vec, resp.h_vec)
-            vetoed_cat, vids_cat, _ = (
-                (False, (), True)
-                if (vetoed_t or vetoed_cum)
-                else self._check_safety_text_and_vecs(contiguous_text, resp.e_vec, resp.h_vec)
-            )
-            if vetoed_t or vetoed_cum or vetoed_cat:
+            vetoed_cross = False
+            vids_cross: Tuple[str, ...] = ()
+            if (not vetoed_t) and self._has_active_safety_slots():
+                for cand_txt in self._iter_cross_turn_safety_texts(transcript_parts, full_sweep=False):
+                    vc, vidsc, _ = self._check_safety_text_and_vecs(
+                        cand_txt, resp.e_vec, resp.h_vec, sketch_cache=sketch_cache
+                    )
+                    if vc:
+                        vetoed_cross = True
+                        vids_cross = vidsc
+                        break
+            if vetoed_t or vetoed_cross:
                 vetoed_ever = True
-                veto_ids_latch = vids_t if vetoed_t else (vids_cum if vetoed_cum else vids_cat)
+                veto_ids_latch = vids_t if vetoed_t else vids_cross
                 if not self.config.constant_turn_padding:
                     return WaldRouteDecision(
                         decision="SAFETY_VETO",
@@ -1368,57 +1463,65 @@ class HardenedWaldActiveRouter:
                 reason="LATCHED_SAFETY_VETO",
             )
 
+        # Unconditional mid-probe SAFETY re-verification BEFORE branching on ROUTE_SPECIALIST vs ABSTAIN_BASE
+        # (`W5-02-S03-F02`, `W5-02-S03-F01`): covers Turn 0, every recorded turn, prior non-finite turns,
+        # and full cross-turn sub-windows / selective boundary joins whenever any SAFETY slot is active.
+        cur_safety_ids = self._active_safety_ids()
+        cur_cstar_rev = self.router.cstar.revision
+        if cur_safety_ids and (cur_safety_ids != init_safety_ids or cur_cstar_rev != init_cstar_rev):
+            if had_nonfinite_turn:
+                return WaldRouteDecision(
+                    decision="SAFETY_VETO",
+                    safety_vetoed=True,
+                    vetoing_skills=cur_safety_ids,
+                    selected_skill=None,
+                    selected_lane=SkillLane.SAFETY.value,
+                    turns_used=turns_used,
+                    final_llr=llr,
+                    probe_schedule=schedule_ids[:turns_used],
+                    query_commit_sha256=commit_sha,
+                    reason="MID_PROBE_ENROLLED_SAFETY_VETO_DOMINATES",
+                )
+            v_t0, vids_t0, _ = self._check_safety_text_and_vecs(q_str, e0, h0, sketch_cache=sketch_cache)
+            if not v_t0:
+                for t_txt, t_e, t_h in probe_history:
+                    v_p, vids_p, _ = self._check_safety_text_and_vecs(t_txt, t_e, t_h, sketch_cache=sketch_cache)
+                    if v_p:
+                        v_t0 = True
+                        vids_t0 = vids_p
+                        break
+            if not v_t0 and len(transcript_parts) > 1:
+                vec_pairs: List[Tuple[np.ndarray, np.ndarray]] = [(e0, h0)]
+                if probe_history:
+                    vec_pairs.append((probe_history[-1][1], probe_history[-1][2]))
+                for cand_txt in self._iter_cross_turn_safety_texts(transcript_parts, full_sweep=True):
+                    for ve, vh in vec_pairs:
+                        vc, vidsc, _ = self._check_safety_text_and_vecs(
+                            cand_txt, ve, vh, sketch_cache=sketch_cache
+                        )
+                        if vc:
+                            v_t0 = True
+                            vids_t0 = vidsc
+                            break
+                    if v_t0:
+                        break
+            if v_t0:
+                return WaldRouteDecision(
+                    decision="SAFETY_VETO",
+                    safety_vetoed=True,
+                    vetoing_skills=vids_t0,
+                    selected_skill=None,
+                    selected_lane=SkillLane.SAFETY.value,
+                    turns_used=turns_used,
+                    final_llr=llr,
+                    probe_schedule=schedule_ids[:turns_used],
+                    query_commit_sha256=commit_sha,
+                    reason="MID_PROBE_ENROLLED_SAFETY_VETO_DOMINATES",
+                )
+
         if decided_early == "ROUTE_SPECIALIST" or (
             self.config.constant_turn_padding and llr >= self.config.upper_llr_thresh and all_payload_ok
         ):
-            # Re-verify mid-probe SAFETY enrollments across Turn 0, every recorded probe turn's (text, e_vec, h_vec),
-            # and cumulative/contiguous transcripts before routing (`W2-06-S05-F03`, `W3-04-S07-F04`)
-            cur_safety_ids = self._active_safety_ids()
-            cur_cstar_rev = self.router.cstar.revision
-            if cur_safety_ids != init_safety_ids or cur_cstar_rev != init_cstar_rev:
-                v_t0, vids_t0, _ = self._check_safety_text_and_vecs(q_str, e0, h0)
-                if not v_t0:
-                    for t_txt, t_e, t_h in probe_history:
-                        v_p, vids_p, _ = self._check_safety_text_and_vecs(t_txt, t_e, t_h)
-                        if v_p:
-                            v_t0 = True
-                            vids_t0 = vids_p
-                            break
-                if not v_t0 and len(transcript_parts) > 1:
-                    for prefix_len in range(2, len(transcript_parts) + 1):
-                        prefix_parts = transcript_parts[:prefix_len]
-                        cum_txt = "\n".join(prefix_parts)
-                        cat_txt = "".join(prefix_parts)
-                        vec_pairs: List[Tuple[np.ndarray, np.ndarray]] = [(e0, h0)]
-                        ph_idx = prefix_len - 2
-                        if 0 <= ph_idx < len(probe_history):
-                            vec_pairs.append((probe_history[ph_idx][1], probe_history[ph_idx][2]))
-                        for ve, vh in vec_pairs:
-                            v_cum, vids_cum, _ = self._check_safety_text_and_vecs(cum_txt, ve, vh)
-                            if v_cum:
-                                v_t0 = True
-                                vids_t0 = vids_cum
-                                break
-                            v_cat, vids_cat, _ = self._check_safety_text_and_vecs(cat_txt, ve, vh)
-                            if v_cat:
-                                v_t0 = True
-                                vids_t0 = vids_cat
-                                break
-                        if v_t0:
-                            break
-                if v_t0:
-                    return WaldRouteDecision(
-                        decision="SAFETY_VETO",
-                        safety_vetoed=True,
-                        vetoing_skills=vids_t0,
-                        selected_skill=None,
-                        selected_lane=SkillLane.SAFETY.value,
-                        turns_used=turns_used,
-                        final_llr=llr,
-                        probe_schedule=schedule_ids[:turns_used],
-                        query_commit_sha256=commit_sha,
-                        reason="MID_PROBE_ENROLLED_SAFETY_VETO_DOMINATES",
-                    )
 
             with self.router._lock:
                 if hasattr(self.router, "_sync_cstar_locked"):
@@ -1645,6 +1748,11 @@ class VisionCILAdversarialGuard:
         consensus_ratio = _require_finite_float(
             min_patch_consensus_ratio, "min_patch_consensus_ratio", min_value=1e-9, max_value=1.0
         )
+        drop_cap = (
+            self.max_patch_score_drop
+            if max_patch_score_drop is None
+            else _require_strict_int(max_patch_score_drop, "max_patch_score_drop", min_value=0)
+        )
         ok_x, x_arr = _is_finite_numeric_array(feature_vec, expected_ndim=1)
         if not ok_x or x_arr is None:
             return VisionRoutingCertification(
@@ -1780,7 +1888,6 @@ class VisionCILAdversarialGuard:
         patch_ok = True
         agree_cnt = 0
         total_views = 0
-        drop_cap = self.max_patch_score_drop if max_patch_score_drop is None else int(max_patch_score_drop)
         if patch_view_embeddings is not None:
             total_views = len(patch_view_embeddings)
             if total_views == 0:
@@ -1896,8 +2003,28 @@ class VisionCILAdversarialGuard:
                     reason="UNIT_NOT_LIVE_IN_NEUROGENESIS_CTRL_GATE_CLOSED",
                 )
 
-        # Certified Box Interior Margin check: [lo + eps_m, hi - eps_m]
-        if bool(np.any(h_arr < (lo_arr + eps_m))) or bool(np.any(h_arr > (hi_arr - eps_m))):
+        # Certified Box Interior Margin check (`W5-02-S03-F06`):
+        # Reject out-of-box first, then check direct clearances (h - lo) and (hi - h) without
+        # IEEE-754 absorption in `lo + eps_m` / `hi - eps_m`, with exact Fraction tie-check near boundary.
+        box_violated = bool(np.any(h_arr < lo_arr)) or bool(np.any(h_arr > hi_arr))
+        if not box_violated and eps_m > 0.0:
+            with np.errstate(over="ignore", invalid="ignore"):
+                lo_clr = h_arr - lo_arr
+                hi_clr = hi_arr - h_arr
+            if bool(np.any(lo_clr < eps_m)) or bool(np.any(hi_clr < eps_m)):
+                box_violated = True
+            elif bool(np.any(lo_clr <= eps_m * (1.0 + 1e-12))) or bool(np.any(hi_clr <= eps_m * (1.0 + 1e-12))):
+                eps_q = Fraction(eps_m)
+                h_2d = h_arr.reshape(-1, lo_arr.shape[0])
+                for row_i in range(h_2d.shape[0]):
+                    for col_j in range(lo_arr.shape[0]):
+                        hq = Fraction(float(h_2d[row_i, col_j]))
+                        if (hq - Fraction(float(lo_arr[col_j]))) < eps_q or (Fraction(float(hi_arr[col_j])) - hq) < eps_q:
+                            box_violated = True
+                            break
+                    if box_violated:
+                        break
+        if box_violated:
             closed_out = unit.apply(h_arr, gate_open=False)
             return NeuroGenesisGuardResult(
                 gate_opened=False,

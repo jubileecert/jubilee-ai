@@ -365,7 +365,12 @@ class StaticGraphSentinelBank:
         base_raw = np.asarray(base_f32)
         if base_raw.dtype == np.bool_ or base_raw.dtype.kind not in "fiu":
             raise ValueError(f"base_f32 must have real numeric dtype, got {base_raw.dtype}.")
-        base = np.asarray(base_raw, dtype=np.float32)
+        if np.issubdtype(base_raw.dtype, np.floating) and not bool(np.all(np.isfinite(base_raw))):
+            raise ValueError("base_f32 must contain only finite values.")
+        with np.errstate(over="ignore", invalid="ignore"):
+            base = np.asarray(base_raw, dtype=np.float32)
+        if not bool(np.all(np.isfinite(base))):
+            raise ValueError("base_f32 overflowed finite float32 bounds.")
         _require(base.shape == (self.d_out,), f"Expected base shape ({self.d_out},)")
         mask = np.asarray(slot_mask, dtype=np.bool_)
         _require(mask.shape == (self.k_max,), f"Expected slot_mask shape ({self.k_max},)")
@@ -441,7 +446,12 @@ class StaticGraphSentinelBank:
         base_raw = np.asarray(base_batch_f32)
         if base_raw.dtype == np.bool_ or base_raw.dtype.kind not in "fiu":
             raise ValueError(f"base_batch_f32 must have real numeric dtype, got {base_raw.dtype}.")
-        b_arr = np.asarray(base_raw, dtype=np.float32)
+        if np.issubdtype(base_raw.dtype, np.floating) and not bool(np.all(np.isfinite(base_raw))):
+            raise ValueError("base_batch_f32 must contain only finite values.")
+        with np.errstate(over="ignore", invalid="ignore"):
+            b_arr = np.asarray(base_raw, dtype=np.float32)
+        if not bool(np.all(np.isfinite(b_arr))):
+            raise ValueError("base_batch_f32 overflowed finite float32 bounds.")
         m_arr = np.asarray(slot_mask_batch, dtype=np.bool_)
         _require(b_arr.ndim == 2 and b_arr.shape[1] == self.d_out, f"Expected base_batch shape (B, {self.d_out})")
         _require(m_arr.shape == (b_arr.shape[0], self.k_max), f"Expected slot_mask_batch shape ({b_arr.shape[0]}, {self.k_max})")
@@ -636,13 +646,16 @@ class CausalFP8KVScaleGate:
     """Prevents dynamic per-page `amax` KV scale backward leakage (`Hot == Cold`, `V9-M06`)."""
 
     def __init__(self, static_scale: float = 1.0) -> None:
-        _require(math.isfinite(static_scale) and static_scale > 0.0, "static_scale must be > 0")
-        self.static_scale = float(static_scale)
+        from ._guards import require_finite_float
+
+        self.static_scale = require_finite_float(static_scale, "static_scale", min_value=0.0, strict_min=True)
 
     def quantize_causal_prefix(self, tokens_f64: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """Quantize each token using strictly frozen static scale (immune to future skill outliers)."""
-        x = np.asarray(tokens_f64, dtype=np.float64)
-        _require(bool(np.all(np.isfinite(x))), "tokens_f64 must contain only finite entries")
+        from ._guards import require_finite_array
+
+        x = require_finite_array(tokens_f64, "tokens_f64", dtype=np.float64)
+        _require(x.ndim >= 1, f"tokens_f64 must have ndim >= 1 (got shape {x.shape})")
         codes = np.clip(np.rint(x / self.static_scale), -127, 127).astype(np.int8)
         scales = np.full(x.shape[0], self.static_scale, dtype=np.float64)
         return codes, scales
@@ -650,7 +663,9 @@ class CausalFP8KVScaleGate:
     @staticmethod
     def quantize_dynamic_page_naive(tokens_f64: np.ndarray) -> Tuple[np.ndarray, float]:
         """Positive control reproducing backward outlier leakage (`F1-B06` / `V9-M06`)."""
-        x = np.asarray(tokens_f64, dtype=np.float64)
+        from ._guards import require_finite_array
+
+        x = require_finite_array(tokens_f64, "tokens_f64", dtype=np.float64)
         amax = float(np.max(np.abs(x))) if x.size > 0 else 1.0
         scale = max(amax / 127.0, 1e-12)
         codes = np.clip(np.rint(x / scale), -127, 127).astype(np.int8)
@@ -659,8 +674,9 @@ class CausalFP8KVScaleGate:
     @staticmethod
     def floor_cell_reconvert_possible(width_a: int, width_b: int) -> bool:
         """Exact `cell_conversion_iff`: code-only reconversion exists iff `a` divides `b`."""
-        _require(width_a > 0 and width_b > 0, "widths must be > 0")
-        return (int(width_b) % int(width_a)) == 0
+        wa = require_strict_int(width_a, "width_a", min_value=1)
+        wb = require_strict_int(width_b, "width_b", min_value=1)
+        return (wb % wa) == 0
 
 
 __all__ = [

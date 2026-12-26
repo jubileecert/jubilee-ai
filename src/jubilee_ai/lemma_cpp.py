@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from ._guards import require_finite_array
 from .audit_ledger import RevocabilityTier
 from .data_plane import (
     ConvexResidualHead,
@@ -43,9 +44,7 @@ def require(condition: Any, message: str) -> None:
 
 
 def finite(x: Any) -> np.ndarray:
-    y = np.asarray(x, dtype=np.float64)
-    require(y.size and np.isfinite(y).all(), "empty or nonfinite data")
-    return y
+    return require_finite_array(x, "data", dtype=np.float64, non_empty=True, allow_bool=False)
 
 
 def natural(x: Any) -> int:
@@ -313,7 +312,9 @@ def _snapshot_int64_row_recursive(obj: Any, *, depth: int = 0) -> Any:
         raise ValueError("int64 shape")
     if isinstance(obj, (int, np.integer)):
         require(not isinstance(obj, bool), "int64 shape")
-        return int(obj)
+        iv = int(obj)
+        require(-(1 << 63) <= iv <= (1 << 63) - 1, "int64 out of range")
+        return iv
     if isinstance(obj, (list, tuple)):
         return [_snapshot_int64_row_recursive(item, depth=depth + 1) for item in obj]
     # Support arbitrary iterables/generators yielding recycled slices
@@ -372,10 +373,8 @@ def compose(rows: Sequence[Any], cap: int = LIMIT, safety_count: int = 0) -> Tup
     return readout(state, cap)
 
 
-def ce_check(raw: Any, approx: Any, y: Sequence[int]) -> Dict[str, float]:
-    """Exact-real quadratic cross-entropy perturbation bounds evaluated with target-relative
-    separated-part CE and outward binary64 error slack (`VF-0282`, `VF-0283`).
-    """
+def _ce_check_impl(raw: Any, approx: Any, y: Sequence[int]) -> Tuple[Dict[str, float], float]:
+    """Internal implementation returning `(ce_dict, mean_l2_rounding_slack)` (`W5-02-S08-F08`)."""
     z, new = np.ascontiguousarray(finite(raw), dtype=np.float64), np.ascontiguousarray(finite(approx), dtype=np.float64)
     require(z.ndim == 2 and new.shape == z.shape and z.shape[1] >= 2, "bad logit pair")
     labels = np.asarray([natural(i) for i in y], dtype=np.int64)
@@ -389,6 +388,7 @@ def ce_check(raw: Any, approx: Any, y: Sequence[int]) -> Dict[str, float]:
     linears = np.empty(n_rows, dtype=np.float64)
     range_ubs = np.empty(n_rows, dtype=np.float64)
     l2_ubs = np.empty(n_rows, dtype=np.float64)
+    l2_slacks = np.empty(n_rows, dtype=np.float64)
     u64 = 2.0 ** -52
     for i in range(n_rows):
         yi = int(labels[i])
@@ -397,6 +397,7 @@ def ce_check(raw: Any, approx: Any, y: Sequence[int]) -> Dict[str, float]:
             linears[i] = 0.0
             range_ubs[i] = 0.0
             l2_ubs[i] = 0.0
+            l2_slacks[i] = 0.0
             continue
         # Difference like terms with exact dyadic Fraction arithmetic so large shared offsets cancel
         # cleanly without 80-digit left-to-right absorption (`VF-0283`, `W04-A25-R2-F01`, `B03-15`)!
@@ -420,6 +421,8 @@ def ce_check(raw: Any, approx: Any, y: Sequence[int]) -> Dict[str, float]:
         l2_terms = np.abs(ei) + e_round
         l2_norm = math.hypot(*l2_terms.tolist())
         l2_sq_i = l2_norm * l2_norm if math.isfinite(l2_norm) and l2_norm < 1e154 else float("inf")
+        raw_e_norm = math.hypot(*np.abs(ei).tolist())
+        raw_l2_sq_i = raw_e_norm * raw_e_norm if math.isfinite(raw_e_norm) and raw_e_norm < 1e154 else float("inf")
         linears[i] = lin_i
         # Guarantee outward dominance over actual observed shift on extreme cancellation rows
         r_ub = lin_i + lin_err + ((rad_i * rad_i) / 8.0 if rad_i < 1e154 else float("inf"))
@@ -427,12 +430,27 @@ def ce_check(raw: Any, approx: Any, y: Sequence[int]) -> Dict[str, float]:
         require(not math.isnan(r_ub) and not math.isnan(l_ub), "undefined CE perturbation bound")
         range_ubs[i] = max(r_ub, shift_i)
         l2_ubs[i] = max(l_ub, range_ubs[i])
-    return {
-        "ce": float(math.fsum(shifts.tolist()) / float(n_rows)),
-        "gradient": float(math.fsum(linears.tolist()) / float(n_rows)),
-        "range_upper": float(math.fsum(range_ubs.tolist()) / float(n_rows)),
-        "l2_upper": float(math.fsum(l2_ubs.tolist()) / float(n_rows)),
-    }
+        if math.isfinite(l2_ubs[i]) and math.isfinite(raw_l2_sq_i):
+            l2_slacks[i] = max(0.0, l2_ubs[i] - (lin_i + raw_l2_sq_i / 4.0))
+        else:
+            l2_slacks[i] = 0.0
+    return (
+        {
+            "ce": float(math.fsum(shifts.tolist()) / float(n_rows)),
+            "gradient": float(math.fsum(linears.tolist()) / float(n_rows)),
+            "range_upper": float(math.fsum(range_ubs.tolist()) / float(n_rows)),
+            "l2_upper": float(math.fsum(l2_ubs.tolist()) / float(n_rows)),
+        },
+        float(math.fsum(l2_slacks.tolist()) / float(n_rows)),
+    )
+
+
+def ce_check(raw: Any, approx: Any, y: Sequence[int]) -> Dict[str, float]:
+    """Exact-real quadratic cross-entropy perturbation bounds evaluated with target-relative
+    separated-part CE and outward binary64 error slack (`VF-0282`, `VF-0283`).
+    """
+    res, _ = _ce_check_impl(raw, approx, y)
+    return res
 
 
 def risky_correct(raw: Any, approx: Any, y: Sequence[int]) -> np.ndarray:
@@ -480,24 +498,33 @@ def risky_correct(raw: Any, approx: Any, y: Sequence[int]) -> np.ndarray:
             else:
                 z_r = raw_arr[ri].astype(np.float64)
                 u_r = app_arr[ri].astype(np.float64)
-                with np.errstate(over="ignore", invalid="ignore"):
-                    d_r = u_r - z_r
-                u64 = 2.0 ** -52
-                slack_r = 4.0 * u64 * (float(np.max(np.abs(u_r))) + float(np.max(np.abs(z_r))))
-                span[ri] = float(np.ptp(d_r)) + slack_r if np.all(np.isfinite(d_r)) else float("inf")
-        return (winner == labels) & ((gap <= span) | (u_winner != winner))
+                if np.array_equal(u_r, z_r):
+                    span[ri] = -1.0
+                else:
+                    with np.errstate(over="ignore", invalid="ignore"):
+                        d_r = u_r - z_r
+                    u64 = 2.0 ** -52
+                    slack_r = (4.0 * u64) * float(np.max(np.abs(u_r))) + (4.0 * u64) * float(np.max(np.abs(z_r)))
+                    span[ri] = float(np.ptp(d_r)) + slack_r if np.all(np.isfinite(d_r)) else float("inf")
+        same_i = np.all(app_arr == raw_arr, axis=1)
+        return (winner == labels) & (~same_i) & ((gap <= span) | (u_winner != winner))
 
     z = np.ascontiguousarray(raw_arr, dtype=np.float64)
     u = np.ascontiguousarray(app_arr, dtype=np.float64)
+    same_row = np.all(u == z, axis=1)
     mask = np.arange(k_cls)[None, :] == winner[:, None]
     gap = z.max(1) - np.where(mask, -np.inf, z).max(1)
     with np.errstate(over="ignore", invalid="ignore"):
         diff = u - z
     u64 = 2.0 ** -52
-    err_slack = 4.0 * u64 * (np.max(np.abs(u), axis=1) + np.max(np.abs(z), axis=1))
-    span = np.where(np.all(np.isfinite(diff), axis=1), np.ptp(diff, axis=1) + err_slack, float("inf"))
+    err_slack = (4.0 * u64) * np.max(np.abs(u), axis=1) + (4.0 * u64) * np.max(np.abs(z), axis=1)
+    span = np.where(
+        same_row,
+        -1.0,
+        np.where(np.all(np.isfinite(diff), axis=1), np.ptp(diff, axis=1) + err_slack, float("inf")),
+    )
     # Always include observed winner flips (`VF-0284`)
-    return (winner == labels) & ((gap <= span) | (u_winner != winner))
+    return (winner == labels) & (~same_row) & ((gap <= span) | (u_winner != winner))
 
 
 def _quant(rows: Any, lim: int = 127) -> Tuple[np.ndarray, np.ndarray]:
@@ -1683,6 +1710,7 @@ def classw_audit(
     require((z_base is None) == (y is None), "supply both z_base and y or neither")
     if rest_lse is not None:
         require(z_base is not None and y is not None, "rest_lse requires both z_base and y")
+    ce_rounding_slack = 0.0
     if z_base is not None and y is not None:
         z_arr = np.ascontiguousarray(finite(z_base), dtype=np.float64)
         require(z_arr.ndim == 2 and z_arr.shape[0] == X.shape[0], "bad z_base shape for classw_audit")
@@ -1693,7 +1721,7 @@ def classw_audit(
             require(r_arr.shape == (X.shape[0],), "bad rest_lse shape")
             raw_out = np.column_stack((raw_out, r_arr))
             dec_out = np.column_stack((dec_out, r_arr))
-        recomputed = ce_check(raw_out, dec_out, y)
+        recomputed, ce_rounding_slack = _ce_check_impl(raw_out, dec_out, y)
         if logit_check is not None:
             require(
                 isinstance(logit_check, dict)
@@ -1732,14 +1760,19 @@ def classw_audit(
     beta = (sqrt_beta_ub * sqrt_beta_ub) * (1.0 + 1e-12)
     trace = float(np.sum((D @ A.T) ** 2) + a * np.sum(D**2) + float(b @ b))
     quadratic = beta * trace / 4.0
+    e_direct = X @ D.T + b[None, :]
+    direct_l2_quad = float(np.mean(np.sum(e_direct * e_direct, axis=1))) / 4.0
     grad = float(logit_check["gradient"])
     l2_up = float(logit_check["l2_upper"])
     require(
         math.isfinite(quadratic)
+        and math.isfinite(direct_l2_quad)
         and math.isfinite(grad)
         and math.isfinite(l2_up)
+        and math.isfinite(ce_rounding_slack)
         and beta >= 0.0
-        and l2_up <= grad + quadratic + 1e-12 * (1.0 + abs(grad) + quadratic),
+        and direct_l2_quad <= quadratic + 1e-12 * (1.0 + quadratic)
+        and l2_up <= grad + quadratic + ce_rounding_slack + 1e-12 * (1.0 + abs(grad) + quadratic + ce_rounding_slack),
         "Class-W domination failed numerically",
     )
     return dict(

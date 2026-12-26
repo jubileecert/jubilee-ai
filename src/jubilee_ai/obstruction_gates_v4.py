@@ -19,34 +19,23 @@ red-team ceilings from Stage 2 so `v4.0` NEVER overclaims beyond its proved boun
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum
 from fractions import Fraction
 import math
 from typing import Optional, Tuple
 
 import numpy as np
 
+from ._guards import require_strict_int
+
 
 def _require_strict_int(val: object, name: str, *, min_value: Optional[int] = None) -> int:
-    if isinstance(val, bool):
-        raise ValueError(f"{name} must be an integer, not bool")
-    if isinstance(val, int):
-        out = int(val)
-    elif type(val).__module__ == "numpy" and hasattr(val, "item"):
-        unboxed = val.item()
-        if isinstance(unboxed, int) and not isinstance(unboxed, bool):
-            out = unboxed
-        else:
-            raise ValueError(f"{name} must be an integer, got {val!r}")
-    else:
-        raise ValueError(f"{name} must be a strict finite integer, got {val!r}")
-    if min_value is not None and out < min_value:
-        raise ValueError(f"{name} must be >= {min_value}, got {out}")
-    return out
+    return require_strict_int(val, name, min_value=min_value)
 
 
 def _require_exact_fraction(val: object, name: str) -> Fraction:
-    if isinstance(val, bool):
-        raise ValueError(f"{name} must be a finite rational, not bool")
+    if isinstance(val, (bool, Enum)):
+        raise ValueError(f"{name} must be a finite rational, not {type(val).__name__}")
     if isinstance(val, Fraction):
         return Fraction(int(val.numerator), int(val.denominator))
     if isinstance(val, int):

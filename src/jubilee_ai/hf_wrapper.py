@@ -25,6 +25,7 @@ import re
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace as _dc_replace
+from enum import Enum
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Sequence, Set, Tuple, Union
@@ -1745,6 +1746,8 @@ class VetoExclusionLogitsProcessor:
         # Distinguish None explicitly so a 1-element NumPy array `[0]` is NEVER discarded as falsy (`W07-A44-R2-F10`)!
         if veto_token_ids is None:
             raw_vids: Sequence[Any] = ()
+        elif isinstance(veto_token_ids, np.ma.MaskedArray):
+            raise ValueError("veto_token_ids forbids MaskedArray inputs.")
         elif isinstance(veto_token_ids, np.ndarray):
             if veto_token_ids.ndim != 1 or veto_token_ids.dtype == np.bool_ or not np.issubdtype(veto_token_ids.dtype, np.integer):
                 raise ValueError(
@@ -1757,20 +1760,27 @@ class VetoExclusionLogitsProcessor:
             sorted({require_strict_int(v, "veto_token_ids[]") for v in raw_vids})
         )
         self.veto_fn = veto_fn
-        self.eos_token_id: Optional[int] = int(eos_token_id) if eos_token_id is not None else None
+        self.eos_token_id: Optional[int] = (
+            require_strict_int(eos_token_id, "eos_token_id") if eos_token_id is not None else None
+        )
 
     def _vetoed_set(self, prefix: Sequence[int], vocab: int) -> Set[int]:
         vetoed: Set[int] = {v for v in self.static_veto_ids if 0 <= v < vocab}
         if self.veto_fn is not None:
             for v in self.veto_fn(prefix):
-                vi = int(v)
+                vi = require_strict_int(v, "veto_fn[]")
                 if 0 <= vi < vocab:
                     vetoed.add(vi)
         return vetoed
 
     def apply_np(self, prefix: Sequence[int], scores_1d: np.ndarray) -> np.ndarray:
         """Apply exact static + dynamic token veto masking to a 1-D NumPy logit vector (`VF-0014`, `W07-A44-R2-F08`)."""
-        out = np.asarray(scores_1d, dtype=np.float64).copy()
+        if isinstance(scores_1d, np.ma.MaskedArray):
+            raise ValueError("scores_1d forbids MaskedArray inputs.")
+        raw_s = np.asarray(scores_1d)
+        if raw_s.dtype == np.bool_ or raw_s.dtype.kind not in ("f", "i", "u"):
+            raise ValueError(f"scores_1d must be numeric, got dtype={raw_s.dtype}.")
+        out = np.asarray(raw_s, dtype=np.float64).copy()
         vocab = int(out.shape[-1])
         vetoed = self._vetoed_set(prefix, vocab)
         if not vetoed:
@@ -2222,8 +2232,10 @@ class LifelongSleepEngine:
         return self.epochs[0].anchor_val_accuracy
 
     def verify_trunk_bit_frozen(self, current_trunk: np.ndarray) -> bool:
-        """Strict bit-exact trunk freeze verification preserving raw dtype & signed zero (`VF-0367`)."""
+        """Strict bit-exact trunk freeze verification preserving raw dtype & signed zero (`VF-0367`, `W5-02-S06-F05`)."""
         try:
+            if isinstance(current_trunk, np.ma.MaskedArray):
+                return False
             arr = np.asarray(current_trunk)
             if arr.dtype.hasobject or arr.dtype == np.bool_ or arr.dtype.kind not in ("f", "i", "u"):
                 return False
@@ -2737,7 +2749,7 @@ def _normalize_dataset(
             raw_labels.append(item[1])
 
     def _is_nonbool_int(x: Any) -> bool:
-        return isinstance(x, (int, np.integer)) and not isinstance(x, bool)
+        return isinstance(x, (int, np.integer)) and not isinstance(x, (bool, np.bool_, Enum))
 
     int_to_idx: Optional[Dict[int, int]] = None
     if verbalizers is not None:
@@ -2747,8 +2759,8 @@ def _normalize_dataset(
         if len(set(verb_list)) != len(verb_list):
             raise ValueError(f"Duplicate verbalizers supplied: {verb_list!r}.")
         verb_set = set(verb_list)
-        if any(isinstance(lbl, bool) and str(lbl) not in verb_set for lbl in raw_labels):
-            raise ValueError("Boolean class labels are not permitted unless explicitly named in verbalizers.")
+        if any(isinstance(lbl, (bool, np.bool_, Enum)) and str(lbl) not in verb_set for lbl in raw_labels):
+            raise ValueError("Boolean/Enum class labels are not permitted unless explicitly named in verbalizers.")
         # Preserve sparse integer class-ID mapping on validation when `verbalizers` encodes non-contiguous
         # non-negative integers (e.g. `['10000', '20000']`, `W07-A45-R2-F01`)!
         if (
@@ -2758,8 +2770,8 @@ def _normalize_dataset(
         ):
             int_to_idx = {int(v): i for i, v in enumerate(verb_list)}
     else:
-        if any(isinstance(lbl, bool) for lbl in raw_labels):
-            raise ValueError("Boolean class labels are not permitted without explicit string verbalizers (`VF-0237`).")
+        if any(isinstance(lbl, (bool, np.bool_, Enum)) for lbl in raw_labels):
+            raise ValueError("Boolean and Enum class labels are not permitted without explicit string verbalizers (`VF-0237`, `W5-02-S06-F08`).")
         has_int = any(_is_nonbool_int(lbl) for lbl in raw_labels)
         has_non_int = any(not _is_nonbool_int(lbl) for lbl in raw_labels)
         if has_int and has_non_int:
@@ -3275,6 +3287,10 @@ class ContinualLLM:
                     self.hf_lora_manager.hot_excise(sid, reconcile_sessions=False, update_cstar=False)
                 self._enrollment_specs.pop(sid, None)
             self._gc_orphan_basis_codecs()
+            if self.ttt_session is not None:
+                self._sync_ttt_cstar_from_ledger_locked()
+                with self.ttt_session._lock:
+                    self.ttt_session._sync_cstar_locked()
             self._clear_sessions_safely()
             epoch = self._commit_rcu_snapshot()
             self._serving_fenced_reason = None
@@ -3983,6 +3999,7 @@ class ContinualLLM:
                         ),
                         role_key=resolved_role,
                         check_cstar=False,
+                        _allow_pre_ledger_stage=True,
                     ):
                         raise RuntimeError(f"DeepCompositionalBankV2 unexpectedly rejected admitted skill {skill_id!r}.")
                     inserted_deep = True
@@ -4085,10 +4102,12 @@ class ContinualLLM:
                     )
                 ledger_committed = True
                 self.comp_bank.clear_staged_pending(skill_id)
+                self.deep_lora_bank.clear_staged_pending(skill_id)
                 self._commit_rcu_snapshot()
                 published_rcu = True
             except Exception as exc:
                 self.comp_bank.clear_staged_pending(skill_id)
+                self.deep_lora_bank.clear_staged_pending(skill_id)
                 if self.rcu_pool.active_epoch > prev_rcu_ep:
                     published_rcu = True
                 if not published_rcu:
@@ -5476,14 +5495,32 @@ class ContinualLLM:
             dead_roles = set(self.ledger.cstar.tombstoned_roles) | {
                 rk
                 for rk, claims in self.ledger.cstar.role_claims.items()
-                if claims and min(claims) in term_skills
+                if claims and (claims & term_skills)
             }
         for dead_sid in dead_skills:
             if dead_sid not in ttt_cstar.tombstoned_skills:
                 ttt_cstar.excise(dead_sid)
+        # Excise any active TTT span holding a ledger-tombstoned role BEFORE inserting into
+        # ttt_cstar.tombstoned_roles so validate_invariants() & from_dict() hold unconditionally (`W5-02-S06-F01`).
+        role_displaced: List[str] = []
         with ttt_cstar._lock:
+            for sid_a in list(ttt_cstar.active_skills):
+                if ttt_cstar.skill_roles.get(sid_a) in dead_roles:
+                    role_displaced.append(sid_a)
             for dead_role in dead_roles:
-                ttt_cstar.tombstoned_roles.add(dead_role)
+                for sid_c in ttt_cstar.role_claims.get(dead_role, ()):
+                    if sid_c in ttt_cstar.active_skills and sid_c not in role_displaced:
+                        role_displaced.append(sid_c)
+        for sid_d in role_displaced:
+            ttt_cstar.excise(sid_d)
+        with ttt_cstar._lock:
+            changed_r = False
+            for dead_role in dead_roles:
+                if dead_role not in ttt_cstar.tombstoned_roles:
+                    ttt_cstar.tombstoned_roles.add(dead_role)
+                    changed_r = True
+            if changed_r:
+                ttt_cstar._revision += 1
 
     def enable_continual_ttt(
         self,
@@ -5527,8 +5564,10 @@ class ContinualLLM:
             if span_id is not None:
                 rk = f"ttt_span:{span_id}"
                 with self.ledger.cstar._lock:
+                    allowed_ledger, _ = self.ledger.cstar.check_sticky_guard(span_id, role_key=rk)
                     blocked_ttt = (
-                        span_id in self.ledger.cstar.tombstoned_skills
+                        (not allowed_ledger)
+                        or span_id in self.ledger.cstar.tombstoned_skills
                         or span_id in self.ledger.cstar.sticky_refused_skills
                         or span_id in self.ledger.cstar.refused_history
                         or span_id in self.ledger.cstar.graduated_skills
@@ -5943,10 +5982,12 @@ class ContinualLLM:
                     )
                 ledger_committed = True
                 self.comp_bank.clear_staged_pending(skill_id)
+                self.deep_lora_bank.clear_staged_pending(skill_id)
                 self._commit_rcu_snapshot()
                 published_rcu = True
             except Exception as exc:
                 self.comp_bank.clear_staged_pending(skill_id)
+                self.deep_lora_bank.clear_staged_pending(skill_id)
                 if self.rcu_pool.active_epoch > prev_rcu_ep:
                     published_rcu = True
                 if not published_rcu:
@@ -6978,26 +7019,45 @@ class OursGContinualEngine:
         self.rcu_pool: ThreeSlotRCUPool[str] = ThreeSlotRCUPool(self.serve_state_sha256(), n_slots=3)
 
     def _cstar_dead_snapshot(self) -> frozenset[str]:
-        return frozenset(
-            self.ledger.cstar.tombstoned_skills
-            | self.ledger.cstar.graduated_skills
-            | self.ledger.cstar.sticky_refused_skills
-        )
+        with self.ledger.cstar._lock:
+            return frozenset(
+                self.ledger.cstar.tombstoned_skills
+                | self.ledger.cstar.graduated_skills
+                | self.ledger.cstar.sticky_refused_skills
+                | self.ledger.cstar.refused_history
+            )
 
     def _sync_peer_cstar_locked(self) -> Set[str]:
-        """Purge any skill tombstoned/graduated in shared `self.ledger.cstar` by a peer (`VF-0254`)."""
-        dead = self._cstar_dead_snapshot()
-        purged: Set[str] = set()
-        for sid in list(self.sidecars.keys()):
-            if sid in dead:
-                self.sidecars.pop(sid, None)
-                self.router.hot_excise(sid, update_cstar=False)
-                self._enrollment_specs.pop(sid, None)
-                purged.add(sid)
-        for sid in list(self.router.active_slots.keys()):
-            if sid in dead:
-                self.router.hot_excise(sid, update_cstar=False)
-                purged.add(sid)
+        """Purge any skill tombstoned/graduated/refused/role-tombstoned in shared `self.ledger.cstar` (`VF-0254`, `W5-02-S06-F06`)."""
+        with self.ledger.cstar._lock:
+            _rev, live_ids, live_roles = self.ledger.cstar.snapshot_live_roles()
+            dead = frozenset(
+                self.ledger.cstar.tombstoned_skills
+                | self.ledger.cstar.graduated_skills
+                | self.ledger.cstar.sticky_refused_skills
+                | self.ledger.cstar.refused_history
+            )
+            purged: Set[str] = set()
+            for sid in list(self.sidecars.keys()):
+                spec_rk = self._enrollment_specs.get(sid, {}).get("role_key")
+                slot_obj = self.router.active_slots.get(sid)
+                rk = spec_rk or (slot_obj.role_key if slot_obj is not None else f"skill_role:{sid}")
+                if (
+                    sid in dead
+                    or sid not in live_ids
+                    or self.ledger.cstar._is_role_tombstoned_locked(rk)
+                    or (sid in live_roles and spec_rk is not None and live_roles[sid] != spec_rk)
+                ):
+                    self.sidecars.pop(sid, None)
+                    self.router.hot_excise(sid, update_cstar=False)
+                    self._enrollment_specs.pop(sid, None)
+                    purged.add(sid)
+            for sid in list(self.router.active_slots.keys()):
+                slot_obj = self.router.active_slots.get(sid)
+                rk = slot_obj.role_key if slot_obj is not None else f"skill_role:{sid}"
+                if sid in dead or sid not in live_ids or self.ledger.cstar._is_role_tombstoned_locked(rk):
+                    self.router.hot_excise(sid, update_cstar=False)
+                    purged.add(sid)
         return purged
 
     def _assert_not_fenced(self) -> None:
@@ -7179,6 +7239,7 @@ class OursGContinualEngine:
 
     def serve_state_sha256(self) -> str:
         with self._write_lock:
+            self._sync_peer_cstar_locked()
             return sha256_bytes(
                 canonical_json_bytes(
                     {
@@ -7726,6 +7787,7 @@ class OursGContinualEngine:
     def unlearn_skill(self, skill_id: str) -> Dict[str, Any]:
         """Exact `Hot == Cold` 28-layer unlearning + sticky C* tombstone + 6-lane `ForkKVCache` replay."""
         with self._write_lock:
+            self._assert_not_fenced()
             if not self.rcu_pool.wait_for_free_slot():
                 raise RuntimeError(
                     f"RCU restage obstruction: all {self.rcu_pool.n_slots} slots are ACTIVE or pinned RETIRED!"
@@ -9595,9 +9657,20 @@ class HuggingFaceGatedLoRAManager:
         """Strip any tombstoned/graduated/refused `self.cstar` skill from a `MultiLaneGateDecision`
         so a stale caller `route_fn` can NEVER leak or re-activate an excised skill (`CRUCIBLE-04` 1E-1)!
         """
-        dead = (
-            self.cstar.tombstoned_skills | self.cstar.graduated_skills | self.cstar.sticky_refused_skills
-        )
+        with self.cstar._lock:
+            dead = (
+                self.cstar.tombstoned_skills
+                | self.cstar.graduated_skills
+                | self.cstar.sticky_refused_skills
+                | self.cstar.refused_history
+            )
+            term_s = self.cstar.tombstoned_skills | self.cstar.graduated_skills
+            dead_r = set(self.cstar.tombstoned_roles) | {
+                rk for rk, claims in self.cstar.role_claims.items() if claims and (claims & term_s)
+            }
+            for sid_k, rk_k in self.cstar.skill_roles.items():
+                if rk_k in dead_r:
+                    dead = dead | {sid_k}
         if not dead:
             return dec
         veto_live = tuple(s for s in dec.vetoing_skills if s not in dead)
@@ -9662,9 +9735,13 @@ class HuggingFaceGatedLoRAManager:
             self._session_route_fns[session_id] = route_fn
 
         with self._session_lock:
-            start_dead_cstar = frozenset(
-                self.cstar.tombstoned_skills | self.cstar.graduated_skills | self.cstar.sticky_refused_skills
-            )
+            with self.cstar._lock:
+                start_dead_cstar = frozenset(
+                    self.cstar.tombstoned_skills
+                    | self.cstar.graduated_skills
+                    | self.cstar.sticky_refused_skills
+                    | self.cstar.refused_history
+                )
             # Reconcile peer-excised prefix ancestors BEFORE reusing stored keys (`VF-0268`)!
             if session_id is not None and session_id in self.sessions:
                 existing_hf = self.sessions[session_id]
@@ -10147,11 +10224,13 @@ class HuggingFaceGatedLoRAManager:
         `t0 = 0` whenever a sliding-window ring buffer has evicted `t0` (`Seven.ring_no_inverse`).
         """
         target_sid = str(excised_skill_id)
-        base_dead = (
-            self.cstar.tombstoned_skills
-            | self.cstar.graduated_skills
-            | self.cstar.sticky_refused_skills
-        )
+        with self.cstar._lock:
+            base_dead = (
+                self.cstar.tombstoned_skills
+                | self.cstar.graduated_skills
+                | self.cstar.sticky_refused_skills
+                | self.cstar.refused_history
+            )
         dead_all = base_dead if is_enrollment else (base_dead | {target_sid})
         if route_fn is not None:
             self._default_route_fn = route_fn

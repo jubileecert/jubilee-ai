@@ -530,22 +530,67 @@ class CausalFork20BRecord:
 
 @dataclass(frozen=True)
 class OrderedCausalForkM40:
-    """Exact non-commutative ordered fork implementing `lean/BitExactCausalFork.lean` (`V4-M40`, `B01-11`)."""
+    """Exact non-commutative ordered fork implementing `lean/BitExactCausalFork.lean:145-194` (`V4-M40`, `B01-11`, `W5-02-S07-F07`)."""
 
     MODULUS = 65521
 
     @classmethod
+    def pay(cls, w: int) -> int:
+        w_i = _require_int(w, "w")
+        _require(w_i >= 0, "w must be non-negative")
+        return 0 if w_i == 0 else ((w_i - 1) % 256) + 1
+
+    @classmethod
+    def tip(cls, w: int) -> Tuple[int, int, Tuple[int, int, int, int], int]:
+        """Exact `M40.tip w = leafWith w (w * w % P)` -> `(first, n, regs, z)`."""
+        w_i = _require_int(w, "w")
+        _require(w_i >= 0, "w must be non-negative")
+        k = 0 if w_i == 0 else (w_i - 1) // 256
+        v = cls.pay(w_i)
+        regs = (
+            v if k == 0 else 0,
+            v if k == 1 else 0,
+            v if k == 2 else 0,
+            v if k == 3 else 0,
+        )
+        n = 0 if w_i == 0 else 1
+        z = (w_i * w_i) % cls.MODULUS
+        return (w_i, n, regs, z)
+
+    @classmethod
+    def fork_state(
+        cls,
+        left_st: Tuple[int, int, Tuple[int, int, int, int], int],
+        right_st: Tuple[int, int, Tuple[int, int, int, int], int],
+    ) -> Tuple[int, int, Tuple[int, int, int, int], int]:
+        """Exact `M40.fork l r` returning the resulting `State (first, n, regs, z)`."""
+        l_first, l_n, l_regs, l_z = left_st
+        r_first, r_n, r_regs, r_z = right_st
+        p = cls.pay(r_first)
+        u = 0 if p == 0 else l_regs[(p - 1) % 4]
+        t = 0 if p == 0 else ((l_z + p) * (1 + u)) % cls.MODULUS
+        n = l_n + r_n
+        merged_regs = (
+            r_regs[0] if r_regs[0] != 0 else l_regs[0],
+            r_regs[1] if r_regs[1] != 0 else l_regs[1],
+            r_regs[2] if r_regs[2] != 0 else l_regs[2],
+            r_regs[3] if r_regs[3] != 0 else l_regs[3],
+        )
+        z = (l_z * l_z + (3 * r_z + (t + n))) % cls.MODULUS
+        return (l_first, n, merged_regs, z)
+
+    @classmethod
     def tap(cls, left: int, right: int) -> int:
-        l_i = _require_int(left, "left")
-        r_i = _require_int(right, "right")
-        return 0 if r_i == 0 else ((l_i * l_i + r_i) * (1 + l_i)) % cls.MODULUS
+        l_st = cls.tip(left)
+        r_st = cls.tip(right)
+        p = cls.pay(r_st[0])
+        u = 0 if p == 0 else l_st[2][(p - 1) % 4]
+        return 0 if p == 0 else ((l_st[3] + p) * (1 + u)) % cls.MODULUS
 
     @classmethod
     def fork_residue(cls, left: int, right: int) -> int:
-        l_i = _require_int(left, "left")
-        r_i = _require_int(right, "right")
-        t = cls.tap(l_i, r_i)
-        return (l_i * l_i + 3 * r_i * r_i + t + 2) % cls.MODULUS
+        """Exact `(M40.fork (M40.tip left) (M40.tip right)).st.z` (`(103, 421) -> 65520`, `(0, 0) -> 0`)."""
+        return cls.fork_state(cls.tip(left), cls.tip(right))[3]
 
 
 # ============================================================================

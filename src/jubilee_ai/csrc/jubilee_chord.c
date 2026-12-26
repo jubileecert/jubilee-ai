@@ -41,8 +41,10 @@ API int chord_pack(const i16 *x, u32 d, i8 *high, u8 *low, u32 *e2) {
     u32 j, a = 0;
     if (!x || !high || !low || !e2 || !d || d>65536u) return -1;
     for (j=0;j<d;j++) {
+        if ((int)x[j] < -32767) return -2;
+    }
+    for (j=0;j<d;j++) {
         int v=x[j], h, r;
-        if (v < -32767) return -2;
         h=(v+32768)/256 - 128;
         high[j]=(i8)h;
         low[j]=(u8)(v-256*h);
@@ -70,9 +72,11 @@ API int chord_scan(const i8 *high, const u8 *low, const u32 *e2, const i16 *q,
     }
     if (q2==0 || q2>(1ULL<<31)) return -3;
     for (i=0;i<n;i++) {
+        if (e2[i] > 16384u*d) return -4;
+    }
+    for (i=0;i<n;i++) {
         u64 base=(u64)i*d;
         i64 a=0, b=0, gap;
-        if (e2[i] > 16384u*d) return -4;
         for (j=0;j<d;j++) a+=(i64)high[base+j]*q[j];
         a=256*a+offset;
         gap=floor-a;
@@ -218,6 +222,24 @@ API int chord_pack_hi8_adaptive(
     if (!x || !hi8 || !shifts || !sq_h2 || !sq_e2 || !d || d > 65536u || n > 100000000u) {
         return -1;
     }
+    /* Read-only pre-validation pass prevents partial output clobbering on invalid rows. */
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (n >= 2048u)
+#endif
+    for (i = 0; i < (i64)n; i++) {
+        const i16 *row = x + (u64)i * (u64)d;
+        u32 j;
+        for (j = 0; j < d; j++) {
+            if (row[j] < -32767) {
+#ifdef _OPENMP
+                #pragma omp atomic write
+#endif
+                err = -2;
+                break;
+            }
+        }
+    }
+    if (err != 0) return err;
 #ifdef _OPENMP
     #pragma omp parallel for schedule(static) if (n >= 2048u)
 #endif
@@ -230,20 +252,6 @@ API int chord_pack_hi8_adaptive(
         int half;
         u64 h2 = 0ULL;
         u64 e2 = 0ULL;
-        int row_bad = 0;
-        for (j = 0; j < d; j++) {
-            if (row[j] < -32767) {
-                row_bad = 1;
-                break;
-            }
-        }
-        if (row_bad) {
-#ifdef _OPENMP
-            #pragma omp atomic write
-#endif
-            err = -2;
-            continue;
-        }
         sx = chord_pick_shift_row(row, d);
         shifts[i] = sx;
         half = 1 << (sx - 1u);
@@ -261,7 +269,7 @@ API int chord_pack_hi8_adaptive(
         sq_h2[i] = (u32)chord_isqrt_ceil_u64(h2);
         sq_e2[i] = (u32)chord_isqrt_ceil_u64(e2);
     }
-    return err;
+    return 0;
 }
 
 /* Per-vector shift-adaptive hi4 exact packing (0.5 byte/dim, s4 in {9..13}, h4 in [-7, +7]).
@@ -283,6 +291,24 @@ API int chord_pack_hi4_adaptive(
     if (!x || !hi4_packed || !shifts4 || !sq_h4 || !sq_e4 || !d || d > 65536u || n > 100000000u) {
         return -1;
     }
+    /* Read-only pre-validation pass prevents partial output clobbering on invalid rows. */
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (n >= 2048u)
+#endif
+    for (i = 0; i < (i64)n; i++) {
+        const i16 *row = x + (u64)i * (u64)d;
+        u32 j;
+        for (j = 0; j < d; j++) {
+            if (row[j] < -32767) {
+#ifdef _OPENMP
+                #pragma omp atomic write
+#endif
+                err = -2;
+                break;
+            }
+        }
+    }
+    if (err != 0) return err;
     d_bytes = (d + 1u) >> 1;
 #ifdef _OPENMP
     #pragma omp parallel for schedule(static) if (n >= 2048u)
@@ -297,20 +323,6 @@ API int chord_pack_hi4_adaptive(
         int half;
         u64 h2 = 0ULL;
         u64 e2 = 0ULL;
-        int row_bad = 0;
-        for (j = 0; j < d; j++) {
-            if (row[j] < -32767) {
-                row_bad = 1;
-                break;
-            }
-        }
-        if (row_bad) {
-#ifdef _OPENMP
-            #pragma omp atomic write
-#endif
-            err = -2;
-            continue;
-        }
         s4 = chord_pick_shift4_row(row, d);
         shifts4[i] = s4;
         half = 1 << (s4 - 1u);
@@ -341,7 +353,7 @@ API int chord_pack_hi4_adaptive(
         sq_h4[i] = (u32)chord_isqrt_ceil_u64(h2);
         sq_e4[i] = (u32)chord_isqrt_ceil_u64(e2);
     }
-    return err;
+    return 0;
 }
 
 /* Exact per-vector shift-adaptive hi8 screening + exact int16 refinement.
@@ -372,10 +384,7 @@ API int chord_scan_hi8_adaptive(
     u32 sq_q2, sq_eq;
     i64 seed_floor = init_floor;
     u32 total_refined = 0u;
-#ifdef _OPENMP
-    int err = 0;
-#endif
-    u32 j;
+    u32 j, i_chk;
 
     if (!hi8 || !shifts || !sq_h2 || !sq_e2 || !x_i16 || !q_i16 || !keep || !score ||
         !d || d > 65536u || n > 100000000u || top_k > 256u) {
@@ -398,6 +407,9 @@ API int chord_scan_hi8_adaptive(
         eq2 += (u64)((i64)r * (i64)r);
     }
     if (q2 == 0ULL) return -3;
+    for (i_chk = 0u; i_chk < n; i_chk++) {
+        if (shifts[i_chk] < 5u || shifts[i_chk] > 8u) return -4;
+    }
     sq_q2 = (u32)chord_isqrt_ceil_u64(q2);
     sq_eq = (u32)chord_isqrt_ceil_u64(eq2);
 
@@ -437,11 +449,6 @@ API int chord_scan_hi8_adaptive(
                 u8 sx = shifts[ii];
                 int c = 0;
                 i64 ub, exact_dot;
-                if (sx < 5u || sx > 8u) {
-                    #pragma omp atomic write
-                    err = -4;
-                    continue;
-                }
                 if (d <= 2048u) {
                     for (jj = 0; jj < d; jj++) {
                         c += (int)hrow[jj] * (int)q_hi[jj];
@@ -476,7 +483,7 @@ API int chord_scan_hi8_adaptive(
             }
         }
         if (out_refined_count) *out_refined_count = total_refined;
-        return err;
+        return 0;
     }
 #endif
 
@@ -492,7 +499,6 @@ API int chord_scan_hi8_adaptive(
             u8 sx = shifts[i];
             int c = 0;
             i64 ub, exact_dot;
-            if (sx < 5u || sx > 8u) return -4;
             if (d <= 2048u) {
                 for (j = 0; j < d; j++) {
                     c += (int)hrow[j] * (int)q_hi[j];
@@ -565,8 +571,7 @@ API int chord_scan_hi4_hi8_cascade(
     i64 seed_floor = init_floor;
     u32 total_s1 = 0u;
     u32 total_s2 = 0u;
-    int err = 0;
-    u32 j;
+    u32 j, i_chk;
 
     if (!hi4_packed || !shifts4 || !sq_h4 || !sq_e4 || !hi8 || !shifts8 || !sq_h8 || !sq_e8 ||
         !x_i16 || !q_i16 || !keep || !score || !d || d > 65536u || n > 100000000u || top_k > 256u) {
@@ -590,6 +595,10 @@ API int chord_scan_hi4_hi8_cascade(
         eq2 += (u64)((i64)r * (i64)r);
     }
     if (q2 == 0ULL) return -3;
+    for (i_chk = 0u; i_chk < n; i_chk++) {
+        if (shifts4[i_chk] < 9u || shifts4[i_chk] > 13u) return -4;
+        if (shifts8[i_chk] < 5u || shifts8[i_chk] > 8u) return -4;
+    }
     sq_q2 = (u32)chord_isqrt_ceil_u64(q2);
     sq_eq = (u32)chord_isqrt_ceil_u64(eq2);
 
@@ -635,13 +644,6 @@ API int chord_scan_hi4_hi8_cascade(
             u8 s4 = shifts4[ii];
             int c4 = 0;
             i64 ub4, ub8, exact_dot;
-            if (s4 < 9u || s4 > 13u) {
-#ifdef _OPENMP
-                #pragma omp atomic write
-#endif
-                err = -4;
-                continue;
-            }
             /* Stage 1: 0.5 byte/dim hi4 x hi8 dot */
             if (d <= 2048u) {
                 for (jj = 0; jj + 1u < d; jj += 2u) {
@@ -693,13 +695,6 @@ API int chord_scan_hi4_hi8_cascade(
                 const i8 *hrow = hi8 + base;
                 u8 s8 = shifts8[ii];
                 int c8 = 0;
-                if (s8 < 5u || s8 > 8u) {
-#ifdef _OPENMP
-                    #pragma omp atomic write
-#endif
-                    err = -4;
-                    continue;
-                }
                 if (d <= 2048u) {
                     for (jj = 0; jj < d; jj++) {
                         c8 += (int)hrow[jj] * (int)q_hi[jj];
@@ -739,7 +734,7 @@ API int chord_scan_hi4_hi8_cascade(
 
     if (out_s1_surv) *out_s1_surv = total_s1;
     if (out_s2_surv) *out_s2_surv = total_s2;
-    return err;
+    return 0;
 }
 
 /* Exact O(N)-memory CHORD-accelerated GhostRank counterfactual calibration on CPU.
@@ -763,11 +758,14 @@ API int chord_ghost_calibrate_exact_c99(
     u64 *out_total_refined
 ) {
     u64 refined_sum = 0ULL;
-    int err = 0;
+    u32 j_chk;
     i64 ii;
     if (!d0_hi8 || !d0_shifts || !d0_sq_h2 || !d0_sq_e2 || !d0_i16 || !d1_i16 ||
         !doc_bias || !p0_i16 || !p1_i16 || !out_g_scores || !d || d > 65536u || n > 1000000u) {
         return -1;
+    }
+    for (j_chk = 0u; j_chk < n; j_chk++) {
+        if (d0_shifts[j_chk] < 5u || d0_shifts[j_chk] > 8u) return -4;
     }
     if (n <= 1u) {
         if (n == 1u) out_g_scores[0] = 0LL;
@@ -816,13 +814,6 @@ API int chord_ghost_calibrate_exact_c99(
             base = (u64)j * (u64)d;
             hrow = d0_hi8 + base;
             sx = d0_shifts[j];
-            if (sx < 5u || sx > 8u) {
-#ifdef _OPENMP
-                #pragma omp atomic write
-#endif
-                err = -4;
-                break;
-            }
             if (d <= 2048u) {
                 for (k = 0; k < d; k++) {
                     c += (int)hrow[k] * (int)q0_hi[k];
@@ -920,5 +911,5 @@ API int chord_ghost_calibrate_exact_c99(
     }
 
     if (out_total_refined) *out_total_refined = refined_sum;
-    return err;
+    return 0;
 }

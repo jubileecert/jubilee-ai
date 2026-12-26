@@ -13,6 +13,8 @@ from collections.abc import Mapping, Iterable
 from typing import Callable
 import numpy as np
 
+from ._guards import require_finite_float
+
 Scalar = int | Fraction
 Row = tuple[Scalar, ...]
 Matrix = tuple[Row, ...]
@@ -393,9 +395,7 @@ class SVDFeatureCache:
 
     def __init__(self, maps, x, *, base=None, atol=1e-10):
         x = _real(x, 1)
-        if not np.isfinite(atol) or atol < 0:
-            raise ValueError("invalid tolerance")
-        self.atol = float(atol)
+        self.atol = require_finite_float(atol, "atol", min_value=0.0)
         d = len(x)
         z = np.empty((0, d)) if base is None else _real(base, 2)
         self.maps = {_nat(m): _real(a, 2) for m, a in sorted(maps.items())}

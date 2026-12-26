@@ -400,7 +400,8 @@ API int splice_c_root(const void *arena_buf, u32 root, const u8 *cfg32, u8 *out_
     const SpliceNode *nodes = (const SpliceNode *)arena_buf;
     u8 eh[32];
     if (!cfg32 || !out_root32) return -1;
-    if (!nodes || root == SPLICE_NONE) {
+    if (!nodes && root != SPLICE_NONE) return -1;
+    if (root == SPLICE_NONE) {
         splice_c_empty_hash(eh);
         splice_c_seal(cfg32, 0ULL, eh, out_root32);
     } else {
@@ -422,7 +423,8 @@ API int splice_c_prove(
     u32 path_sibs[256];
     u32 depth = 0u, cur, pos, need, d;
     if (!key32 || !out_buf || !out_len) return -1;
-    if (!nodes || root == SPLICE_NONE) {
+    if (!nodes && root != SPLICE_NONE) return -1;
+    if (root == SPLICE_NONE) {
         if (max_len < 8u) return -2;
         store_be64(out_buf, 0ULL);
         *out_len = 8u;
@@ -817,6 +819,7 @@ static u32 compact_rec(
     return out_id;
 }
 
+/* Compact live nodes reachable from src_root into a distinct, non-overlapping dst_arena. */
 API int splice_c_compact(
     const void *src_arena,
     u32 src_root,
@@ -827,7 +830,7 @@ API int splice_c_compact(
 ) {
     u32 dst_used = 0u, dst_root;
     int err = 0;
-    if (!src_arena || !dst_arena || !out_dst_used || !out_dst_root) return -1;
+    if (!src_arena || !dst_arena || src_arena == dst_arena || !out_dst_used || !out_dst_root) return -1;
     if (src_root == SPLICE_NONE) {
         *out_dst_used = 0u;
         *out_dst_root = SPLICE_NONE;

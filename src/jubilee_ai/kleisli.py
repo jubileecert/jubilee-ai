@@ -20,7 +20,7 @@ import struct
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, FrozenSet, Generic, Hashable, List, Optional, Sequence, Tuple, TypeVar, Union
+from typing import Any, Callable, Dict, FrozenSet, Generic, Hashable, Iterable, List, Optional, Sequence, Tuple, TypeVar, Union
 
 from .audit_ledger import CStarTwoPhaseSemilattice, canonical_json_bytes, sha256_bytes
 
@@ -32,7 +32,7 @@ _ATOMIC_IMMUTABLE_TYPES = (int, float, str, bytes, bool, type(None))
 def _is_deeply_immutable(val: Any) -> bool:
     if type(val) in _ATOMIC_IMMUTABLE_TYPES:
         return True
-    if type(val) is tuple or type(val) is frozenset:
+    if type(val) is tuple or type(val) is frozenset or type(val) is TypedVisitedSet:
         return all(_is_deeply_immutable(x) for x in val)
     return False
 
@@ -90,6 +90,73 @@ class HopSkill(Generic[S]):
             )
 
 
+class TypedVisitedSet(Generic[S]):
+    """Immutable, hashable visited-state set keyed strictly by `_type_tag(x)` (`W5-02-S08-F09`).
+
+    Preserves distinct Python types and IEEE-754 bit patterns (`1` vs `True` vs `1.0`,
+    `-0.0` vs `+0.0`, distinct NaN payloads) that raw Python `frozenset` collapses.
+    """
+
+    __slots__ = ("_by_tag", "_items")
+
+    def __init__(self, items: Iterable[S] = ()) -> None:
+        by_tag: Dict[Any, S] = {}
+        ordered: List[S] = []
+        for item in items:
+            tag = _type_tag(item)
+            if tag not in by_tag:
+                by_tag[tag] = item
+                ordered.append(item)
+        object.__setattr__(self, "_by_tag", by_tag)
+        object.__setattr__(self, "_items", tuple(ordered))
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("TypedVisitedSet is immutable")
+
+    def __contains__(self, item: object) -> bool:
+        try:
+            return _type_tag(item) in self._by_tag
+        except TypeError:
+            return False
+
+    def __iter__(self):
+        return iter(self._items)
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __bool__(self) -> bool:
+        return bool(self._items)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, TypedVisitedSet):
+            return self._by_tag.keys() == other._by_tag.keys()
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(frozenset(self._by_tag.keys()))
+
+    def __repr__(self) -> str:
+        return f"TypedVisitedSet({self._items!r})"
+
+    def __getstate__(self) -> Tuple[S, ...]:
+        return self._items
+
+    def __setstate__(self, state: Tuple[S, ...]) -> None:
+        by_tag: Dict[Any, S] = {}
+        ordered: List[S] = []
+        for item in state:
+            tag = _type_tag(item)
+            if tag not in by_tag:
+                by_tag[tag] = item
+                ordered.append(item)
+        object.__setattr__(self, "_by_tag", by_tag)
+        object.__setattr__(self, "_items", tuple(ordered))
+
+    def __deepcopy__(self, memo: Dict[int, Any]) -> "TypedVisitedSet[S]":
+        return TypedVisitedSet(copy.deepcopy(x, memo) for x in self._items)
+
+
 @dataclass(frozen=True)
 class ChainTrace(Generic[S]):
     """Complete auditable trace of a cycle-guarded multi-hop Kleisli chain execution."""
@@ -100,8 +167,12 @@ class ChainTrace(Generic[S]):
     expanded: Tuple[S, ...]                    # states expanded at each hop (length == len(hops))
     ancestors: FrozenSet[str]                  # exact set of skill_ids used in `hops`
     final_state: S
-    final_visited: FrozenSet[S]
+    final_visited: TypedVisitedSet[S]
     stopped_reason: str                        # "BASE" | "CYCLE_GUARD" | "FUEL_EXHAUSTED"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.final_visited, TypedVisitedSet):
+            object.__setattr__(self, "final_visited", TypedVisitedSet(self.final_visited))
 
     def prefix_ancestors(self, k: int) -> FrozenSet[str]:
         return frozenset(h[0] for h in self.hops[:k])
@@ -111,8 +182,8 @@ class ChainTrace(Generic[S]):
             return _snapshot_state(self.initial_state)
         return _snapshot_state(self.hops[k - 1][2])
 
-    def cached_visited_at(self, k: int) -> FrozenSet[S]:
-        return frozenset(_snapshot_state(x) for x in self.expanded[:k])
+    def cached_visited_at(self, k: int) -> TypedVisitedSet[S]:
+        return TypedVisitedSet(_snapshot_state(x) for x in self.expanded[:k])
 
     def cached_visited_sequence_at(self, k: int) -> Tuple[S, ...]:
         """Typed sequence preserving distinct Python types (`1` vs `True`, `-0.0` vs `+0.0`, `VF-0275`)."""
@@ -126,7 +197,10 @@ class ChainTrace(Generic[S]):
             "expanded": [_canonical_state_token(x) for x in self.expanded],
             "ancestors": sorted(self.ancestors),
             "final_state": _canonical_state_token(self.final_state),
-            "final_visited": sorted(_canonical_state_token(x) for x in self.final_visited),
+            "final_visited": sorted(
+                (_canonical_state_token(x) for x in self.final_visited),
+                key=lambda it: canonical_json_bytes(it),
+            ),
             "stopped_reason": self.stopped_reason,
         }
 
@@ -298,11 +372,11 @@ class KleisliMultiHopEngine(Generic[S]):
     def _run_from(
         self,
         state: S,
-        visited: Sequence[S] | FrozenSet[S],
+        visited: Sequence[S] | FrozenSet[S] | TypedVisitedSet[S],
         fuel: int,
         *,
         _skills_override: Optional[Sequence[HopSkill[S]]] = None,
-    ) -> Tuple[List[Tuple[str, int, S]], List[S], S, FrozenSet[S], str]:
+    ) -> Tuple[List[Tuple[str, int, S]], List[S], S, TypedVisitedSet[S], str]:
         if isinstance(fuel, bool) or not isinstance(fuel, int) or int(fuel) < 0:
             raise ValueError(f"fuel must be a non-negative int, got {fuel!r}.")
         hops: List[Tuple[str, int, S]] = []
@@ -315,20 +389,20 @@ class KleisliMultiHopEngine(Generic[S]):
         while rem_fuel > 0:
             cur_key = _type_tag(cur_state)
             if cur_key in cur_visited_keys:
-                return hops, expanded, _snapshot_state(cur_state), frozenset(cur_visited_list), "CYCLE_GUARD"
+                return hops, expanded, _snapshot_state(cur_state), TypedVisitedSet(cur_visited_list), "CYCLE_GUARD"
             cur_snap = _snapshot_state(cur_state)
             cur_visited_list.append(cur_snap)
             cur_visited_keys.add(cur_key)
             winner = self.hop_step(cur_snap, _skills_override=_skills_override)
             if winner is None:
-                return hops, expanded, cur_snap, frozenset(cur_visited_list), "BASE"
+                return hops, expanded, cur_snap, TypedVisitedSet(cur_visited_list), "BASE"
             next_state = _snapshot_state(winner.step(_snapshot_state(cur_snap)))
             hops.append((winner.skill_id, winner.numeric_id, next_state))
             expanded.append(cur_snap)
             cur_state = next_state
             rem_fuel -= 1
 
-        return hops, expanded, _snapshot_state(cur_state), frozenset(cur_visited_list), "FUEL_EXHAUSTED"
+        return hops, expanded, _snapshot_state(cur_state), TypedVisitedSet(cur_visited_list), "FUEL_EXHAUSTED"
 
     def run_chain(
         self,

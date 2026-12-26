@@ -1,6 +1,6 @@
 """Unified M1–M5 Mathematical Primitives & Lean Doc-Count Lock Test Suite.
 
-Verifies every runtime primitive backing `lean/JubileeUnificationM1M5.lean` (24 public / 26 total
+Verifies every runtime primitive backing `lean/JubileeUnificationM1M5.lean` (25 public / 30 total
 theorems & lemmas, pure `Init`, zero escape hatches):
   - M1: Total Fail-Closed Input Quotient (`_guards.py`: strict int, finite float/array, `-0.0 -> +0.0`,
         Kleene 3-valued `kleene_all_pass`).
@@ -13,9 +13,10 @@ theorems & lemmas, pure `Init`, zero escape hatches):
   - M5: Typed Capability Role Authorization (`StructuredRoleRequest`, `validate_structured_role_request`)
         strictly independent of untrusted prompt payloads + Top-1 `CONTENT` exclusivity (`max_content=1`).
   - Hygiene & Doc-Count Lock: Zero `assert` statements and zero top-level `torch`/`transformers` imports
-        across `src/jubilee_ai/*.py`, plus exact machine-verified 10-module Lean 4.36.0 theorem counts
+        across `src/jubilee_ai/*.py`, plus exact machine-verified 277-module Lean 4.36.0 theorem counts
         locked across `README.md`, `ARCHITECTURE.md`, `WHITEPAPER.md`, `AGENCY_BRIEF.md`, `AGENTS.md`,
-        and `.github/workflows/ci.yml`.
+        `PROOFS_INDEX.md`, `ORIGINS_AND_ACKNOWLEDGEMENTS.md`, `docs/TRACK_ML_RESEARCH.md`,
+        `docs/TRACK_GPU_SYSTEMS.md`, and `.github/workflows/ci.yml`.
 """
 
 from __future__ import annotations
@@ -186,17 +187,21 @@ class TestUnificationM1M5(unittest.TestCase):
         self.assertEqual(a2.join(b2).join(c2).audit_digest(), a2.join(b2.join(c2)).audit_digest())
         self.assertFalse(a2.join(b2).join(c2).is_live("s1"))
 
-        # Adversarial Trap #3: s1 loses role to s0 in B, and s1 is excised in C
+        # Adversarial Trap #3: s1 claims role:Z in A, s0 claims role:Z in B, and s1 is excised in C.
+        # Under monotonic G-Set role tombstoning (W5-02-S05-F01), a3.join(c3) tombstones role:Z,
+        # so joining b3 MUST preserve monotonicity (cannot resurrect role:Z for s0).
         a3 = CStarTwoPhaseSemilattice()
         a3.enroll("s1", role_key="role:Z")
         b3 = CStarTwoPhaseSemilattice()
         b3.enroll("s0", role_key="role:Z")
         c3 = CStarTwoPhaseSemilattice()
         c3.excise("s1")
-        self.assertEqual(a3.join(b3).join(c3).to_dict(), a3.join(b3.join(c3)).to_dict())
-        self.assertEqual(a3.join(b3).join(c3).audit_digest(), a3.join(b3.join(c3)).audit_digest())
-        self.assertTrue(a3.join(b3).join(c3).is_live("s0"))
-        self.assertFalse(a3.join(b3).join(c3).is_live("s1"))
+        joined3 = a3.join(b3).join(c3)
+        self.assertEqual(joined3.to_dict(), a3.join(b3.join(c3)).to_dict())
+        self.assertEqual(joined3.audit_digest(), a3.join(b3.join(c3)).audit_digest())
+        self.assertTrue(joined3.is_role_tombstoned("role:Z"))
+        self.assertFalse(joined3.is_live("s0"))
+        self.assertFalse(joined3.is_live("s1"))
 
         # Randomized 60-triple fuzz: commutativity, idempotence, 3-replica associativity, Hot==Cold clone
         rng = random.Random(20261212)
@@ -539,7 +544,7 @@ class TestUnificationM1M5(unittest.TestCase):
                     self.assertNotIn(top, forbidden_top_imports, f"Top-level from-import {top} in {pyf.name}")
 
     # ------------------------------------------------------------------
-    # Auto-Verified 271-Module Lean 4.36.0 Escape-Hatch & Doc-Count Lock
+    # Auto-Verified 277-Module Lean 4.36.0 Escape-Hatch & Doc-Count Lock
     # ------------------------------------------------------------------
     def test_08_all_10_lean_modules_zero_escape_hatches_and_doc_count_lock(self) -> None:
         lean_files = sorted(
@@ -554,6 +559,7 @@ class TestUnificationM1M5(unittest.TestCase):
         all_total = 0
         pure_init_files: list[str] = []
         mathlib_files: list[str] = []
+        per_file_stats: dict[str, tuple[str, int, int]] = {}
 
         for lf in lean_files:
             self.assertTrue(lf.exists(), f"Missing Lean file: {lf}")
@@ -576,18 +582,62 @@ class TestUnificationM1M5(unittest.TestCase):
             rel = lf.relative_to(REPO_ROOT).as_posix()
             if "import Mathlib" in clean:
                 mathlib_files.append(rel)
+                backend = "Mathlib"
             else:
                 pure_init_files.append(rel)
+                backend = "Std" if "import Std" in clean else "Init"
+            per_file_stats[rel] = (backend, pub, pub + priv)
 
         self.assertEqual(len(pure_init_files), 156)
         self.assertEqual(len(mathlib_files), 121)
-        self.assertEqual(pub_total, 11299)
-        self.assertEqual(all_total, 11934)
+        self.assertEqual(pub_total, 11298)
+        self.assertEqual(all_total, 11933)
 
         # Lock CI workflow to verify EVERY canonical Lean file (both pure-Init and Mathlib)!
         ci_txt = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         for p_rel in pure_init_files + mathlib_files:
             self.assertIn(p_rel, ci_txt, f"CI workflow missing canonical Lean file: {p_rel}")
+
+        # Lock PROOFS_INDEX.md row-by-row canonical path, backend, public/total counts, and subtotals (W3-04-S01-F02)
+        idx_txt = (REPO_ROOT / "PROOFS_INDEX.md").read_text(encoding="utf-8")
+        row_pat = re.compile(
+            r"^\|\s*\d+\s*\|\s*\[`([^`]+)`\]\(([^)]+)\)\s*\|\s*([^|]+?)\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|$",
+            re.M,
+        )
+        indexed_canonical: dict[str, tuple[str, int, int]] = {}
+        for m in row_pat.finditer(idx_txt):
+            link_label, link_path, raw_backend, pub_s, tot_s = m.groups()
+            self.assertEqual(link_label, link_path, f"PROOFS_INDEX.md link mismatch: {link_label} != {link_path}")
+            if link_path.startswith("research/"):
+                continue
+            b_norm = "Mathlib" if "Mathlib" in raw_backend else ("Std" if "Std" in raw_backend else "Init")
+            self.assertNotIn(link_path, indexed_canonical, f"Duplicate canonical row in PROOFS_INDEX.md: {link_path}")
+            indexed_canonical[link_path] = (b_norm, int(pub_s), int(tot_s))
+        self.assertEqual(
+            set(indexed_canonical.keys()),
+            set(per_file_stats.keys()),
+            f"PROOFS_INDEX.md canonical set drift: missing={sorted(set(per_file_stats) - set(indexed_canonical))}, extra={sorted(set(indexed_canonical) - set(per_file_stats))}",
+        )
+        for p_rel, expected_stat in per_file_stats.items():
+            self.assertEqual(
+                indexed_canonical[p_rel],
+                expected_stat,
+                f"PROOFS_INDEX.md row drift for {p_rel}: got {indexed_canonical[p_rel]}, expected {expected_stat}",
+            )
+        self.assertIn(f"{pub_total:,}", idx_txt)
+        self.assertIn(f"{all_total:,}", idx_txt)
+
+        # Lock companion narrative/track docs to current canonical counts (W3-10-S04-F01/F02/F03)
+        for extra_doc in ("ORIGINS_AND_ACKNOWLEDGEMENTS.md", "docs/TRACK_ML_RESEARCH.md", "docs/TRACK_GPU_SYSTEMS.md"):
+            ed_txt = (REPO_ROOT / extra_doc).read_text(encoding="utf-8")
+            self.assertTrue(
+                str(pub_total) in ed_txt or f"{pub_total:,}" in ed_txt,
+                f"{extra_doc} out of sync with exact public Lean theorem count ({pub_total})!",
+            )
+            self.assertTrue(
+                str(all_total) in ed_txt or f"{all_total:,}" in ed_txt,
+                f"{extra_doc} out of sync with exact total Lean theorem count ({all_total})!",
+            )
 
         # Lock exact machine-counted (pub_total, all_total) across all canonical docs (closes B01 F-13!)
         for doc_name in ("README.md", "ARCHITECTURE.md", "WHITEPAPER.md", "AGENCY_BRIEF.md", "AGENTS.md"):

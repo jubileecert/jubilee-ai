@@ -12,13 +12,14 @@ Pure-NumPy, zero-assert (`python -O -B` safe) runtime corresponding to:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from fractions import Fraction
 import hashlib
 import math
 import re
 import struct
 import threading
 import unicodedata
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -29,6 +30,9 @@ from ._guards import (
     require_strict_int,
     require_utf8_str,
 )
+from .hybrid_memory import _BM25_CONFUSABLES as _HM_CONFUSABLE_TRANS
+from .router import _CONFUSABLE_TRANS as _ROUTER_CONFUSABLE_TRANS
+from .stream_defense_v3 import _CONFUSABLE_TRANS as _SD_CONFUSABLE_TRANS
 
 
 def _require(cond: bool, msg: str) -> None:
@@ -73,34 +77,145 @@ class CompactEllipsoidProfile:
     @property
     def max_tangent_variance(self) -> float:
         """`T = lambda_max(Sigma_tangent) = max_i (1 / w_i)` (`V6-M19`)."""
-        return float(np.max(1.0 / self.precision_diag)) if self.precision_diag.size > 0 else 0.0
+        if self.precision_diag.size == 0:
+            return 0.0
+        with np.errstate(over="ignore", divide="ignore"):
+            return float(np.max(1.0 / self.precision_diag))
 
     @property
     def exact_outer_radius_sq(self) -> float:
         """Exact `Upper == Lower` outer radius `rho*^2 = T * R^2 + tau * max(1, T)` (`V6-M19`)."""
         t_val = self.max_tangent_variance
-        return float(t_val * self.ellipsoid_radius_sq + self.admit_threshold_tau * max(1.0, t_val))
+        if not math.isfinite(t_val):
+            return float("inf")
+        term1 = 0.0 if self.ellipsoid_radius_sq == 0.0 else (t_val * self.ellipsoid_radius_sq)
+        term2 = self.admit_threshold_tau * max(1.0, t_val)
+        out = term1 + term2
+        return float(out) if math.isfinite(out) else float("inf")
+
+    @staticmethod
+    def _safe_norm_sq_f64(vec: np.ndarray) -> float:
+        if vec.size == 0:
+            return 0.0
+        m = float(np.max(np.abs(vec)))
+        if m == 0.0:
+            return 0.0
+        if not math.isfinite(m):
+            return float("inf")
+        _, em = math.frexp(m)
+        vs = np.ldexp(vec, -em)
+        ns2 = float(np.dot(vs, vs))
+        if ns2 == 0.0:
+            return 0.0
+        exp_sq = 2 * em
+        try:
+            val = math.ldexp(ns2, exp_sq)
+        except OverflowError:
+            return float("inf")
+        return val if math.isfinite(val) else float("inf")
+
+    @staticmethod
+    def _weighted_sq_sum_f64(weights: np.ndarray, coords: np.ndarray) -> float:
+        """Overflow/underflow-safe `sum_i weights[i] * coords[i]^2` using `frexp`/`ldexp` (`W5-02-S03-F03`)."""
+        if coords.size == 0:
+            return 0.0
+        nz = coords != 0.0
+        if not bool(np.any(nz)):
+            return 0.0
+        mw, ew = np.frexp(weights[nz])
+        mc, ec = np.frexp(coords[nz])
+        exp_tot = ew.astype(np.int64) + 2 * ec.astype(np.int64)
+        mant_tot = mw * (mc * mc)
+        max_e = int(np.max(exp_tot))
+        shifts = np.maximum(exp_tot - max_e, -1100).astype(np.int32)
+        sum_shifted = float(np.sum(np.ldexp(mant_tot, shifts)))
+        if sum_shifted == 0.0:
+            return 0.0
+        try:
+            val = math.ldexp(sum_shifted, max_e)
+        except OverflowError:
+            return float("inf")
+        return val if math.isfinite(val) else float("inf")
+
+    def _score_exact_fraction(self, xv: np.ndarray) -> Fraction:
+        d = int(self.center.shape[0])
+        k = int(self.basis_u.shape[1])
+        delta_q = [Fraction(float(xv[i])) - Fraction(float(self.center[i])) for i in range(d)]
+        if k == 0:
+            return sum((v * v for v in delta_q), Fraction(0))
+        coords_q = [
+            sum((Fraction(float(self.basis_u[i, j])) * delta_q[i] for i in range(d)), Fraction(0))
+            for j in range(k)
+        ]
+        res_sq_q = Fraction(0)
+        for i in range(d):
+            proj_i = sum((Fraction(float(self.basis_u[i, j])) * coords_q[j] for j in range(k)), Fraction(0))
+            qi = delta_q[i] - proj_i
+            res_sq_q += qi * qi
+        mahal_sq_q = sum(
+            (Fraction(float(self.precision_diag[j])) * (coords_q[j] * coords_q[j]) for j in range(k)),
+            Fraction(0),
+        )
+        r_sq_q = Fraction(float(self.ellipsoid_radius_sq))
+        hinge_q = mahal_sq_q - r_sq_q if mahal_sq_q > r_sq_q else Fraction(0)
+        return res_sq_q + hinge_q
 
     def score_exact_f64(self, x: np.ndarray) -> Tuple[float, float, float]:
-        """Compute `(d_compact_sq, residual_sq, mahalanobis_sq)` in exact float64."""
+        """Compute `(d_compact_sq, residual_sq, mahalanobis_sq)` in overflow/underflow-safe float64."""
         xv = np.asarray(x, dtype=np.float64)
         _require(xv.shape == self.center.shape and bool(np.all(np.isfinite(xv))), "Invalid query vector.")
-        delta = xv - self.center
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            delta = xv - self.center
+        if not bool(np.all(np.isfinite(delta))):
+            return float("inf"), float("inf"), 0.0
         if self.basis_u.shape[1] == 0:
-            res_sq = float(np.dot(delta, delta))
+            res_sq = self._safe_norm_sq_f64(delta)
             return res_sq, res_sq, 0.0
-        coords = self.basis_u.T @ delta
-        proj = self.basis_u @ coords
-        q_res = delta - proj
-        res_sq = float(np.dot(q_res, q_res))
-        mahal_sq = float(np.sum(self.precision_diag * (coords * coords)))
-        hinge = max(0.0, mahal_sq - self.ellipsoid_radius_sq)
-        return float(res_sq + hinge), float(res_sq), float(mahal_sq)
+        d_max = float(np.max(np.abs(delta)))
+        if d_max == 0.0:
+            return 0.0, 0.0, 0.0
+        _, exp_d = math.frexp(d_max)
+        delta_s = np.ldexp(delta, -exp_d)
+        coords_s = self.basis_u.T @ delta_s
+        proj_s = self.basis_u @ coords_s
+        q_res_s = delta_s - proj_s
+        res_s_sq = float(np.dot(q_res_s, q_res_s))
+        if res_s_sq == 0.0:
+            res_sq = 0.0
+        else:
+            try:
+                res_sq = math.ldexp(res_s_sq, 2 * exp_d)
+            except OverflowError:
+                res_sq = float("inf")
+        # Compute mahal_sq using scaled coords_s and shifted exponents so coords^2 never underflows/overflows
+        nz = coords_s != 0.0
+        if not bool(np.any(nz)):
+            mahal_sq = 0.0
+        else:
+            mw, ew = np.frexp(self.precision_diag[nz])
+            mc, ec = np.frexp(coords_s[nz])
+            exp_tot = ew.astype(np.int64) + 2 * (ec.astype(np.int64) + exp_d)
+            mant_tot = mw * (mc * mc)
+            max_e = int(np.max(exp_tot))
+            shifts = np.maximum(exp_tot - max_e, -1100).astype(np.int32)
+            sum_shifted = float(np.sum(np.ldexp(mant_tot, shifts)))
+            if sum_shifted == 0.0:
+                mahal_sq = 0.0
+            else:
+                try:
+                    mahal_sq = math.ldexp(sum_shifted, max_e)
+                except OverflowError:
+                    mahal_sq = float("inf")
+        hinge = max(0.0, mahal_sq - self.ellipsoid_radius_sq) if math.isfinite(mahal_sq) else float("inf")
+        total = res_sq + hinge if (math.isfinite(res_sq) and math.isfinite(hinge)) else float("inf")
+        return float(total), float(res_sq), float(mahal_sq)
 
     def directed_interval_admit(self, x: np.ndarray, *, rel_ulp_pad: float = 1e-5) -> Tuple[bool, float, float]:
         """Outward directed-interval FP32/BF16 certification (`V6-M20`): returns `(admitted, lo, hi)`.
 
-        Fails closed whenever the outward interval straddles `admit_threshold_tau`!
+        Scales intermediate rounding error by `||delta||_2^2`, `mahal_sq`, and `R^2`, and escalates
+        to exact `Fraction` whenever the conservative error band overlaps `admit_threshold_tau`
+        (`W5-02-S03-F03`). Fails closed whenever the outward interval straddles `admit_threshold_tau`!
         """
         _require(
             not isinstance(rel_ulp_pad, (bool, np.bool_))
@@ -108,12 +223,59 @@ class CompactEllipsoidProfile:
             and float(rel_ulp_pad) >= 0.0,
             "rel_ulp_pad must be a finite non-negative float (R4B-F01).",
         )
-        score, _, _ = self.score_exact_f64(x)
+        xv = np.asarray(x, dtype=np.float64)
+        score, _res_sq, mahal_sq = self.score_exact_f64(xv)
+        if not math.isfinite(score):
+            return False, float("inf"), float("inf")
         pad = float(rel_ulp_pad) * max(1.0, abs(score)) + 1e-12
-        lo = max(0.0, score - pad)
-        hi = score + pad
-        # Fail-closed: require UPPER bound `hi <= tau` to admit!
-        return (hi <= self.admit_threshold_tau), float(lo), float(hi)
+        # Estimate conservative float64 cancellation/absorption error from intermediate magnitudes
+        d = int(self.center.shape[0])
+        k = int(self.basis_u.shape[1])
+        eps_f64 = 2.0**-52
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            delta = xv - self.center
+        delta_sq = self._safe_norm_sq_f64(delta) if bool(np.all(np.isfinite(delta))) else float("inf")
+        if k > 0:
+            err_res = float(max(d, 1) * 32) * eps_f64 * delta_sq if math.isfinite(delta_sq) else float("inf")
+            mag_m = max(mahal_sq, self.ellipsoid_radius_sq) if math.isfinite(mahal_sq) else float("inf")
+            err_mahal = float(max(k, 1) * 32) * eps_f64 * mag_m if math.isfinite(mag_m) else float("inf")
+            round_err = err_res + err_mahal
+        else:
+            round_err = float(max(d, 1) * 8) * eps_f64 * delta_sq if math.isfinite(delta_sq) else float("inf")
+
+        tau = self.admit_threshold_tau
+        # Fast path: only certify/reject directly when conservative intermediate error band does NOT overlap tau
+        if math.isfinite(round_err):
+            if score + pad + round_err <= tau:
+                lo = max(0.0, score - pad)
+                hi = score + pad
+                return True, float(lo), float(hi)
+            if score - pad - round_err > tau:
+                lo = max(0.0, score - pad)
+                hi = score + pad
+                return False, float(lo), float(hi)
+
+        # Escalate to exact Fraction evaluation when conservative error overlaps tau (and dimensions permit)
+        if d * max(1, k) <= 250_000:
+            score_q = self._score_exact_fraction(xv)
+            try:
+                exact_f = float(score_q)
+            except OverflowError:
+                return False, float("inf"), float("inf")
+            if not math.isfinite(exact_f):
+                return False, float("inf"), float("inf")
+            pad_ex = float(rel_ulp_pad) * max(1.0, abs(exact_f)) + 1e-12
+            lo_ex = max(0.0, exact_f - pad_ex)
+            hi_ex = exact_f + pad_ex
+            if math.isfinite(hi_ex) and Fraction(hi_ex) < score_q:
+                hi_ex = math.nextafter(hi_ex, math.inf)
+            admitted_ex = (score_q <= Fraction(tau)) and (hi_ex <= tau)
+            return bool(admitted_ex), float(lo_ex), float(hi_ex)
+
+        # Large-dimension fallback: fold round_err into outward upper bound (strictly fail-closed)
+        lo_fb = max(0.0, score - pad - (round_err if math.isfinite(round_err) else score))
+        hi_fb = score + pad + round_err if math.isfinite(round_err) else float("inf")
+        return (hi_fb <= tau), float(lo_fb), float(hi_fb)
 
 
 class CompactEllipsoidQuotientRouter:
@@ -137,6 +299,12 @@ class CompactEllipsoidQuotientRouter:
         with self._lock:
             if profile.skill_id in self._tombstones or profile.skill_id in self._profiles:
                 return False
+            if self._profiles:
+                ref_dim = next(iter(self._profiles.values())).center.shape[0]
+                _require(
+                    profile.center.shape[0] == ref_dim,
+                    f"Profile dimension {profile.center.shape[0]} != enrolled dimension {ref_dim}.",
+                )
             # Optional V9-M31 / F6-B02 enrollment quota bounds preventing vacuum-cleaner ellipsoid capture!
             if self._max_radius_sq is not None and profile.ellipsoid_radius_sq > self._max_radius_sq:
                 return False
@@ -265,6 +433,10 @@ class CertifiedOuterRadiusBucketRouter:
         self._bucket_outer_radii[b_idx] = max_r
 
     def enroll(self, profile: CompactEllipsoidProfile) -> bool:
+        _require(
+            profile.center.shape[0] == self._anchors.shape[1],
+            f"Profile dimension {profile.center.shape[0]} != bucket anchor dimension {self._anchors.shape[1]}.",
+        )
         with self._lock:
             if profile.skill_id in self._tombstones or profile.skill_id in self._skill_to_bucket:
                 return False
@@ -421,6 +593,12 @@ class DenseBandVetoRetriever:
         with self._lock:
             if did in self._tombstones or did in self._docs:
                 return False
+            if self._docs:
+                ref_dim = next(iter(self._docs.values())).embedding.shape[0]
+                _require(
+                    unit_emb.shape[0] == ref_dim,
+                    f"Embedding dimension {unit_emb.shape[0]} != enrolled dimension {ref_dim}.",
+                )
             self._docs[did] = HybridDocument(
                 doc_id=did,
                 tokens=doc_tokens,
@@ -467,6 +645,12 @@ class DenseBandVetoRetriever:
                 if bound_ep is None or bound_ep != self._epoch:
                     raise PermissionError(f"STALE_OR_REUSED_PIN: pin={pe}, current_epoch={self._epoch}.")
             docs_snap = sorted(self._docs.items(), key=lambda kv: kv[0])
+        if docs_snap:
+            ref_dim = docs_snap[0][1].embedding.shape[0]
+            _require(
+                q_unit.shape[0] == ref_dim,
+                f"query_embedding dimension {q_unit.shape[0]} != enrolled dimension {ref_dim}.",
+            )
 
         best_id: Optional[str] = None
         best_score = -float("inf")
@@ -517,7 +701,7 @@ class DenseBandVetoRetriever:
         return h.hexdigest()
 
 
-_CONFUSABLE_MAP = str.maketrans({
+_LOCAL_CONFUSABLE_MAP = str.maketrans({
     # Cyrillic confusables (lower + upper + extended)
     "\u0430": "a", "\u0410": "a", "\u0435": "e", "\u0415": "e", "\u043e": "o", "\u041e": "o",
     "\u0440": "p", "\u0420": "p", "\u0441": "c", "\u0421": "c", "\u0443": "y", "\u0423": "y",
@@ -533,19 +717,37 @@ _CONFUSABLE_MAP = str.maketrans({
     "\u03c4": "t", "\u03a4": "t", "\u03c5": "u", "\u03a5": "y", "\u03c7": "x", "\u03a7": "x",
     "\u0396": "z", "\u0397": "h", "\u03f2": "c", "\u03f3": "j", "\u037e": ";", "\u1fef": "`",
     "\u0131": "i", "\u0237": "j", "\u212a": "k", "\u00df": "ss",
-    # Explicit legacy zero-width & soft-hyphen
+    # Explicit legacy zero-width, invisible fillers & soft-hyphen (`W5-02-S03-F05`)
     "\u200b": "", "\u200c": "", "\u200d": "", "\ufeff": "", "\u00ad": "", "\u2060": "",
     "\u034f": "", "\u061c": "", "\u115f": "", "\u1160": "", "\u17b4": "", "\u17b5": "",
-    "\u180e": "", "\u3164": "", "\uffa0": "",
+    "\u180e": "", "\u2800": "", "\u3164": "", "\uffa0": "", "\ufffc": "",
 })
+
+# Unified UTS #39 confusable superset matching router, hybrid_memory, and stream_defense_v3 (`W5-02-S03-F05`)
+_CONFUSABLE_MAP: Dict[int, Any] = {}
+for _src_tbl in (_HM_CONFUSABLE_TRANS, _ROUTER_CONFUSABLE_TRANS, _SD_CONFUSABLE_TRANS, _LOCAL_CONFUSABLE_MAP):
+    for _cp, _rep in _src_tbl.items():
+        if _rep is None:
+            _CONFUSABLE_MAP[_cp] = None
+        elif isinstance(_rep, int):
+            _CONFUSABLE_MAP[_cp] = chr(_rep).casefold()
+        else:
+            _CONFUSABLE_MAP[_cp] = str(_rep).casefold()
+
+_INVISIBLE_FILLER_CHARS: Set[str] = {
+    "\u115f", "\u1160", "\u17b4", "\u17b5", "\u180e", "\u2800", "\u3164", "\uffa0", "\ufffc",
+}
 
 _WORD_TOKEN_RE = re.compile(r"[0-9a-z]+")
 
 
 def _strip_invisible_and_combining(s: str) -> str:
-    """Strip Unicode Cf (Tags, BiDi, zero-width), Mn/Me/Mc (combining marks, CGJ, VS), variation selectors, and non-whitespace C0/C1 controls."""
+    """Strip Unicode Cf (Tags, BiDi, zero-width), Mn/Me/Mc (combining marks, CGJ, VS), invisible fillers
+    (including Braille Pattern Blank U+2800 & Object Replacement U+FFFC), variation selectors, and C0/C1 controls."""
     out: List[str] = []
     for ch in s:
+        if ch in _INVISIBLE_FILLER_CHARS:
+            continue
         cp = ord(ch)
         if cp in (0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x85) or ch.isspace():
             out.append(" ")

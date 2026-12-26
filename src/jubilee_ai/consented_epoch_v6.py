@@ -390,9 +390,14 @@ def build_consented_robe_cascade_epoch(
     for rv in robe_vectors:
         v = require_finite_array(rv, "robe_vector", normalize_signed_zero=True).reshape(-1)
         _require(v.shape == (base_nonlinear.input_dim,), "robe vector dim mismatch")
-        nrm = float(np.linalg.norm(v))
-        _require(math.isfinite(nrm) and nrm > 1e-12, "zero or non-finite robe vector")
-        unit_robes.append(v / nrm)
+        v_max = float(np.max(np.abs(v))) if v.size else 0.0
+        _require(math.isfinite(v_max) and v_max > 0.0, "zero or non-finite robe vector")
+        vs = v / v_max
+        nrm_s = float(np.linalg.norm(vs))
+        _require(math.isfinite(nrm_s) and nrm_s > 0.0, "zero or non-finite robe vector")
+        if v_max <= 1e-12 and (v_max * nrm_s) <= 1e-12:
+            raise ValueError("zero or non-finite robe vector")
+        unit_robes.append(vs / nrm_s)
     robes_tuple = tuple(unit_robes)
     dig = _epoch_digest(
         eid,
@@ -494,12 +499,46 @@ class _ExactIntegerEpochPool:
     def solve_weights(self) -> np.ndarray:
         if self._count == 0:
             return np.zeros((self.d, self.c), dtype=np.float64)
-        inv_s2 = 1.0 / float(self.scale * self.scale)
-        inv_s = 1.0 / float(self.scale)
-        G = np.array(self._g_sum, dtype=np.float64).reshape(self.d, self.d) * inv_s2
-        XY = np.array(self._xy_sum, dtype=np.float64).reshape(self.d, self.c) * inv_s
-        A = G + float(self.ridge_lambda) * np.eye(self.d, dtype=np.float64)
-        return np.linalg.solve(A, XY)
+        from fractions import Fraction
+
+        # Divide exact big-integer sufficient statistics by scale^2 / scale via Fraction BEFORE float64
+        # conversion so 1e153 features do not overflow before rescaling (`W5-02-S04-F12`)!
+        s2 = self.scale * self.scale
+        s1 = self.scale
+        try:
+            G = np.array([float(Fraction(v, s2)) for v in self._g_sum], dtype=np.float64).reshape(self.d, self.d)
+            XY = np.array([float(Fraction(v, s1)) for v in self._xy_sum], dtype=np.float64).reshape(self.d, self.c)
+        except OverflowError as exc:
+            raise ValueError("Sufficient statistics overflowed float64.") from exc
+        if not (bool(np.all(np.isfinite(G))) and bool(np.all(np.isfinite(XY)))):
+            raise ValueError("Sufficient statistics overflowed float64.")
+        lam = float(self.ridge_lambda)
+        with np.errstate(over="ignore", invalid="ignore"):
+            A = G + lam * np.eye(self.d, dtype=np.float64)
+        if bool(np.all(np.isfinite(A))):
+            try:
+                W = np.linalg.solve(A, XY)
+                if bool(np.all(np.isfinite(W))):
+                    return W
+            except np.linalg.LinAlgError:
+                pass
+        # Scale-invariant PSD spectral ridge solve when G absorbs ridge_lambda in float64
+        g_max = float(np.max(np.abs(G)))
+        if g_max == 0.0:
+            return XY / lam
+        G_s = 0.5 * ((G / g_max) + (G / g_max).T)
+        eigvals_s, eigvecs = np.linalg.eigh(G_s)
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            denom = np.maximum(eigvals_s, 0.0) * g_max + lam
+            xy_max = float(np.max(np.abs(XY)))
+            if xy_max == 0.0:
+                return np.zeros((self.d, self.c), dtype=np.float64)
+            proj = eigvecs.T @ (XY / xy_max)
+            scaled_sol = proj * (xy_max / denom)[:, None]
+            W = eigvecs @ scaled_sol
+        if not bool(np.all(np.isfinite(W))):
+            raise ValueError("Spectral ridge solve produced non-finite weights.")
+        return W
 
     def canonical_digest(self) -> bytes:
         max_it = max(100_000, len(self._g_sum) + len(self._xy_sum) + len(self._tenants) + 64)

@@ -485,6 +485,7 @@ class LoomGuardedMemory:
         self._taint_canon: dict[str, str] = {}
         self._revoked: set[str] = set()
         self._revoked_canon: set[str] = set()
+        self._active_claim_ids_canon: set[str] = {_canon_id(sid) for sid in self.memory.active_ids}
         self._tombstoned_claim_ids_canon: set[str] = set()
         self._blocked_claim_ids_canon: set[str] = set()
         self._tombstoned_pair_hashes: set[str] = set()
@@ -507,8 +508,32 @@ class LoomGuardedMemory:
         self._expected_memory_digest: str = self.memory.canonical_digest()
         self._expected_store_digest: str = self.store.serving_digest()
         if wal_dir is not None:
-            _check(not self.memory.active_ids and not self._prior,
-                   "WAL persistence requires empty initial memory and store")
+            with self.memory._lock, self.memory.cstar._lock:
+                mem_virgin = (
+                    not self.memory.active_ids
+                    and not self.memory.cstar.enrolled_ever
+                    and not self.memory.cstar.tombstoned_skills
+                    and not self.memory.cstar.graduated_skills
+                    and not self.memory.cstar.tombstoned_roles
+                    and not self.memory.cstar.sticky_refused_skills
+                    and not self.memory.cstar.refused_history
+                    and not self.memory._tombstoned_norm_ids
+                    and not self.memory._tombstoned_norm_roles
+                    and not self.memory._tombstoned_content_hashes
+                )
+            with self.store._lock:
+                store_virgin = (
+                    not self._prior
+                    and not self.store._excised_ids
+                    and not self.store._excised_ranges
+                    and not self.store._gdpr_excised_keys
+                    and not self.store._gdpr_erased_keys
+                    and not self.store._excised_payload_hashes
+                )
+            _check(
+                mem_virgin and store_virgin,
+                "WAL persistence requires empty virgin initial memory and store with zero prior tombstones or erasures",
+            )
             wal_dir_key = _canonical_dir_key(Path(wal_dir))
             self._wal_dir_sha = sha256(wal_dir_key.encode("utf-8")).hexdigest()
             wal_root_seed = sha256(
@@ -697,6 +722,7 @@ class LoomGuardedMemory:
             self._taint_canon,
             self._revoked,
             self._revoked_canon,
+            self._active_claim_ids_canon,
             self._tombstoned_claim_ids_canon,
             self._blocked_claim_ids_canon,
             self._tombstoned_pair_hashes,
@@ -720,6 +746,7 @@ class LoomGuardedMemory:
         self._taint_canon = {}
         self._revoked = set()
         self._revoked_canon = set()
+        self._active_claim_ids_canon = set()
         self._tombstoned_claim_ids_canon = set()
         self._blocked_claim_ids_canon = set()
         self._tombstoned_pair_hashes = set()
@@ -746,6 +773,7 @@ class LoomGuardedMemory:
                 self._taint_canon,
                 self._revoked,
                 self._revoked_canon,
+                self._active_claim_ids_canon,
                 self._tombstoned_claim_ids_canon,
                 self._blocked_claim_ids_canon,
                 self._tombstoned_pair_hashes,
@@ -853,6 +881,7 @@ class LoomGuardedMemory:
                     _require(canon_src not in self._taint_canon and canon_src not in self._revoked_canon,
                              "WAL replay ADMIT from quarantined source")
                     _require(claim_id not in self._rows and claim_id not in self.memory.active_ids
+                             and canon_cid not in self._active_claim_ids_canon
                              and claim_id not in self.memory.cstar.tombstoned_skills
                              and canon_cid not in self._tombstoned_claim_ids_canon
                              and canon_cid not in self._blocked_claim_ids_canon,
@@ -885,6 +914,7 @@ class LoomGuardedMemory:
                     self._rows[claim_id] = _Row(
                         source_id, canon_src, event, fact, entry.commitment, p_hash, c_hash, w_hash
                     )
+                    self._active_claim_ids_canon.add(canon_cid)
                     _require(self.memory_root == rec["memory_root"], "WAL replay ADMIT memory_root mismatch")
                 elif op == "TAINT":
                     source_id = str(rec["source_id"])
@@ -895,6 +925,8 @@ class LoomGuardedMemory:
                     receipt = _receipt_from_json(raw_receipt)
                     _require(receipt.status == BLOCK and receipt.source_id == source_id,
                              "WAL replay invalid TAINT verdict")
+                    _require(_canon_id(receipt.claim_id) not in self._active_claim_ids_canon,
+                             "WAL replay TAINT claim collides with active claim")
                     self._blocked_claim_ids_canon.add(_canon_id(receipt.claim_id))
                     if canon_src not in self._taint_canon:
                         self._taint[source_id] = receipt
@@ -927,15 +959,15 @@ class LoomGuardedMemory:
                         _require(self.memory.hot_excise(sid) and self.store.excise_id(row.event),
                                  "WAL replay projection excision")
                         self._tombstoned_claim_ids_canon.add(_canon_id(sid))
+                        self._active_claim_ids_canon.discard(_canon_id(sid))
                         self._tombstoned_pair_hashes.add(row.pair_hash)
                         self._tombstoned_content_hashes.add(row.content_hash)
                         self._tombstoned_witness_keys.add(row.witness_key_hash)
                         del self._rows[sid]
                     if op == "EXCISE" or bool(rec.get("revoke_source", True)):
+                        self._revoked.add(source_id)
                         if canon_src in self._taint_canon:
                             self._revoked.add(self._taint_canon[canon_src])
-                        else:
-                            self._revoked.add(source_id)
                         for alias in [s for s in self._taint if _canon_id(s) == canon_src]:
                             self._revoked.add(alias)
                         self._revoked_canon.add(canon_src)
@@ -1024,6 +1056,7 @@ class LoomGuardedMemory:
             _check(
                 claim_id not in self._rows
                 and claim_id not in self.memory.active_ids
+                and canon_cid not in self._active_claim_ids_canon
                 and claim_id not in self.memory.cstar.tombstoned_skills
                 and canon_cid not in self._tombstoned_claim_ids_canon
                 and canon_cid not in self._blocked_claim_ids_canon,
@@ -1108,6 +1141,7 @@ class LoomGuardedMemory:
                     self._rows[claim_id] = _Row(
                         source_id, canon_src, event, fact, entry.commitment, p_hash, c_hash, w_hash
                     )
+                    self._active_claim_ids_canon.add(canon_cid)
                     cur_root = self.memory_root
                     fields_to_sign = dict(claim_id=claim_id, source_id=source_id, content_hash=c_hash,
                                           loom_witness_sha256=witness, memory_root=cur_root,
@@ -1130,11 +1164,40 @@ class LoomGuardedMemory:
                 except Exception:
                     # Roll back ALL projections atomically (WAL recovery or exact O(1) non-WAL undo; `W3-05-S02-F01`, CAP-10).
                     self._rows.pop(claim_id, None)
+                    self._active_claim_ids_canon.discard(canon_cid)
                     self._seq = prev_seq
                     if self._wal is not None:
                         if did_store or did_native or did_cell or did_mem:
                             self._reset_and_recover_from_wal_locked(best_effort_hwm=True)
                     else:
+                        if did_mem:
+                            rk_mem = f"skill_role:{claim_id}"
+                            nsid_mem = _canonical_identity_key(claim_id)
+                            nrk_mem = _canonical_identity_key(rk_mem)
+                            with self.memory._lock, self.memory.bm25._lock, self.memory.dense._lock, self.memory.cstar._lock:
+                                self.memory.bm25.hot_excise(claim_id, update_cstar=False)
+                                self.memory.dense.hot_excise(claim_id, update_cstar=False)
+                                self.memory.active_ids.discard(claim_id)
+                                if self.memory._active_norm_ids.get(nsid_mem) == claim_id:
+                                    self.memory._active_norm_ids.pop(nsid_mem, None)
+                                if self.memory._active_norm_roles.get(nrk_mem) == rk_mem:
+                                    self.memory._active_norm_roles.pop(nrk_mem, None)
+                                self.memory._drop_content_hash_locked(claim_id)
+                                if claim_id in self.memory.cstar.active_skills:
+                                    self.memory.cstar.active_skills.discard(claim_id)
+                                    self.memory.cstar.enrolled_ever.discard(claim_id)
+                                    self.memory.cstar.skill_roles.pop(claim_id, None)
+                                    if self.memory.cstar.role_owners.get(rk_mem) == claim_id:
+                                        self.memory.cstar.role_owners.pop(rk_mem, None)
+                                    claims_mem = self.memory.cstar.role_claims.get(rk_mem)
+                                    if claims_mem is not None:
+                                        claims_mem.discard(claim_id)
+                                        if not claims_mem:
+                                            self.memory.cstar.role_claims.pop(rk_mem, None)
+                                    self.memory.cstar._revision += 1
+                                self.memory._synced_cstar_rev = -1
+                                self.memory.bm25._synced_cstar_rev = -1
+                                self.memory.dense._synced_cstar_rev = -1
                         if did_native:
                             self._native.delete_one(skey)
                         if did_cell:
@@ -1228,6 +1291,7 @@ class LoomGuardedMemory:
             _check(
                 claim_id not in self._rows
                 and claim_id not in self.memory.active_ids
+                and canon_cid not in self._active_claim_ids_canon
                 and claim_id not in self.memory.cstar.tombstoned_skills
                 and canon_cid not in self._tombstoned_claim_ids_canon
                 and canon_cid not in self._blocked_claim_ids_canon,
@@ -1247,9 +1311,12 @@ class LoomGuardedMemory:
                             certificate=("excluded_point", exp, *verdict.certificate),
                         )
                 witness = _hash([_active_pins_digest_bytes().hex(), "synchronized_network", frame_digest, verdict])
-                return self._finalize_admission(
+                receipt = self._finalize_admission(
                     claim_id, source_id, key_text, value_text, "synchronized_network", witness, verdict
                 )
+                if verdict.status == BLOCK:
+                    frame.restore_updates(saved_edges, saved_bags)
+                return receipt
             except Exception:
                 frame.restore_updates(saved_edges, saved_bags)
                 raise
@@ -1330,7 +1397,10 @@ class LoomGuardedMemory:
                     set(self.store._excised_ids),
                     dict(self.store._excised_ranges),
                     set(self.store._gdpr_excised_keys),
+                    set(self.store._gdpr_erased_keys),
                     {k: set(v) for k, v in self.store._excised_payload_hashes.items()},
+                    self.store._fence._gen,
+                    dict(self.store._fence._active_pins),
                 )
             with self.cell._lock:
                 cell_snap = (
@@ -1338,13 +1408,28 @@ class LoomGuardedMemory:
                     dict(self.cell._live_map),
                     self.cell._ledger.to_dict(),
                 )
+            with self.memory._lock, self.memory.bm25._lock, self.memory.dense._lock, self.memory.cstar._lock:
+                mem_audit_snap = (
+                    self.memory.cstar.to_dict(),
+                    dict(self.memory._active_norm_ids),
+                    set(self.memory._tombstoned_norm_ids),
+                    dict(self.memory._active_norm_roles),
+                    set(self.memory._tombstoned_norm_roles),
+                    set(self.memory._tombstoned_content_hashes),
+                    set(self.memory._synced_cstar_dead),
+                    set(self.memory._synced_cstar_dead_roles),
+                    dict(self.memory._id_to_content_hash),
+                    {k: set(v) for k, v in self.memory._content_hash_to_ids.items()},
+                )
             mem_copy = copy.deepcopy(self.memory)
             mem_copy.bm25.cstar = mem_copy.dense.cstar = mem_copy.cstar
             non_wal_backup = (
                 mem_copy,
+                mem_audit_snap,
                 store_snap,
                 cell_snap,
                 dict(self._rows),
+                set(self._active_claim_ids_canon),
             )
         removed_commitments: list[tuple[bytes, bytes]] = []
         steps = []
@@ -1365,6 +1450,7 @@ class LoomGuardedMemory:
                          k.hex() in self.cell._ledger.tombstoned_skills and
                          row.event in self.store._excised_ids, "missing tombstone")
                 del self._rows[sid]
+                self._active_claim_ids_canon.discard(_canon_id(sid))
                 new_cid_tombs.append(_canon_id(sid))
                 new_pair_tombs.append(row.pair_hash)
                 new_content_tombs.append(row.content_hash)
@@ -1428,9 +1514,38 @@ class LoomGuardedMemory:
             if self._wal is not None:
                 self._reset_and_recover_from_wal_locked(best_effort_hwm=True)
             elif non_wal_backup is not None:
-                mem_copy, store_snap, cell_snap, rows_copy = non_wal_backup
+                mem_copy, mem_audit_snap, store_snap, cell_snap, rows_copy, active_cids_copy = non_wal_backup
+                (
+                    cstar_dict,
+                    active_norm_ids,
+                    tomb_norm_ids,
+                    active_norm_roles,
+                    tomb_norm_roles,
+                    tomb_ch,
+                    synced_dead,
+                    synced_dead_roles,
+                    id_to_ch,
+                    ch_to_ids,
+                ) = mem_audit_snap
+                restored_cstar = type(self.memory.cstar).from_dict(cstar_dict)
+                mem_copy.cstar = restored_cstar
+                mem_copy.bm25.cstar = restored_cstar
+                mem_copy.dense.cstar = restored_cstar
+                mem_copy._active_norm_ids = active_norm_ids
+                mem_copy._tombstoned_norm_ids = tomb_norm_ids
+                mem_copy._active_norm_roles = active_norm_roles
+                mem_copy._tombstoned_norm_roles = tomb_norm_roles
+                mem_copy._tombstoned_content_hashes = tomb_ch
+                mem_copy._synced_cstar_dead = synced_dead
+                mem_copy._synced_cstar_dead_roles = synced_dead_roles
+                mem_copy._id_to_content_hash = id_to_ch
+                mem_copy._content_hash_to_ids = ch_to_ids
+                mem_copy._synced_cstar_rev = restored_cstar.revision
+                mem_copy.bm25._synced_cstar_rev = restored_cstar.revision
+                mem_copy.dense._synced_cstar_rev = restored_cstar.revision
                 self.memory = mem_copy
                 self._rows = rows_copy
+                self._active_claim_ids_canon = active_cids_copy
                 with self.cell._lock:
                     c_state, c_live_map, c_ledger_dict = cell_snap
                     self.cell._state = c_state
@@ -1444,7 +1559,10 @@ class LoomGuardedMemory:
                         self.store._excised_ids,
                         self.store._excised_ranges,
                         self.store._gdpr_excised_keys,
+                        self.store._gdpr_erased_keys,
                         self.store._excised_payload_hashes,
+                        self.store._fence._gen,
+                        self.store._fence._active_pins,
                     ) = store_snap
                 for key, comm in reversed(removed_commitments):
                     self._dead.delete_one(key)

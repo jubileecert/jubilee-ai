@@ -210,7 +210,11 @@ class TestWave4SurgicalClosures(unittest.TestCase):
         # 1) DeepCompositionalBankV2 explicit single-node role tombstone
         c_exp = CStarTwoPhaseSemilattice()
         db_exp = DeepCompositionalBankV2(frames=(fr0,), cstar=c_exp)
-        self.assertTrue(db_exp.enroll_sidecar(sc, lane=SkillLane.CONTENT, role_key="role_explicit", check_cstar=False))
+        self.assertTrue(
+            db_exp.enroll_sidecar(
+                sc, lane=SkillLane.CONTENT, role_key="role_explicit", check_cstar=False, _allow_pre_ledger_stage=True
+            )
+        )
         c_exp.enroll("sk_a", role_key="role_explicit")
         c_exp.excise("sk_a")
         delta_exp, fired_exp = db_exp.compose_layer_delta(0, np.ones(4, dtype=np.float32), {})
@@ -220,7 +224,11 @@ class TestWave4SurgicalClosures(unittest.TestCase):
         # 2) DeepCompositionalBankV2 CRDT-derived role tombstone
         c_d1 = CStarTwoPhaseSemilattice()
         db_crdt = DeepCompositionalBankV2(frames=(fr0,), cstar=c_d1)
-        self.assertTrue(db_crdt.enroll_sidecar(sc, lane=SkillLane.CONTENT, role_key="role_crdt", check_cstar=False))
+        self.assertTrue(
+            db_crdt.enroll_sidecar(
+                sc, lane=SkillLane.CONTENT, role_key="role_crdt", check_cstar=False, _allow_pre_ledger_stage=True
+            )
+        )
         c_d1.enroll("sk_a", role_key="role_crdt")
         c_d2 = CStarTwoPhaseSemilattice()
         c_d2.excise("sk_a")

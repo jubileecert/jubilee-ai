@@ -36,8 +36,23 @@ def _req(cond: bool, msg: str) -> None:
         raise ValueError(msg)
 
 
+def _canonicalize_json_obj(obj: object) -> object:
+    if isinstance(obj, bool) or obj is None or isinstance(obj, (int, str)):
+        return obj
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError(f"Non-finite float not permitted in canonical digest: {obj!r}")
+        return 0.0 if obj == 0.0 else obj
+    if isinstance(obj, dict):
+        return {k: _canonicalize_json_obj(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_canonicalize_json_obj(v) for v in obj]
+    return obj
+
+
 def _sha256_canonical(obj: object) -> str:
-    raw = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    canon = _canonicalize_json_obj(obj)
+    raw = json.dumps(canon, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -126,6 +141,8 @@ def _positive_diagonal_qr(mat: np.ndarray) -> np.ndarray:
 
 
 def _lowdin_polar_and_h(mat: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    if isinstance(mat, np.ma.MaskedArray):
+        raise ValueError("Matrix must not be a MaskedArray.")
     m = np.asarray(mat, dtype=np.float64)
     _req(m.ndim == 2 and m.shape[0] >= m.shape[1] >= 1, "Matrix must have shape (d, K) with d >= K >= 1.")
     _req(bool(np.all(np.isfinite(m))), "Matrix must contain only finite entries.")
@@ -162,22 +179,31 @@ def audit_lowdin_vs_qr_optimality(
     perm: Optional[Sequence[int]] = None,
 ) -> LowdinOptimalityReport:
     """Certify V8-M09/M10 Fan-Hoffman Frobenius gap identity & S_K equivariance vs QR."""
+    if isinstance(mat, np.ma.MaskedArray):
+        raise ValueError("Matrix must not be a MaskedArray.")
     m = np.asarray(mat, dtype=np.float64)
     _req(m.ndim == 2 and m.shape[0] >= m.shape[1] >= 1, "Matrix must have shape (d, K) with d >= K >= 1.")
     _req(bool(np.all(np.isfinite(m))), "Matrix must contain only finite entries.")
     k = m.shape[1]
-    w_star, h_mat = _lowdin_polar_and_h(m)
-    q_qr = _positive_diagonal_qr(m)
-
-    low_loss_sq = float(np.sum((w_star - m) ** 2))
-    qr_loss_sq = float(np.sum((q_qr - m) ** 2))
-    diff = q_qr - w_star
-    # Exact square-root-free Fan-Hoffman identity: ||W - M||_F^2 - ||W* - M||_F^2 = tr((W-W*) H (W-W*)^T)
-    fh_gap = float(np.trace(diff @ h_mat @ diff.T))
-    gap_resid = abs((qr_loss_sq - low_loss_sq) - fh_gap)
-
     scale = float(np.max(np.abs(m)))
+    _req(math.isfinite(scale) and scale > 0.0, "Matrix is identically zero or non-finite.")
     m_scaled = m / scale
+    w_star, h_mat = _lowdin_polar_and_h(m)
+    q_qr = _positive_diagonal_qr(m_scaled)
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        low_loss_sq = float(np.sum((w_star - m) ** 2))
+        qr_loss_sq = float(np.sum((q_qr - m) ** 2))
+    diff = q_qr - w_star
+    # Scale-invariant cancellation-free Frobenius gap:
+    #   ||Q - M||_F^2 - ||W* - M||_F^2 = 2 * tr((W* - Q)^T M) = tr((Q - W*) H (Q - W*)^T)
+    h_scaled = h_mat / scale
+    fh_gap_scaled = float(np.trace(diff @ h_scaled @ diff.T))
+    delta_loss_scaled = float(2.0 * np.sum((w_star - q_qr) * m_scaled))
+    fh_gap = float(fh_gap_scaled * scale)
+    delta_loss_exact = float(delta_loss_scaled * scale)
+    gap_resid = abs(delta_loss_exact - fh_gap)
+
     gram_s = m_scaled.T @ m_scaled
     off_diag = gram_s - np.diag(np.diag(gram_s))
     gram_diag = bool(np.max(np.abs(off_diag)) <= 1e-11)
@@ -190,7 +216,7 @@ def audit_lowdin_vs_qr_optimality(
 
     m_perm = m[:, perm_idx]
     w_perm, _ = _lowdin_polar_and_h(m_perm)
-    q_perm = _positive_diagonal_qr(m_perm)
+    q_perm = _positive_diagonal_qr(m_scaled[:, perm_idx])
     low_perm_err = float(np.max(np.abs(w_perm - w_star[:, perm_idx])))
     qr_perm_err = float(np.max(np.abs(q_perm - q_qr[:, perm_idx])))
     gram_err = float(np.max(np.abs(w_star.T @ w_star - np.eye(k))))
@@ -201,7 +227,7 @@ def audit_lowdin_vs_qr_optimality(
         fan_hoffman_gap_exact=fh_gap,
         gap_identity_residual=gap_resid,
         gram_is_diagonal=gram_diag,
-        lowdin_strictly_beats_qr=(qr_loss_sq > low_loss_sq + 1e-12),
+        lowdin_strictly_beats_qr=bool(fh_gap_scaled > 1e-12 and delta_loss_scaled > 1e-12),
         lowdin_perm_max_err=low_perm_err,
         qr_perm_max_err=qr_perm_err,
         lowdin_gram_identity_err=gram_err,
@@ -439,10 +465,21 @@ def fano_subspace_minimax_rate(
     eigengap_g: float = 1.0,
 ) -> float:
     """Rate-sharp capped Fano-Grassmann RMS/spectral sin-Theta floor (V8-M19/M20)."""
-    _req(1 <= rank_r < dim_p, "Require 1 <= rank_r < dim_p.")
-    _req(n_tenants >= 1 and mu_gdp > 0.0 and eigengap_g > 0.0, "Positive N, mu, eigengap required.")
-    raw = math.sqrt(float(rank_r * (dim_p - rank_r))) / (float(n_tenants) * float(mu_gdp) * float(eigengap_g))
-    return min(1.0, raw)
+    r = require_strict_int(rank_r, "rank_r", min_value=1)
+    p = require_strict_int(dim_p, "dim_p", min_value=2)
+    _req(r < p, "Require 1 <= rank_r < dim_p.")
+    n = require_strict_int(n_tenants, "n_tenants", min_value=1)
+    mu = require_finite_float(mu_gdp, "mu_gdp", min_value=0.0, strict_min=True)
+    g = require_finite_float(eigengap_g, "eigengap_g", min_value=0.0, strict_min=True)
+    log_raw = (
+        0.5 * (math.log(r) + math.log(p - r))
+        - math.log(n)
+        - math.log(mu)
+        - math.log(g)
+    )
+    if log_raw >= 0.0:
+        return 1.0
+    return math.exp(log_raw)
 
 
 def audit_wire_release_gate(
@@ -546,8 +583,10 @@ class ShiryayevRobertsCUSUMDetector:
     @classmethod
     def _step_sr_log(cls, prev_sr_log: float, ticks: int) -> float:
         x = ticks / cls.TICK_SCALE
-        if math.isinf(prev_sr_log):
+        if prev_sr_log == -math.inf:
             return x
+        if prev_sr_log == math.inf:
+            return math.inf
         if prev_sr_log > 0.0:
             return x + prev_sr_log + math.log1p(math.exp(-prev_sr_log))
         return x + math.log1p(math.exp(prev_sr_log))
@@ -592,7 +631,7 @@ class ShiryayevRobertsCUSUMDetector:
         return RenewalDetectorStatus(
             candidate_id=candidate_id,
             cusum_log_ticks=w_ticks,
-            sr_log_ticks=sr_log if not math.isinf(sr_log) else 0.0,
+            sr_log_ticks=sr_log if sr_log != -math.inf else 0.0,
             threshold_log_ticks=self._thresh_ticks,
             born=born,
             birth_episode_index=birth_idx,
@@ -687,7 +726,7 @@ class ShiryayevRobertsCUSUMDetector:
         return RenewalDetectorStatus(
             candidate_id=candidate_id,
             cusum_log_ticks=w_ticks,
-            sr_log_ticks=sr_log if not math.isinf(sr_log) else 0.0,
+            sr_log_ticks=sr_log if sr_log != -math.inf else 0.0,
             threshold_log_ticks=self._thresh_ticks,
             born=born,
             birth_episode_index=birth_idx,
@@ -942,13 +981,19 @@ def forced_collision_disturbance_trajectory(
         best_face = f_neg
     v_eng = (1 if best_sigma > 0.0 else -1) * fv + fa * ft
     brake_time = (v_eng / fb) if v_eng > 0 else Fraction(0)
+    def _frac_to_signed_float_safe(q: Fraction) -> float:
+        try:
+            return float(q)
+        except OverflowError:
+            return math.inf if q.numerator > 0 else -math.inf
+
     return {
         "worst_face_sigma": best_sigma,
         "exact_radius_r_t": _fraction_to_float_up(best_face),
-        "margin_h_minus_r_t": float(fh - best_face),
+        "margin_h_minus_r_t": _frac_to_signed_float_safe(fh - best_face),
         "pre_accel_signal": best_sigma * float(fa),
         "post_disturbance_signal": best_sigma * float(plant.disturbance_d),
-        "peak_time_s": float(ft + brake_time),
+        "peak_time_s": _frac_to_signed_float_safe(ft + brake_time),
     }
 
 
@@ -1114,7 +1159,10 @@ def certify_omega_pareto_frontier(
         _validate_perf_vector(comp.perf, f"competitors[{idx_c}].perf")
 
     all_inv = set(OMEGA_INVARIANTS).issubset(reference.invariants)
-    lb_respected = all(x >= lb - 1e-9 for x, lb in zip(ref_perf, lbs))
+    lb_respected = all(
+        (x >= lb - 1e-12 * abs(lb)) if lb < 0.0 else (x >= max(0.0, lb - 1e-12 * abs(lb)))
+        for x, lb in zip(ref_perf, lbs)
+    )
     non_dom = True
     for comp in competitors:
         # Any competitor that does NOT escape any of the 4 Proverbs 30 axes (i.e. frame <= ref_frame
@@ -1123,7 +1171,15 @@ def certify_omega_pareto_frontier(
         if no_escape and strictly_dominates(comp, reference):
             non_dom = False
             break
-    sharp = all_inv and lb_respected and non_dom and all(abs(x - lb) <= 1e-9 for x, lb in zip(ref_perf, lbs))
+    sharp = (
+        all_inv
+        and lb_respected
+        and non_dom
+        and all(
+            (abs(x) <= 1e-12 if abs(lb) <= 1e-12 else abs(x - lb) <= 1e-9 * abs(lb))
+            for x, lb in zip(ref_perf, lbs)
+        )
+    )
     ratios: Dict[str, float] = {}
     for axis, val, lb in zip(OMEGA_AXES, ref_perf, lbs):
         ratios[axis] = 1.0 if abs(lb) <= 1e-12 and abs(val) <= 1e-12 else (

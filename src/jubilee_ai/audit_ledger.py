@@ -1157,18 +1157,16 @@ class CStarTwoPhaseSemilattice:
             return self.role_owners.get(role_key)
 
     def _is_role_tombstoned_locked(self, role_key: str) -> bool:
-        """Pure derived role-tombstone predicate preserving G-Set CRDT 3-replica associativity (`W2-05-S06-F04`).
+        """Pure derived role-tombstone predicate preserving G-Set CRDT 3-replica associativity & monotonicity (`W5-02-S05-F01`).
 
-        A role is tombstoned iff it was explicitly tombstoned OR its canonical winner (`min(role_claims[role])`)
-        has been tombstoned or graduated, without mutating the `tombstoned_roles` G-Set during `join()`.
+        A role is tombstoned iff it was explicitly tombstoned OR ANY skill that ever claimed it
+        (`role_claims[role]`) has been tombstoned or graduated, without mutating `tombstoned_roles` during `join()`.
         """
         if role_key in self.tombstoned_roles:
             return True
         claims = self.role_claims.get(role_key)
-        if claims:
-            winner = min(claims)
-            if winner in self.tombstoned_skills or winner in self.graduated_skills:
-                return True
+        if claims and (claims & (self.tombstoned_skills | self.graduated_skills)):
+            return True
         return False
 
     def is_role_tombstoned(self, role_key: str) -> bool:
@@ -1250,9 +1248,11 @@ class CStarTwoPhaseSemilattice:
             return True, "ADMITTED"
 
     def excise(self, skill_id: str) -> bool:
-        """Permanently excise `skill_id` and tombstone its skill ID plus its owned role (if any).
+        """Permanently excise `skill_id` and tombstone its skill ID plus every role it claimed (if any).
 
         Never tombstones an unowned synthetic `skill_role:{ghost}` for a never-enrolled skill (`F1.2`).
+        Retires any displaced active peer sharing a tombstoned role into `sticky_refused_skills` so
+        `validate_invariants()` and self-join idempotence hold unconditionally (`W5-02-S05-F01`).
         """
         sid = _guards_require_utf8_str(skill_id, "skill_id", allow_empty=False)
         with self._lock:
@@ -1260,11 +1260,26 @@ class CStarTwoPhaseSemilattice:
             self.tombstoned_skills.add(sid)
             self.sticky_refused_skills.discard(sid)
             self.active_skills.discard(sid)
+            affected_roles: Set[str] = set()
             role = self.skill_roles.pop(sid, None)
             if role is not None:
-                self.tombstoned_roles.add(role)
-                if self.role_owners.get(role) == sid:
-                    del self.role_owners[role]
+                affected_roles.add(role)
+            for rk, claims in self.role_claims.items():
+                if sid in claims:
+                    affected_roles.add(rk)
+            for rk in affected_roles:
+                self.tombstoned_roles.add(rk)
+                self.role_owners.pop(rk, None)
+                for other_sid in self.role_claims.get(rk, ()):
+                    if other_sid == sid:
+                        continue
+                    if other_sid in self.active_skills:
+                        self.active_skills.discard(other_sid)
+                        other_role = self.skill_roles.pop(other_sid, None)
+                        if other_role is not None and self.role_owners.get(other_role) == other_sid:
+                            del self.role_owners[other_role]
+                    if other_sid not in self.tombstoned_skills and other_sid not in self.graduated_skills:
+                        self.sticky_refused_skills.add(other_sid)
             self._revision += 1
             return was_active
 
@@ -1276,11 +1291,26 @@ class CStarTwoPhaseSemilattice:
             self.graduated_skills.add(sid)
             self.sticky_refused_skills.discard(sid)
             self.active_skills.discard(sid)
+            affected_roles: Set[str] = set()
             role = self.skill_roles.pop(sid, None)
             if role is not None:
-                self.tombstoned_roles.add(role)
-                if self.role_owners.get(role) == sid:
-                    del self.role_owners[role]
+                affected_roles.add(role)
+            for rk, claims in self.role_claims.items():
+                if sid in claims:
+                    affected_roles.add(rk)
+            for rk in affected_roles:
+                self.tombstoned_roles.add(rk)
+                self.role_owners.pop(rk, None)
+                for other_sid in self.role_claims.get(rk, ()):
+                    if other_sid == sid:
+                        continue
+                    if other_sid in self.active_skills:
+                        self.active_skills.discard(other_sid)
+                        other_role = self.skill_roles.pop(other_sid, None)
+                        if other_role is not None and self.role_owners.get(other_role) == other_sid:
+                            del self.role_owners[other_role]
+                    if other_sid not in self.tombstoned_skills and other_sid not in self.graduated_skills:
+                        self.sticky_refused_skills.add(other_sid)
             self._revision += 1
             return was_active
 
@@ -1338,11 +1368,12 @@ class CStarTwoPhaseSemilattice:
 
                 dead_skills = out.tombstoned_skills | out.graduated_skills
                 role_winner: Dict[str, str] = {r: min(sids) for r, sids in out.role_claims.items()}
-                # Derive effective dead roles purely from the 6 G-Sets (never mutating `out.tombstoned_roles`!)
-                # so join() stays unconditionally associative while closing cross-replica excise role resurrection (`W2-05-S06-F04`).
+                # Derive effective dead roles monotonically from the 6 G-Sets via G-Set intersection
+                # (never mutating `out.tombstoned_roles`!) so join() stays unconditionally associative
+                # while guaranteeing zero derived-role resurrection (`W5-02-S05-F01`).
                 effective_dead_roles: Set[str] = set(out.tombstoned_roles)
-                for role_k, winner in role_winner.items():
-                    if winner in dead_skills:
+                for role_k, sids in out.role_claims.items():
+                    if sids & dead_skills:
                         effective_dead_roles.add(role_k)
                 derived_refused: Set[str] = set(out.refused_history)
                 for role_k, sids in out.role_claims.items():
@@ -1443,7 +1474,10 @@ class CStarTwoPhaseSemilattice:
                 if role in self.tombstoned_roles or self.role_owners.get(role) != sid:
                     return False
                 claims = self.role_claims.get(role)
-                if not claims or sid not in claims or min(claims) != sid:
+                if not claims or sid not in claims or min(claims) != sid or (claims & dead):
+                    return False
+            for role_k, claims in self.role_claims.items():
+                if (role_k in self.tombstoned_roles or (claims & dead)) and (claims & self.active_skills):
                     return False
             return True
 
@@ -1658,13 +1692,15 @@ class AtomicWALStore:
         *,
         min_seq: Optional[int] = None,
         min_tx: Optional[int] = None,
+        require_outer_aligned: bool = False,
     ) -> bool:
         """Return True iff a genuine checksum-valid `CATHDEL1` frame with monotonic `(seq, tx_id)`
         begins at or after `start_search`.
 
         Bounded by a linear `2 * len(raw)` SHA-256 work budget to prevent `O(N^2)` CPU DoS (`W01-A02-F06`).
-        Enforcing monotonic `(min_seq, min_tx)` distinguishes genuine subsequent outer frames (`W2-07-S04-F01`)
-        from nested lower-epoch inner `CATHDEL1` batch payloads inside a torn EOF frame (`W2-05-S06-F05`).
+        Enforcing monotonic `(min_seq, min_tx)` (or outer stream alignment when frame 0's header is unverified,
+        `W5-02-S05-F06`) distinguishes genuine subsequent outer frames (`W2-07-S04-F01`) from nested
+        lower-epoch inner `CATHDEL1` batch payloads inside a torn EOF frame (`W2-05-S06-F05`).
         """
         hdr_len = len(DELTA_MAGIC) + 20
         total = len(raw)
@@ -1686,7 +1722,24 @@ class AtomicWALStore:
                         body = raw[idx : idx + body_len]
                         stored_sha = raw[idx + body_len : idx + frame_len]
                         if hmac.compare_digest(hashlib.sha256(body).digest(), stored_sha):
-                            return True
+                            if not require_outer_aligned:
+                                return True
+                            nxt_pos = idx + frame_len
+                            tail_after = raw[nxt_pos:]
+                            if AtomicWALStore._is_torn_magic_tail(tail_after):
+                                return True
+                            if tail_after.startswith(DELTA_MAGIC) and len(tail_after) >= hdr_len + 32:
+                                s2, t2, p2 = struct.unpack("<QQI", raw[nxt_pos + len(DELTA_MAGIC) : nxt_pos + hdr_len])
+                                f2_len = hdr_len + p2 + 32
+                                if int(s2) > int(s) and int(t2) > int(t) and nxt_pos + f2_len <= total:
+                                    b2_len = hdr_len + p2
+                                    if hashed_bytes + b2_len <= max_hash_budget:
+                                        hashed_bytes += b2_len
+                                        if hmac.compare_digest(
+                                            hashlib.sha256(raw[nxt_pos : nxt_pos + b2_len]).digest(),
+                                            raw[nxt_pos + b2_len : nxt_pos + f2_len],
+                                        ):
+                                            return True
             idx = raw.find(DELTA_MAGIC, idx + 1)
         return False
 
@@ -1737,17 +1790,19 @@ class AtomicWALStore:
             frame_len = hdr_len + pay_len + 32
             min_s: Optional[int] = None
             min_t: Optional[int] = None
+            req_outer = False
             if frames:
                 last_seq, last_tx, _ = frames[-1]
                 if int(seq) == last_seq + 1 and int(tx_id) == last_tx + 1:
                     min_s, min_t = int(seq) + 1, int(tx_id) + 1
                 else:
                     min_s, min_t = last_seq + 1, last_tx + 1
-            elif int(seq) < (1 << 48) and int(tx_id) < (1 << 48):
-                min_s, min_t = int(seq) + 1, int(tx_id) + 1
+            else:
+                # Frame 0 header is unauthenticated: do not trust its seq/tx_id to suppress intact frame 1 (`W5-02-S05-F06`)
+                req_outer = True
             if pos + frame_len > total:
                 if AtomicWALStore._has_later_valid_delta_frame(
-                    raw, pos + len(DELTA_MAGIC), min_seq=min_s, min_tx=min_t
+                    raw, pos + len(DELTA_MAGIC), min_seq=min_s, min_tx=min_t, require_outer_aligned=req_outer
                 ):
                     raise ValueError(
                         f"WAL_DELTA_CORRUPTED: mid-log length corruption at offset {pos} (pay_len={pay_len})."
@@ -1757,7 +1812,7 @@ class AtomicWALStore:
             stored_sha = raw[pos + hdr_len + pay_len : pos + frame_len]
             if not hmac.compare_digest(hashlib.sha256(body).digest(), stored_sha):
                 if AtomicWALStore._has_later_valid_delta_frame(
-                    raw, pos + len(DELTA_MAGIC), min_seq=min_s, min_tx=min_t
+                    raw, pos + len(DELTA_MAGIC), min_seq=min_s, min_tx=min_t, require_outer_aligned=req_outer
                 ):
                     raise ValueError(
                         f"WAL_DELTA_CORRUPTED: checksum mismatch with intact subsequent frame at offset {pos}."
@@ -1792,6 +1847,15 @@ class AtomicWALStore:
         frame = self.encode_delta_frame(seq, tx_i, payload)
         frame_sha = sha256_bytes(frame)
         with self._exclusive_store_lock():
+            # Clean any pre-decision unanchored genesis WAL/delta artifacts before reading HWM (`W5-02-S05-F03`)
+            if (
+                self.external_anchor is not None
+                and not self.state_path.exists()
+                and not self.hwm_path.exists()
+                and (self.wal_path.exists() or self.delta_path.exists())
+                and self.external_anchor.read_anchor(self._store_key) is None
+            ):
+                self._recover_locked()
             # Unconditionally enforce HWM monotonicity even on default-argument calls (`W1-11-S06-F08`)
             cur_anchor = self._read_hwm_anchor_locked(fail_on_corrupt=True)
             snap_ep: Optional[int] = None
@@ -1803,6 +1867,10 @@ class AtomicWALStore:
                 )
                 if tx_i < snap_ep:
                     raise ValueError(f"commit_epoch ({tx_i}) cannot be less than snapshot_epoch ({snap_ep}).")
+            if self.external_anchor is not None and snap_ep is None:
+                raise ValueError(
+                    "EXTERNAL_ANCHOR_REQUIRED: append_delta_frame under external_anchor requires snapshot_epoch or tip_digest."
+                )
             if cur_anchor is not None:
                 if tx_i < cur_anchor[1]:
                     raise ValueError(
@@ -2011,6 +2079,21 @@ class AtomicWALStore:
                     )
                 except BaseException:
                     self._delta_tail_cache = None
+                    if is_genesis_delta:
+                        # Mirror commit_image() genesis rollback (`W5-02-S05-F03`, `W5-04-S02-F05`):
+                        # if neither external anchor nor local epoch.hwm committed, unlink unanchored genesis events.wal!
+                        _unknown = object()
+                        cur_after: Any = _unknown
+                        try:
+                            cur_after = self._read_hwm_anchor_locked(
+                                fail_on_corrupt=False,
+                                allow_missing_ext_on_genesis=True,
+                            )
+                        except Exception:
+                            cur_after = _unknown
+                        if cur_after is None:
+                            self._unlink_safe(self.delta_path)
+                            _fsync_dir_if_posix(self.work_dir)
                     raise
         return frame_sha
 
@@ -2853,6 +2936,10 @@ class AtomicWALStore:
         resolved_tip = img_sha if tip_digest is None else _guards_require_utf8_str(tip_digest, "tip_digest")
         if resolved_tip and not resolved_tip.isascii():
             raise ValueError("tip_digest must be ASCII.")
+        if self.schema_domain != "ledger" and resolved_tip not in ("", img_sha):
+            raise ValueError(
+                "INVALID_TIP_DIGEST: non-ledger AtomicWALStore requires tip_digest to be None, '', or sha256(image_bytes)."
+            )
         wal_rec = self.encode_wal_record(
             tx_id_int,
             img_bytes,
@@ -2863,6 +2950,12 @@ class AtomicWALStore:
         with self._exclusive_store_lock():
             if (
                 self.wal_path.exists()
+                or (
+                    self.external_anchor is not None
+                    and self.delta_path.exists()
+                    and not self.state_path.exists()
+                    and not self.hwm_path.exists()
+                )
                 or any(self.work_dir.glob("wal.tmp*"))
                 or any(self.work_dir.glob("state.tmp*"))
                 or any(self.work_dir.glob("epoch.hwm.tmp*"))
@@ -3004,17 +3097,21 @@ class AtomicWALStore:
         ext_anchor: Optional[Tuple[int, int, str]] = (
             self.external_anchor.read_anchor(self._store_key) if self.external_anchor is not None else None
         )
-        # Pre-decision genesis crash under external anchor (`W2-07-S05-F02`):
-        # wal.log was staged before the very first external anchor publish (no state.bin, epoch.hwm, events.wal, or external anchor).
+        # Pre-decision genesis crash under external anchor (`W2-07-S05-F02`, `W5-02-S05-F03`):
+        # wal.log and/or events.wal was staged before the very first external anchor publish
+        # (no state.bin, epoch.hwm, or external anchor).
         if (
             self.external_anchor is not None
             and ext_anchor is None
-            and self.wal_path.exists()
             and not self.state_path.exists()
             and not hwm_existed
-            and not self.delta_path.exists()
+            and (self.wal_path.exists() or self.delta_path.exists())
         ):
-            self._unlink_safe(self.wal_path)
+            if self.wal_path.exists():
+                self._unlink_safe(self.wal_path)
+            if self.delta_path.exists():
+                self._unlink_safe(self.delta_path)
+            self._delta_tail_cache = None
             _fsync_dir_if_posix(self.work_dir)
             self._last_recovery_corrupt = False
             self._last_hwm_anchor = None
@@ -3093,6 +3190,12 @@ class AtomicWALStore:
             if hwm_commit_ep is not None and valid_state_epoch < hwm_commit_ep:
                 # Committed epoch lives ahead in events.wal: NEVER replace hwm_tip with snapshot tip or ''!
                 seal_tip = hwm_tip
+            elif (
+                hwm_commit_ep is not None
+                and valid_state_epoch == hwm_commit_ep
+                and hwm_tip == self._EMPTY_TIP_PLACEHOLDER_SHA
+            ):
+                seal_tip = hwm_tip
             elif self.schema_domain != "ledger" or (pre_apply_anchor_validator is not None or pre_apply_validator is not None):
                 seal_tip = valid_state_tip
             else:
@@ -3160,6 +3263,13 @@ class AtomicWALStore:
                             next_comm_ep = max(wal_epoch, hwm_commit_ep or 0)
                             if hwm_commit_ep is not None and wal_epoch < hwm_commit_ep:
                                 # Preserve committed delta tip at hwm_commit_ep — NEVER pair wal_tip with hwm_commit_ep!
+                                seal_tip = hwm_tip
+                            elif (
+                                hwm_commit_ep is not None
+                                and wal_epoch == hwm_commit_ep
+                                and hwm_tip == self._EMPTY_TIP_PLACEHOLDER_SHA
+                            ):
+                                # Preserve placeholder tip published for commit_image(..., tip_digest="") under ExternalAnchor (`W5-02-S05-F02`).
                                 seal_tip = hwm_tip
                             elif self.schema_domain != "ledger" or (
                                 pre_apply_anchor_validator is not None or pre_apply_validator is not None

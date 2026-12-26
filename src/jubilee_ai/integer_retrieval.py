@@ -60,6 +60,7 @@ else:
 B: int = 1 << 15
 S: int = 1 << 30
 Q: int = 1 << 36
+SCORE_LIMIT: int = Q + 8192  # Exact max |round(dot / 2^24)| for Q30 rays bounded by 2^30 + 64
 F: int = 1 << 24
 MAX64: int = (1 << 63) - 1
 MAX_D: int = 4096
@@ -532,7 +533,7 @@ def dense36(
     refined_count = 0
 
     # Fast direct full-refinement path only when ungated, k >= n, and floor cannot prune.
-    if not gated and k >= n and floor <= -Q:
+    if not gated and k >= n and floor <= -SCORE_LIMIT:
         all_idx = np.arange(n, dtype=np.intp)
         refined_count = _refine_indices(matrix, rows, xq, all_idx, exact_scores, refined_mask)
         return _select_topk(all_idx, exact_scores, k, floor), refined_count
@@ -712,7 +713,7 @@ class IntegerHybridMemory:
         scan: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None,
     ) -> None:
         self.dim = integer(dim_e, 1, MAX_D)
-        self._floor = integer(dense_floor_q36, -Q, Q)
+        self._floor = integer(dense_floor_q36, -SCORE_LIMIT, SCORE_LIMIT + 1)
         self._bm = integer(bm25_floor_q24, 0, MAX64)
         _validate_scan_config(scan_mode, scan)
         self._scan_mode = scan_mode
@@ -1133,9 +1134,6 @@ class _SkillEntry:
     role: str
     centroid: Split
     key_hashes: frozenset[int]
-
-
-SCORE_LIMIT = Q + 8192  # Exact max |round(dot / 2^24)| for Q30 rays bounded by 2^30 + 64
 
 
 class TwoStageKeyHashArgusRouter:

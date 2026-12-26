@@ -250,6 +250,17 @@ def chord_bound(a: int, c: int, q2: int, r2: int, lo: int, hi: int) -> int:
     """
     if c <= 0:
         raise ValueError("positive squared pole norm required")
+    if q2 < 0 or r2 < 0:
+        raise ValueError("squared norms q2 and r2 must be non-negative")
+    if lo > hi:
+        raise ValueError("projection interval must satisfy lo <= hi")
+    if a * a > c * q2:
+        raise ValueError("Cauchy-Schwarz violated: a*a > c*q2")
+    p_max = math.isqrt(c * r2)
+    if lo > p_max or hi < -p_max:
+        raise ValueError(
+            "Cauchy-Schwarz violated: projection interval disjoint from [-sqrt(c*r2), sqrt(c*r2)]"
+        )
     target = _signsq(a) * r2
     if _signsq(lo) * q2 > target:
         p = lo
@@ -740,6 +751,8 @@ def make_epoch0_public_basis(
 
     Returns ``(basis_f64, poles_i16)`` (both immutable read-only arrays).
     """
+    if isinstance(public_anchor_embeddings, np.ma.MaskedArray):
+        raise ValueError("public_anchor_embeddings must not be a MaskedArray")
     arr = np.asarray(public_anchor_embeddings, dtype=np.float64)
     if arr.ndim != 2 or arr.shape[0] < 1 or not np.isfinite(arr).all():
         raise ValueError("public_anchor_embeddings must be a finite 2D array (M, dim)")
@@ -750,17 +763,18 @@ def make_epoch0_public_basis(
         raise ValueError("n_poles must be positive int")
     if type(subspace_dim) is not int or not 1 <= subspace_dim <= d:
         raise ValueError(f"subspace_dim must be int in [1, {d}]")
-    if type(seed) is not int:
-        raise ValueError("seed must be int")
+    if type(seed) is not int or not -(1 << 63) <= seed < (1 << 63):
+        raise ValueError("seed must be signed 64-bit int")
     if type(skip_mean_axis) is not bool:
         raise ValueError("skip_mean_axis must be bool")
 
-    # Row-normalize public anchors before SVD so every anchor has unit weight
-    row_norms = np.linalg.norm(arr, axis=1, keepdims=True)
-    valid = row_norms[:, 0] > 0.0
+    # Row-normalize public anchors before SVD with overflow/underflow-safe inf-norm scaling
+    row_max = np.max(np.abs(arr), axis=1, keepdims=True)
+    valid = row_max[:, 0] > 0.0
     if not bool(np.any(valid)):
         raise ValueError("public_anchor_embeddings must contain at least one nonzero row")
-    normed = arr[valid] / row_norms[valid]
+    scaled = arr[valid] / row_max[valid]
+    normed = scaled / np.linalg.norm(scaled, axis=1, keepdims=True)
 
     _, _, vt = np.linalg.svd(normed, full_matrices=True)
     # Canonicalize each row sign by largest-magnitude coordinate for cross-platform determinism
@@ -793,8 +807,8 @@ def make_epoch0_poles(dim: int, n_poles: int, seed: int = 0) -> np.ndarray:
         raise ValueError("dim must be int in [1, 65536]")
     if type(n_poles) is not int or n_poles < 1:
         raise ValueError("n_poles must be positive int")
-    if type(seed) is not int:
-        raise ValueError("seed must be int")
+    if type(seed) is not int or not -(1 << 63) <= seed < (1 << 63):
+        raise ValueError("seed must be signed 64-bit int")
 
     seed_hash = hashlib.sha256(
         b"Jubilee-CHORD-Epoch0-Poles-v1\0"
@@ -1136,7 +1150,7 @@ class ChordHybridMemory:
             groups.append(
                 (term, idf, [_Cursor(t, i + 1) for i, t in enumerate(roots) if t is not None])
             )
-        if not groups:
+        if not groups and floor >= 0:
             return []
         top: List[Tuple[float, str]] = []
 

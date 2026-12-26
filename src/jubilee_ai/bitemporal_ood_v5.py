@@ -671,31 +671,88 @@ class OrthonormalParaphraseQuotientRouter:
         sid = require_strict_int(skill_id, "skill_id")
         return self._skills.pop(sid, None) is not None
 
-    def orthogonal_residual_sq(self, skill_id: int, x: np.ndarray) -> float:
-        """Compute `||(I - U_k U_k^T)(x - c_k)||_2^2` (exact coset invariant on `R^d / span(U_k)`)."""
-        sid = require_strict_int(skill_id, "skill_id")
-        center, U, _stds, _rmax = self._skills[sid]
-        xv = require_finite_array(x, "x", normalize_signed_zero=True).reshape(-1)
+    @staticmethod
+    def _scaled_diff(xv: np.ndarray, center: np.ndarray) -> Tuple[np.ndarray, int]:
+        """Compute `(diff_scaled, exp_d)` representing `xv - center = diff_scaled * 2^exp_d` without float64 overflow."""
+        scale_max = max(float(np.max(np.abs(xv))), float(np.max(np.abs(center))))
+        if scale_max == 0.0:
+            return np.zeros_like(xv, dtype=np.float64), 0
+        _, exp_s = math.frexp(scale_max)
+        diff_s = np.ldexp(xv, -exp_s) - np.ldexp(center, -exp_s)
+        d_s_max = float(np.max(np.abs(diff_s)))
+        if d_s_max == 0.0:
+            return np.zeros_like(xv, dtype=np.float64), 0
+        _, exp_r = math.frexp(d_s_max)
+        return np.ldexp(diff_s, -exp_r), exp_s + exp_r
+
+    def _orthogonal_residual_norm(self, skill_id: int, xv: np.ndarray) -> float:
+        """Overflow-safe unsquared norm `||(I - U_k U_k^T)(x - c_k)||_2` (`W5-02-S03-F08`)."""
+        center, U, _stds, _rmax = self._skills[skill_id]
         _require(xv.shape == center.shape, f"x dim mismatch: expected {center.shape}, got {xv.shape}")
-        with np.errstate(over="ignore", invalid="ignore"):
-            diff = xv - center
-        _require(bool(np.all(np.isfinite(diff))), "orthogonal_residual_sq diff overflowed")
-        d_max = float(np.max(np.abs(diff))) if diff.size > 0 else 0.0
-        if d_max == 0.0:
+        diff_s, exp_d = self._scaled_diff(xv, center)
+        if not bool(np.any(diff_s != 0.0)):
             return 0.0
-        if U.shape[1] > 0:
-            _, exp_d = math.frexp(d_max)
-            diff_s = np.ldexp(diff, -exp_d)
-            res_s = diff_s - (U @ (U.T @ diff_s))
-            r_s_norm = float(np.linalg.norm(res_s))
-            if r_s_norm == 0.0:
-                return 0.0
-            res_norm = math.ldexp(r_s_norm, exp_d) if exp_d < 1020 else float("inf")
-            val = res_norm * res_norm if math.isfinite(res_norm) and res_norm < 1e154 else float("inf")
+        res_s = diff_s - (U @ (U.T @ diff_s)) if U.shape[1] > 0 else diff_s
+        r_s_norm = float(np.linalg.norm(res_s))
+        if r_s_norm == 0.0:
+            return 0.0
+        if exp_d > 1020:
+            return float("inf")
+        try:
+            res_norm = math.ldexp(r_s_norm, exp_d)
+        except OverflowError:
+            return float("inf")
+        return res_norm if math.isfinite(res_norm) else float("inf")
+
+    def _compact_ellipsoid_excess_norm(
+        self, skill_id: int, xv: np.ndarray, *, radius_slack: float = 1.25
+    ) -> float:
+        """Overflow-safe `sqrt(max(0, ||D_k^-1 U_k^T (x - c_k)||^2 - (slack * R_k)^2))` (`W5-02-S03-F08`)."""
+        center, U, coord_stds, max_rad = self._skills[skill_id]
+        _require(xv.shape == center.shape, f"x dim mismatch: expected {center.shape}, got {xv.shape}")
+        if U.shape[1] == 0:
+            return 0.0
+        diff_s, exp_d = self._scaled_diff(xv, center)
+        if not bool(np.any(diff_s != 0.0)):
+            return 0.0
+        coords_s = U.T @ diff_s
+        nz = coords_s != 0.0
+        if not bool(np.any(nz)):
+            return 0.0
+        mc, ec = np.frexp(coords_s[nz])
+        ms, es = np.frexp(coord_stds[nz])
+        ratio_m = mc / ms
+        ratio_e = (ec.astype(np.int64) + exp_d) - es.astype(np.int64)
+        max_e = int(np.max(ratio_e))
+        shifts = np.maximum(ratio_e - max_e, -1100).astype(np.int32)
+        scaled_shifted = np.ldexp(ratio_m, shifts)
+        norm_shifted = float(np.linalg.norm(scaled_shifted))
+        if norm_shifted == 0.0:
+            return 0.0
+        if max_e > 1020:
+            scaled_norm = float("inf")
         else:
-            val = float(np.dot(diff, diff))
-        _require(math.isfinite(val), "orthogonal_residual_sq overflowed")
-        return val
+            try:
+                scaled_norm = math.ldexp(norm_shifted, max_e)
+            except OverflowError:
+                scaled_norm = float("inf")
+        bound = radius_slack * max_rad
+        if not math.isfinite(scaled_norm):
+            return float("inf")
+        if scaled_norm <= bound:
+            return 0.0
+        ratio_b = bound / scaled_norm
+        return scaled_norm * math.sqrt(max(0.0, 1.0 - ratio_b * ratio_b))
+
+    def orthogonal_residual_sq(self, skill_id: int, x: np.ndarray) -> float:
+        """Compute `||(I - U_k U_k^T)(x - c_k)||_2^2` (saturates to `inf` above float64 square range)."""
+        sid = require_strict_int(skill_id, "skill_id")
+        xv = require_finite_array(x, "x", normalize_signed_zero=True).reshape(-1)
+        res_norm = self._orthogonal_residual_norm(sid, xv)
+        if not math.isfinite(res_norm) or res_norm >= 1e154:
+            return float("inf")
+        val = res_norm * res_norm
+        return val if math.isfinite(val) else float("inf")
 
     def compact_ellipsoid_penalty(
         self,
@@ -711,30 +768,12 @@ class OrthonormalParaphraseQuotientRouter:
         """
         sid = require_strict_int(skill_id, "skill_id")
         slack = require_finite_float(radius_slack, "radius_slack", min_value=1.0)
-        center, U, coord_stds, max_rad = self._skills[sid]
         xv = require_finite_array(x, "x", normalize_signed_zero=True).reshape(-1)
-        _require(xv.shape == center.shape, f"x dim mismatch: expected {center.shape}, got {xv.shape}")
-        if U.shape[1] == 0:
-            return 0.0
-        with np.errstate(over="ignore", invalid="ignore"):
-            diff = xv - center
-        _require(bool(np.all(np.isfinite(diff))), "compact_ellipsoid_penalty diff overflowed")
-        d_max = float(np.max(np.abs(diff)))
-        if d_max == 0.0:
-            return 0.0
-        _, exp_d = math.frexp(d_max)
-        diff_s = np.ldexp(diff, -exp_d)
-        coords_s = U.T @ diff_s
-        # Scale coord_stds by the same 2^-exp_d factor to avoid overflow/underflow (`B03-03`)
-        stds_s = np.ldexp(coord_stds, -exp_d)
-        with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
-            scaled = coords_s / stds_s
-        _require(bool(np.all(np.isfinite(scaled))), "compact_ellipsoid_penalty scaled overflowed")
-        norm_sq = float(np.dot(scaled, scaled))
-        bound_sq = (slack * max_rad) ** 2
-        pen = max(0.0, norm_sq - bound_sq)
-        _require(math.isfinite(pen), "compact_ellipsoid_penalty overflowed")
-        return pen
+        ex_norm = self._compact_ellipsoid_excess_norm(sid, xv, radius_slack=slack)
+        if not math.isfinite(ex_norm) or ex_norm >= 1e154:
+            return float("inf")
+        pen = ex_norm * ex_norm
+        return pen if math.isfinite(pen) else float("inf")
 
     def compact_tube_residual_sq(
         self,
@@ -755,21 +794,43 @@ class OrthonormalParaphraseQuotientRouter:
         compact_ellipsoid: bool = False,
         radius_slack: float = 1.25,
     ) -> Tuple[int, float, float]:
-        """Return `(best_skill_id, best_resid_sq, second_minus_first_gap)`."""
+        """Return `(best_skill_id, best_resid_sq, second_minus_first_gap)` using overflow-safe norms (`W5-02-S03-F08`)."""
         _require(len(self._skills) >= 1, "no skills enrolled")
         if type(compact_ellipsoid) is not bool:
             raise ValueError("compact_ellipsoid must be a literal bool.")
-        score_fn = (
-            (lambda sid: self.compact_tube_residual_sq(sid, x, radius_slack=radius_slack))
-            if compact_ellipsoid
-            else (lambda sid: self.orthogonal_residual_sq(sid, x))
-        )
+        slack = require_finite_float(radius_slack, "radius_slack", min_value=1.0)
+        xv = require_finite_array(x, "x", normalize_signed_zero=True).reshape(-1)
+
+        def _norm_score(sid: int) -> float:
+            rn = self._orthogonal_residual_norm(sid, xv)
+            if not compact_ellipsoid:
+                return rn
+            en = self._compact_ellipsoid_excess_norm(sid, xv, radius_slack=slack)
+            if not (math.isfinite(rn) and math.isfinite(en)):
+                return float("inf")
+            return math.hypot(rn, en)
+
         scored = sorted(
-            ((score_fn(sid), sid) for sid in sorted(self._skills.keys())),
+            ((_norm_score(sid), sid) for sid in sorted(self._skills.keys())),
             key=lambda pair: (pair[0], pair[1]),
         )
-        best_r, best_sid = scored[0]
-        gap = (math.sqrt(scored[1][0]) - math.sqrt(best_r)) if len(scored) >= 2 else float("inf")
+        best_norm, best_sid = scored[0]
+        if not math.isfinite(best_norm) or best_norm >= 1e154:
+            best_r = float("inf")
+        else:
+            best_r = best_norm * best_norm
+            if not math.isfinite(best_r):
+                best_r = float("inf")
+        if len(scored) >= 2:
+            second_norm = scored[1][0]
+            if math.isfinite(second_norm) and math.isfinite(best_norm):
+                gap = second_norm - best_norm
+            elif math.isinf(second_norm) and math.isfinite(best_norm):
+                gap = float("inf")
+            else:
+                gap = 0.0
+        else:
+            gap = float("inf")
         return best_sid, best_r, gap
 
 

@@ -66,6 +66,7 @@ _NON_PROD_WORD_TOKENS: frozenset[str] = frozenset(
         "DEV",
         "EPHEMERAL",
         "NON",
+        "NONPRODUCTION",
         "MOCK",
         "SYNTHETIC",
         "TEST",
@@ -967,9 +968,11 @@ def audit_neg10_external_anchor_and_tree_binding(
             if "NEG_10_SIGNING_MODE_CONFLICT" not in reasons:
                 reasons.append("NEG_10_SIGNING_MODE_CONFLICT")
 
-    dev_signing_mode_found = any(
-        _is_non_prod_signing_mode(m) for m in signing_mode_fields if m is not None
-    ) or _is_non_prod_epistemic_tag(payload.get("epistemic_tag"))
+    dev_signing_mode_found = (
+        any(_is_non_prod_signing_mode(m) for m in signing_mode_fields if m is not None)
+        or _is_non_prod_epistemic_tag(payload.get("epistemic_tag"))
+        or (is_bench_schema and all(m is None for m in signing_mode_fields))
+    )
     dev_checksum_found = _contains_dev_checksum_only(envelope)
     explicit_non_pub_watermark = (
         envelope.get("non_publishable_dev") is True and payload.get("non_publishable_dev") is True

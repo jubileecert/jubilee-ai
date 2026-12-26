@@ -870,9 +870,8 @@ def _apply_proximal_l2_cap_i64_torch(
     )
     qb = _validate_quantum_bits(quantum_bits)
     r_q_exact = Fraction(cap_f) * (1 << qb)
-    r_q = float(r_q_exact)
-    if not math.isfinite(r_q) or r_q <= 0.0:
-        raise ValueError(f"Scaled proximal_l2_cap overflows float64: cap={cap_f}, q={qb}.")
+    if r_q_exact <= 0:
+        raise ValueError(f"Scaled proximal_l2_cap must be positive: cap={cap_f}, q={qb}.")
     if int(acc_z_i64.numel()) == 0:
         return acc_z_i64
 
@@ -882,52 +881,54 @@ def _apply_proximal_l2_cap_i64_torch(
     max_abs_elem = (1 << 63) if has_min else int(acc_i64.abs().max().item())
     r_sq_frac = r_q_exact * r_q_exact
     r_q_sq_int = r_sq_frac.numerator // r_sq_frac.denominator
-    if (
-        has_min
-        or r_q >= float(1 << 25)
-        or max_abs_elem >= (1 << 25)
-        or (d_last * max_abs_elem * max_abs_elem) >= (1 << 52)
-        or r_q_exact.denominator != 1
-    ):
-        # Exact arbitrary-precision integer Euclidean L2 cap (eliminates 53-bit float64 squared-norm
-        # precision loss for r_q >= 2^26, irrational/non-integer caps, and INT64_MIN abs wraparound!).
-        orig_shape = acc_i64.shape
-        rows = acc_i64.detach().to(device="cpu", dtype=torch.int64).reshape(-1, d_last).tolist()
-        out_rows: List[List[int]] = []
-        for row in rows:
-            norm_sq = 0
-            for v in row:
-                norm_sq += v * v
-            if norm_sq <= r_q_sq_int:
-                out_rows.append(row)
-                continue
-            if r_q_sq_int <= 0:
-                out_rows.append([0] * d_last)
-                continue
-            capped: List[int] = []
-            for v in row:
-                if v == 0:
-                    capped.append(0)
-                else:
-                    mag = math.isqrt((v * v * r_q_sq_int) // norm_sq)
-                    capped.append(-mag if v < 0 else mag)
-            out_rows.append(capped)
-        return torch.tensor(out_rows, dtype=torch.int64, device=acc_i64.device).reshape(orig_shape)
 
-    # Fast exact vectorized float64 path for strictly exact squared-norm domain (< 2^52)
-    z_f64 = acc_i64.to(torch.float64)
-    norm_sq_f64 = torch.sum(z_f64 * z_f64, dim=-1, keepdim=True)
-    r_q_sq_f64 = float(r_q_sq_int)
-    need_shrink = norm_sq_f64 > r_q_sq_f64
-    norms = torch.sqrt(norm_sq_f64)
-    r_q_safe = math.nextafter(r_q, 0.0) if r_q > 0.0 else r_q
-    scale = torch.where(need_shrink, r_q_safe / torch.clamp(norms, min=1e-12), torch.ones_like(norms))
-    cand = torch.trunc(z_f64 * scale).to(torch.int64)
-    cand_f64 = cand.to(torch.float64)
-    cand_norm_sq = torch.sum(cand_f64 * cand_f64, dim=-1, keepdim=True)
-    still_over = need_shrink & (cand_norm_sq > r_q_sq_f64)
-    cand = torch.where(still_over, cand - torch.sign(cand), cand)
-    return torch.where(need_shrink, cand, acc_i64)
+    # Exact O(1) no-op short-circuit when even the worst-case row norm cannot exceed r_q_sq_int
+    # (prevents OverflowError on huge finite caps like cap=2^1023, q=1; W5-02-S01-F04).
+    if d_last * max_abs_elem * max_abs_elem <= r_q_sq_int:
+        return acc_i64
+
+    def _cap_row_exact(row: List[int]) -> List[int]:
+        norm_sq = 0
+        for v in row:
+            norm_sq += v * v
+        if norm_sq <= r_q_sq_int:
+            return row
+        if r_q_sq_int <= 0:
+            return [0] * d_last
+        capped: List[int] = []
+        for v in row:
+            if v == 0:
+                capped.append(0)
+            else:
+                mag = math.isqrt((v * v * r_q_sq_int) // norm_sq)
+                capped.append(-mag if v < 0 else mag)
+        return capped
+
+    orig_shape = acc_i64.shape
+    # Fast exact vectorized filter in the strictly exact binary64 squared-norm domain (< 2^52);
+    # any row requiring projection uses the EXACT same integer math.isqrt formula as the wide path,
+    # guaranteeing bit-for-bit B=1 == batched row parity across ALL batch compositions (W5-02-S01-F01).
+    if (
+        (not has_min)
+        and max_abs_elem < (1 << 25)
+        and (d_last * max_abs_elem * max_abs_elem) < (1 << 52)
+        and r_q_sq_int < (1 << 52)
+    ):
+        flat_i64 = acc_i64.reshape(-1, d_last)
+        z_f64 = flat_i64.to(torch.float64)
+        norm_sq_f64 = torch.sum(z_f64 * z_f64, dim=-1)
+        shrink_idx = torch.nonzero(norm_sq_f64 > float(r_q_sq_int), as_tuple=False).reshape(-1)
+        if int(shrink_idx.numel()) == 0:
+            return acc_i64
+        out_flat = flat_i64.clone()
+        sel_rows = flat_i64.index_select(0, shrink_idx).detach().to(device="cpu", dtype=torch.int64).tolist()
+        capped_rows = [_cap_row_exact(r) for r in sel_rows]
+        out_flat.index_copy_(0, shrink_idx, torch.tensor(capped_rows, dtype=torch.int64, device=acc_i64.device))
+        return out_flat.reshape(orig_shape)
+
+    rows = acc_i64.detach().to(device="cpu", dtype=torch.int64).reshape(-1, d_last).tolist()
+    out_rows = [_cap_row_exact(row) for row in rows]
+    return torch.tensor(out_rows, dtype=torch.int64, device=acc_i64.device).reshape(orig_shape)
 
 
 _SGMV_PACKED_CACHE_LOCK = threading.RLock()

@@ -100,12 +100,52 @@ _INT64_MIN_PY: int = -(1 << 63)
 _INT64_MAX_PY: int = (1 << 63) - 1
 
 
+def _is_exact_fp32_int(val: int) -> bool:
+    """Return True iff Python int `val` is losslessly representable as a finite IEEE-754 binary32 float."""
+    if val == 0:
+        return True
+    mag = -val if val < 0 else val
+    if mag.bit_length() - 1 > 127:
+        return False
+    tz = (mag & -mag).bit_length() - 1
+    return (mag >> tz).bit_length() <= 24
+
+
+def _scan_seq_fp32_int_exactness(obj: Any, *, context: str, seen: Set[int], depth: int = 0) -> None:
+    """Reject lossy Python/NumPy integer leaves BEFORE NumPy can silently promote mixed-range lists to float64 (W5-02-S01-F03)."""
+    if depth > 64:
+        raise ValueError(f"{context} exceeded maximum nesting depth.")
+    if isinstance(obj, (bool, np.bool_)):
+        raise TypeError(f"{context} does not accept bool inputs.")
+    if type(obj) is int:
+        if not _is_exact_fp32_int(obj):
+            raise ValueError(f"{context} received lossy integer input; cast explicitly to float32.")
+        return
+    if isinstance(obj, np.integer):
+        if not _is_exact_fp32_int(int(obj)):
+            raise ValueError(f"{context} received lossy integer input ({type(obj).__name__}); cast explicitly to float32.")
+        return
+    if isinstance(obj, np.ndarray):
+        return
+    if isinstance(obj, (list, tuple)):
+        oid = id(obj)
+        if oid in seen:
+            raise ValueError(f"{context} forbids cyclic container inputs.")
+        seen.add(oid)
+        try:
+            for item in obj:
+                _scan_seq_fp32_int_exactness(item, context=context, seen=seen, depth=depth + 1)
+        finally:
+            seen.remove(oid)
+
+
 def _as_exact_finite_fp32_np(x: Any, *, context: str) -> np.ndarray:
     """Validate and convert input array to finite FP32, rejecting complex, bool, string, MaskedArray, lossy int, and Inf/NaN."""
     if isinstance(x, np.ma.MaskedArray):
         raise ValueError(f"{context} forbids MaskedArray inputs.")
     if not isinstance(x, np.ndarray):
         _scan_python_seq_for_forbidden(x, context, allow_bool=False, seen=set())
+        _scan_seq_fp32_int_exactness(x, context=context, seen=set())
     raw = np.asarray(x)
     if np.iscomplexobj(raw):
         raise TypeError(f"{context} does not accept complex inputs (got {raw.dtype}).")
@@ -791,7 +831,7 @@ def _require_real_numeric_np(x: Any, name: str) -> np.ndarray:
 
 
 def _int_to_bf16_single_rne_f32(val: int) -> np.float32:
-    """Exact single-round IEEE-754 RNE of Python int -> bfloat16 represented as float32 (`W06-A40-R2-F06`)."""
+    """Exact single-round IEEE-754 RNE of Python int -> bfloat16 represented as float32 (`W06-A40-R2-F06`, `W5-02-S01-F05`)."""
     if val == 0:
         return np.float32(0.0)
     neg = val < 0
@@ -809,14 +849,79 @@ def _int_to_bf16_single_rne_f32(val: int) -> np.float32:
         if top == (1 << 8):
             top >>= 1
             shift += 1
+    # Unbiased binary exponent of top * 2^shift is (shift + 7); BF16 max finite exponent is 127.
+    if shift + 7 > 127:
+        return np.float32(-np.inf if neg else np.inf)
     out = math.ldexp(float(top), shift)
     return np.float32(-out if neg else out)
 
 
+def _seq_has_exact_py_int(obj: Any, seen: Set[int], depth: int = 0) -> bool:
+    if depth > 64:
+        raise ValueError("f32_to_bf16_round_np exceeded maximum nesting depth.")
+    if isinstance(obj, np.ma.MaskedArray):
+        raise ValueError("f32_to_bf16_round_np forbids MaskedArray inputs.")
+    if isinstance(obj, (bool, np.bool_)):
+        raise ValueError("f32_to_bf16_round_np requires a real numeric non-boolean array.")
+    if type(obj) is int or isinstance(obj, np.integer):
+        return True
+    if isinstance(obj, (list, tuple)):
+        oid = id(obj)
+        if oid in seen:
+            raise ValueError("f32_to_bf16_round_np forbids cyclic container inputs.")
+        seen.add(oid)
+        try:
+            found = False
+            for item in obj:
+                if _seq_has_exact_py_int(item, seen, depth + 1):
+                    found = True
+            return found
+        finally:
+            seen.remove(oid)
+    return False
+
+
+def _bf16_round_mixed_seq_exact(obj: Any, seen: Set[int], depth: int = 0) -> Any:
+    if depth > 64:
+        raise ValueError("f32_to_bf16_round_np exceeded maximum nesting depth.")
+    if isinstance(obj, np.ma.MaskedArray):
+        raise ValueError("f32_to_bf16_round_np forbids MaskedArray inputs.")
+    if isinstance(obj, (bool, np.bool_)):
+        raise ValueError("f32_to_bf16_round_np requires a real numeric non-boolean array.")
+    if type(obj) is int or isinstance(obj, np.integer):
+        return _int_to_bf16_single_rne_f32(int(obj))
+    if isinstance(obj, (float, np.floating)):
+        dt = np.float64 if isinstance(obj, float) else obj.dtype
+        return f32_to_bf16_round_np(np.asarray(obj, dtype=dt)).item()
+    if isinstance(obj, np.ndarray):
+        return f32_to_bf16_round_np(obj).tolist()
+    if isinstance(obj, (list, tuple)):
+        oid = id(obj)
+        if oid in seen:
+            raise ValueError("f32_to_bf16_round_np forbids cyclic container inputs.")
+        seen.add(oid)
+        try:
+            return [_bf16_round_mixed_seq_exact(item, seen, depth + 1) for item in obj]
+        finally:
+            seen.remove(oid)
+    raise ValueError(f"f32_to_bf16_round_np requires real numeric inputs, got {type(obj).__name__}.")
+
+
 def f32_to_bf16_round_np(x: np.ndarray) -> np.ndarray:
     """Exact single-round IEEE-754 RNE -> bfloat16 (represented back in float32), preserving all NaNs,
-    all endiannesses (`<f8`/`>f8`), exact integer RNE (zero FP32 double-rounding), and 0-D shapes (`W06-A40-R2-F06`).
+    all endiannesses (`<f8`/`>f8`), exact integer RNE (zero FP32/FP64 double-rounding), and 0-D shapes (`W06-A40-R2-F06`, `W5-02-S01-F03`).
     """
+    if isinstance(x, np.ma.MaskedArray):
+        raise ValueError("f32_to_bf16_round_np forbids MaskedArray inputs.")
+    if isinstance(x, (bool, np.bool_)):
+        raise ValueError("f32_to_bf16_round_np requires a real numeric non-boolean array.")
+    if type(x) is int:
+        return np.asarray(_int_to_bf16_single_rne_f32(x), dtype=np.float32)
+    if not isinstance(x, np.ndarray) and _seq_has_exact_py_int(x, set()):
+        raw_probe = np.asarray(x)
+        if raw_probe.dtype.kind not in ("i", "u"):
+            rounded = _bf16_round_mixed_seq_exact(x, set())
+            return np.asarray(rounded, dtype=np.float32)
     raw = _require_real_numeric_np(x, "f32_to_bf16_round_np")
     orig_shape = raw.shape
     if raw.dtype.kind in ("i", "u"):
@@ -5401,12 +5506,20 @@ def _audit_benchmark_signed_envelope(
     allowed_inner_schemas = _BENCHMARK_ENVELOPE_TO_PAYLOAD_SCHEMA.get(bench_schema, frozenset({bench_schema}))
     p_s = payload.get("schema")
     p_sv = payload.get("schema_version")
+    bad_inner_s = "schema" in payload and p_s is not None and (not isinstance(p_s, str) or not p_s.strip())
+    bad_inner_sv = "schema_version" in payload and p_sv is not None and (not isinstance(p_sv, str) or not p_sv.strip())
     inner_schema_conflict = (
         isinstance(p_s, str) and p_s.strip() and isinstance(p_sv, str) and p_sv.strip() and p_s != p_sv
     )
     inner_schema_val = p_s if (isinstance(p_s, str) and p_s.strip()) else (p_sv if (isinstance(p_sv, str) and p_sv.strip()) else None)
+    inner_schema_mismatch = (
+        bad_inner_s
+        or bad_inner_sv
+        or inner_schema_conflict
+        or (inner_schema_val is not None and inner_schema_val not in allowed_inner_schemas)
+    )
     inner_schema_bound = (
-        (not inner_schema_conflict)
+        (not inner_schema_mismatch)
         and (
             (inner_schema_val is not None and inner_schema_val in allowed_inner_schemas)
             or (
@@ -5415,9 +5528,6 @@ def _audit_benchmark_signed_envelope(
                 and payload.get("version") == "5.1.0"
             )
         )
-    )
-    inner_schema_mismatch = inner_schema_conflict or (
-        inner_schema_val is not None and inner_schema_val not in allowed_inner_schemas
     )
     if inner_schema_mismatch and "NEG_00_MIXED_RECEIPT_SCHEMA" not in reasons:
         reasons.append("NEG_00_MIXED_RECEIPT_SCHEMA")

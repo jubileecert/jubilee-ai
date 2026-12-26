@@ -19,16 +19,27 @@ Zero `assert` statements (`python -O -B` safe). Zero top-level heavy imports.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from fractions import Fraction
 import hashlib
 import math
 from typing import Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
+from ._guards import require_finite_array, require_finite_float, require_strict_int
+
 
 def _require(cond: bool, msg: str) -> None:
     if not cond:
         raise ValueError(msg)
+
+
+def _reject_bare_text_iterable(values: Iterable[str], name: str) -> Tuple[str, ...]:
+    if isinstance(values, (str, bytes, bytearray, memoryview)):
+        raise TypeError(
+            f"{name} must be an iterable of string identifiers, not bare {type(values).__name__!r}"
+        )
+    return tuple(str(v) for v in values)
 
 
 def _softmax(z: np.ndarray) -> np.ndarray:
@@ -65,18 +76,26 @@ class DualWoodburySSRSCompiler:
         lam: float = 1e-2,
     ) -> np.ndarray:
         """Solve `(X^T X + lam I_d) W = X^T Y` identically via `(lam I_n + X X^T) alpha = Y`."""
-        x = np.asarray(x_samples, dtype=np.float64)
-        y = np.asarray(y_targets, dtype=np.float64)
+        x = require_finite_array(x_samples, "x_samples", dtype=np.float64, non_empty=True, allow_bool=False)
+        y = require_finite_array(y_targets, "y_targets", dtype=np.float64, non_empty=True, allow_bool=False)
+        lam_f = require_finite_float(lam, "lam", min_value=0.0, strict_min=True)
         _require(x.ndim == 2 and x.shape[0] >= 1, "x_samples must be 2D with n >= 1")
-        _require(lam > 0.0 and math.isfinite(lam), "lam must be finite and > 0")
         squeeze = y.ndim == 1
         y2 = y[:, None] if squeeze else y
         _require(y2.ndim == 2 and y2.shape[0] == x.shape[0], "y_targets row mismatch")
 
         n = x.shape[0]
-        gram = (x @ x.T) + float(lam) * np.eye(n, dtype=np.float64)
-        alpha = np.linalg.solve(gram, y2)
-        w = x.T @ alpha  # (d, m)
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            gram = (x @ x.T) + lam_f * np.eye(n, dtype=np.float64)
+        _require(bool(np.all(np.isfinite(gram))), "Dual ridge Gram matrix overflowed or became non-finite")
+        try:
+            alpha = np.linalg.solve(gram, y2)
+        except np.linalg.LinAlgError as exc:
+            raise ValueError(f"Singular or ill-conditioned dual ridge Gram matrix: {exc}") from exc
+        _require(bool(np.all(np.isfinite(alpha))), "Dual ridge solve produced non-finite coefficients")
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            w = x.T @ alpha  # (d, m)
+        _require(bool(np.all(np.isfinite(w))), "Dual ridge solution overflowed or became non-finite")
         return w[:, 0] if squeeze else w
 
     @staticmethod
@@ -87,17 +106,27 @@ class DualWoodburySSRSCompiler:
         lam: float = 1e-2,
     ) -> np.ndarray:
         """Reference primal `O(d^3)` ridge solver for exact equivalence verification."""
-        x = np.asarray(x_samples, dtype=np.float64)
-        y = np.asarray(y_targets, dtype=np.float64)
+        x = require_finite_array(x_samples, "x_samples", dtype=np.float64, non_empty=True, allow_bool=False)
+        y = require_finite_array(y_targets, "y_targets", dtype=np.float64, non_empty=True, allow_bool=False)
+        lam_f = require_finite_float(lam, "lam", min_value=0.0, strict_min=True)
         _require(x.ndim == 2 and x.shape[0] >= 1, "x_samples must be 2D with n >= 1")
-        _require(lam > 0.0 and math.isfinite(lam), "lam must be finite and > 0")
         squeeze = y.ndim == 1
         y2 = y[:, None] if squeeze else y
         _require(y2.ndim == 2 and y2.shape[0] == x.shape[0], "y_targets row mismatch")
 
         d = x.shape[1]
-        lhs = (x.T @ x) + float(lam) * np.eye(d, dtype=np.float64)
-        w = np.linalg.solve(lhs, x.T @ y2)
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            lhs = (x.T @ x) + lam_f * np.eye(d, dtype=np.float64)
+            rhs = x.T @ y2
+        _require(
+            bool(np.all(np.isfinite(lhs))) and bool(np.all(np.isfinite(rhs))),
+            "Primal ridge normal equations overflowed or became non-finite",
+        )
+        try:
+            w = np.linalg.solve(lhs, rhs)
+        except np.linalg.LinAlgError as exc:
+            raise ValueError(f"Singular or ill-conditioned primal ridge system: {exc}") from exc
+        _require(bool(np.all(np.isfinite(w))), "Primal ridge solution overflowed or became non-finite")
         return w[:, 0] if squeeze else w
 
     @staticmethod
@@ -112,33 +141,41 @@ class DualWoodburySSRSCompiler:
 
         Succeeds iff `key` has strictly positive component orthogonal to `span(protected_keys)` (`V9-M19`).
         """
-        k = np.asarray(key, dtype=np.float64).reshape(-1)
-        v = np.asarray(delta_value, dtype=np.float64).reshape(-1)
-        _require(k.size >= 1 and v.size >= 1, "key and delta_value must be non-empty")
-        _require(bool(np.all(np.isfinite(k))) and bool(np.all(np.isfinite(v))), "key and delta_value must be finite")
-        k_norm = float(np.linalg.norm(k))
-        _require(k_norm > 0.0, "key must be non-zero")
-        k_perp = k.copy()
+        k = require_finite_array(key, "key", dtype=np.float64, non_empty=True, allow_bool=False).reshape(-1)
+        v = require_finite_array(delta_value, "delta_value", dtype=np.float64, non_empty=True, allow_bool=False).reshape(-1)
+        tol_f = require_finite_float(tol, "tol", min_value=0.0)
+        k_max = float(np.max(np.abs(k)))
+        _require(k_max > 0.0 and math.isfinite(k_max), "key must be non-zero")
+        k_s = k / k_max
+        k_s_norm = float(np.linalg.norm(k_s))
+        k_perp_s = k_s.copy()
         if protected_keys is not None:
-            p = np.asarray(protected_keys, dtype=np.float64)
+            p = require_finite_array(protected_keys, "protected_keys", dtype=np.float64, non_empty=False, allow_bool=False)
             _require(p.ndim == 2 and p.shape[1] == k.size, "protected_keys shape mismatch")
-            _require(bool(np.all(np.isfinite(p))), "protected_keys must be finite")
             if p.shape[0] > 0:
-                u, s, vt = np.linalg.svd(p, full_matrices=False)
-                # Pure relative SVD rank threshold avoids dropping small-scale protected subspaces (C02-F14)
-                if s.size > 0 and float(s[0]) > 0.0:
-                    rank_mask = s > float(tol) * float(s[0])
-                    if np.any(rank_mask):
-                        basis = vt[rank_mask]  # (r, d)
-                        k_perp = k - basis.T @ (basis @ k)
-        k_perp_norm = float(np.linalg.norm(k_perp))
+                p_max = float(np.max(np.abs(p)))
+                if p_max > 0.0:
+                    p_s = p / p_max
+                    _, s, vt = np.linalg.svd(p_s, full_matrices=False)
+                    # Pure relative SVD rank threshold avoids dropping small-scale protected subspaces (C02-F14)
+                    if s.size > 0 and float(s[0]) > 0.0:
+                        rank_mask = s > tol_f * float(s[0])
+                        if np.any(rank_mask):
+                            basis = vt[rank_mask]  # (r, d)
+                            k_perp_s = k_s - basis.T @ (basis @ k_s)
+                            k_perp_s = k_perp_s - basis.T @ (basis @ k_perp_s)
+        kp_s_norm = float(np.linalg.norm(k_perp_s))
         # Relative orthogonal-residual test catches large in-span keys (e.g. 1e9 * p0) fail-closed!
         _require(
-            k_perp_norm > max(float(tol), 1e-12) * k_norm,
+            kp_s_norm > max(tol_f, 1e-12) * k_s_norm,
             "key lies inside span(protected_keys); zero-collateral impossible",
         )
-        denom = k_perp_norm * k_perp_norm
-        return np.outer(v, k_perp) / denom
+        u_kp = k_perp_s / kp_s_norm
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            v_scaled = (v / k_max) / kp_s_norm
+            dw = np.outer(v_scaled, u_kp)
+        _require(bool(np.all(np.isfinite(dw))), "projected_rank1_zero_collateral result overflowed")
+        return dw
 
 
 # =============================================================================
@@ -150,47 +187,74 @@ class SinkOrthogonalFewShotCap:
     """Projects 1-3 shot deltas orthogonal to Epoch-0 outlier sinks & enforces spectral cap (`V9-M20`)."""
 
     def __init__(self, sink_basis: np.ndarray, *, max_spectral_norm: float = 2.0, tol: float = 1e-10) -> None:
-        sb = np.asarray(sink_basis, dtype=np.float64)
+        sb = require_finite_array(sink_basis, "sink_basis", dtype=np.float64, non_empty=True, allow_bool=False)
         _require(sb.ndim == 2 and sb.shape[0] >= 1, "sink_basis must be (k_sinks, d)")
-        _require(bool(np.all(np.isfinite(sb))), "sink_basis must be finite")
-        _require(max_spectral_norm > 0.0 and math.isfinite(max_spectral_norm), "max_spectral_norm > 0 required")
-        _, s, vt = np.linalg.svd(sb, full_matrices=False)
-        if s.size > 0 and float(s[0]) > 0.0:
-            keep = s > float(tol) * float(s[0])
-            self._u_sink = vt[keep]  # orthonormal rows (r, d)
+        msn = require_finite_float(max_spectral_norm, "max_spectral_norm", min_value=0.0, strict_min=True)
+        tol_f = require_finite_float(tol, "tol", min_value=0.0)
+        sb_max = float(np.max(np.abs(sb)))
+        if sb_max > 0.0:
+            _, s, vt = np.linalg.svd(sb / sb_max, full_matrices=False)
+            if s.size > 0 and float(s[0]) > 0.0:
+                keep = s > tol_f * float(s[0])
+                self._u_sink = vt[keep]  # orthonormal rows (r, d)
+            else:
+                self._u_sink = np.zeros((0, sb.shape[1]), dtype=np.float64)
         else:
             self._u_sink = np.zeros((0, sb.shape[1]), dtype=np.float64)
         self.dim = int(sb.shape[1])
-        self.max_spectral_norm = float(max_spectral_norm)
-        self._tol = float(tol)
+        self.max_spectral_norm = msn
+        self._tol = tol_f
 
     def project_vector(self, vec: np.ndarray) -> np.ndarray:
         """Project vector onto `span(U_sink)^perp` (`zero_collateral` on Epoch-0 sinks)."""
-        v = np.asarray(vec, dtype=np.float64).reshape(-1)
+        v = require_finite_array(vec, "vec", dtype=np.float64, non_empty=True, allow_bool=False).reshape(-1)
         _require(v.size == self.dim, "Vector dimension mismatch")
-        _require(bool(np.all(np.isfinite(v))), "Vector must be finite")
         if self._u_sink.shape[0] == 0:
             return v.copy()
-        return v - self._u_sink.T @ (self._u_sink @ v)
+        v_max = float(np.max(np.abs(v)))
+        if v_max == 0.0:
+            return v.copy()
+        _, ev = math.frexp(v_max)
+        vs = np.ldexp(v, -ev)
+        p = vs - self._u_sink.T @ (self._u_sink @ vs)
+        p = p - self._u_sink.T @ (self._u_sink @ p)
+        return np.ldexp(p, ev)
 
     def compile_capped_delta(self, key: np.ndarray, delta_value: np.ndarray) -> np.ndarray:
         """Compile sink-orthogonal rank-1 update with spectral norm capped at `max_spectral_norm`."""
-        kv = np.asarray(key, dtype=np.float64).reshape(-1)
-        _require(kv.size == self.dim and bool(np.all(np.isfinite(kv))), "key must be finite with matching dim")
-        k_orig_norm = float(np.linalg.norm(kv))
-        _require(k_orig_norm > 0.0, "key must be non-zero")
-        k_orth = self.project_vector(kv)
-        v = np.asarray(delta_value, dtype=np.float64).reshape(-1)
-        _require(bool(np.all(np.isfinite(v))), "delta_value must be finite")
-        kn = float(np.linalg.norm(k_orth))
+        kv = require_finite_array(key, "key", dtype=np.float64, non_empty=True, allow_bool=False).reshape(-1)
+        _require(kv.size == self.dim, "key dimension mismatch")
+        v = require_finite_array(delta_value, "delta_value", dtype=np.float64, non_empty=True, allow_bool=False).reshape(-1)
+        k_max = float(np.max(np.abs(kv)))
+        _require(k_max > 0.0 and math.isfinite(k_max), "key must be non-zero")
+        _, ek = math.frexp(k_max)
+        kv_s = np.ldexp(kv, -ek)
+        k_orig_s_norm = float(np.linalg.norm(kv_s))
+        if self._u_sink.shape[0] > 0:
+            k_orth_s = kv_s - self._u_sink.T @ (self._u_sink @ kv_s)
+            k_orth_s = k_orth_s - self._u_sink.T @ (self._u_sink @ k_orth_s)
+        else:
+            k_orth_s = kv_s.copy()
+        kn_s = float(np.linalg.norm(k_orth_s))
         _require(
-            kn > max(self._tol, 1e-12) * k_orig_norm,
+            kn_s > max(self._tol, 1e-12) * k_orig_s_norm,
             "Key collapsed completely into Epoch-0 outlier sink subspace",
         )
-        dw = np.outer(v, k_orth) / (kn * kn)
-        spec = float(np.linalg.norm(v)) / kn
-        if spec > self.max_spectral_norm:
-            dw = dw * (self.max_spectral_norm / spec)
+        u_k = k_orth_s / kn_s
+        v_max = float(np.max(np.abs(v)))
+        if v_max == 0.0:
+            return np.zeros((v.size, kv.size), dtype=np.float64)
+        _, ev = math.frexp(v_max)
+        v_s = np.ldexp(v, -ev)
+        vn_s = float(np.linalg.norm(v_s))
+        u_v = v_s / vn_s
+        log2_spec = math.log2(vn_s) - math.log2(kn_s) + float(ev - ek)
+        if log2_spec >= math.log2(self.max_spectral_norm):
+            scale_final = self.max_spectral_norm
+        else:
+            scale_final = min(self.max_spectral_norm, math.ldexp(vn_s / kn_s, ev - ek))
+        dw = np.outer(scale_final * u_v, u_k)
+        _require(bool(np.all(np.isfinite(dw))), "compile_capped_delta produced non-finite values")
         return dw
 
 
@@ -219,12 +283,10 @@ class SpanSparseCoTGovernor:
         per_span_kl_cap: float = 0.05,
         tail_layer_start: int = 0,
     ) -> None:
-        _require(max_active_spans >= 1 and cooldown_tokens >= 0, "Invalid CoT governor budgets")
-        _require(per_span_kl_cap >= 0.0 and tail_layer_start >= 0, "Invalid KL cap or tail_layer_start")
-        self.max_active_spans = int(max_active_spans)
-        self.cooldown_tokens = int(cooldown_tokens)
-        self.per_span_kl_cap = float(per_span_kl_cap)
-        self.tail_layer_start = int(tail_layer_start)
+        self.max_active_spans = require_strict_int(max_active_spans, "max_active_spans", min_value=1)
+        self.cooldown_tokens = require_strict_int(cooldown_tokens, "cooldown_tokens", min_value=0)
+        self.per_span_kl_cap = require_finite_float(per_span_kl_cap, "per_span_kl_cap", min_value=0.0)
+        self.tail_layer_start = require_strict_int(tail_layer_start, "tail_layer_start", min_value=0)
         self._fires_used = 0
         self._cooldown = 0
         self._watermark_epoch = 0
@@ -236,9 +298,10 @@ class SpanSparseCoTGovernor:
         return float(self.max_active_spans) * float(self.per_span_kl_cap)
 
     def reset_session(self, *, watermark_epoch: int = 0) -> None:
+        we = require_strict_int(watermark_epoch, "watermark_epoch", min_value=0)
         self._fires_used = 0
         self._cooldown = 0
-        self._watermark_epoch = int(watermark_epoch)
+        self._watermark_epoch = we
         self._kv_history.clear()
 
     def step(
@@ -250,7 +313,8 @@ class SpanSparseCoTGovernor:
         exogenous_trigger: bool,
     ) -> CoTGovernorDecision:
         """Decide whether a skill may fire on `token_pos`, escaping mid-`<think>` self-loops."""
-        self._kv_history.append((int(token_pos), self._watermark_epoch))
+        tp = require_strict_int(token_pos, "token_pos")
+        self._kv_history.append((tp, self._watermark_epoch))
         if not skill_requested:
             if self._cooldown > 0:
                 self._cooldown -= 1
@@ -274,7 +338,11 @@ class SpanSparseCoTGovernor:
 
     def rollback_to_watermark(self, clean_epoch: int) -> int:
         """Discard all KV entries generated after `clean_epoch`; returns retained token count."""
-        ce = int(clean_epoch)
+        ce = require_strict_int(clean_epoch, "clean_epoch", min_value=0)
+        _require(
+            ce <= self._watermark_epoch,
+            f"Cannot rollback forward from watermark_epoch={self._watermark_epoch} to clean_epoch={ce}",
+        )
         self._kv_history = [(pos, ep) for (pos, ep) in self._kv_history if ep <= ce]
         self._watermark_epoch = ce
         return len(self._kv_history)
@@ -418,7 +486,9 @@ class AtomicFourKeyMCPFence:
     """Over-approximate 4-key provenance fence blocking unverified irreversible tool calls (`V9-M24`)."""
 
     def __init__(self, *, irreversible_tools: Iterable[str]) -> None:
-        self._irreversible: FrozenSet[str] = frozenset(str(t) for t in irreversible_tools)
+        self._irreversible: FrozenSet[str] = frozenset(
+            _reject_bare_text_iterable(irreversible_tools, "irreversible_tools")
+        )
         self._verified_epoch_digests: Set[str] = set()
         self._revoked_skills: Set[str] = set()
         self._audit_log: List[Tuple[str, str, bool]] = []
@@ -436,12 +506,13 @@ class AtomicFourKeyMCPFence:
         epoch_digest: str,
         provenance_skills: Iterable[str],
     ) -> str:
+        skills_tuple = _reject_bare_text_iterable(provenance_skills, "provenance_skills")
         h = hashlib.sha256()
         h.update(b"jubilee:v9:mcp4key_framed:")
         for field in (str(tool_name).encode("utf-8"), hashlib.sha256(bytes(canonical_args)).digest(), str(epoch_digest).encode("utf-8")):
             h.update(len(field).to_bytes(8, "big"))
             h.update(field)
-        sorted_skills = sorted(set(str(s) for s in provenance_skills))
+        sorted_skills = sorted(set(skills_tuple))
         h.update(len(sorted_skills).to_bytes(8, "big"))
         for sid in sorted_skills:
             sb = sid.encode("utf-8")
@@ -457,7 +528,7 @@ class AtomicFourKeyMCPFence:
         epoch_digest: str,
         provenance_skills: Iterable[str],
     ) -> ToolFenceVerdict:
-        skills = frozenset(str(s) for s in provenance_skills)
+        skills = frozenset(_reject_bare_text_iterable(provenance_skills, "provenance_skills"))
         digest = self.four_key_digest(tool_name, canonical_args, epoch_digest, skills)
         if str(tool_name) not in self._irreversible:
             self._audit_log.append((str(tool_name), digest, True))
@@ -537,7 +608,8 @@ class ConeClosedDistillationGRPOFence:
     def register(self, artifact_id: str, *, parent_ids: Iterable[str] = (), tag: str = "TAG_COMMONS") -> None:
         aid = str(artifact_id)
         _require(tag in ("TAG_BASE", "TAG_COMMONS", "TAG_TENANT", "TAG_SYNTHETIC"), f"Unknown tag: {tag}")
-        art = ProvenanceArtifact(aid, frozenset(str(p) for p in parent_ids), tag)
+        parents = frozenset(_reject_bare_text_iterable(parent_ids, "parent_ids"))
+        art = ProvenanceArtifact(aid, parents, tag)
         existing = self._artifacts.get(aid)
         if existing is not None:
             if existing != art:
@@ -581,7 +653,8 @@ class ConeClosedDistillationGRPOFence:
         return True
 
     def filter_distillation_corpus(self, artifact_ids: Sequence[str]) -> List[str]:
-        return [str(aid) for aid in artifact_ids if self.is_distillation_clean(aid)]
+        ids_tuple = _reject_bare_text_iterable(artifact_ids, "artifact_ids")
+        return [aid for aid in ids_tuple if self.is_distillation_clean(aid)]
 
     def grpo_fenced_advantages(
         self,
@@ -593,13 +666,28 @@ class ConeClosedDistillationGRPOFence:
         """GRPO group isolation (`grpo_group_fence_exact`): if ANY rollout in group is tainted,
         quarantine the entire group (zero gradient) so clean rollouts suffer 0.0 advantage drift.
         """
-        r = np.asarray(rewards, dtype=np.float64).reshape(-1)
-        _require(len(group_artifact_ids) == r.size and r.size >= 1, "Group/reward length mismatch")
-        if not all(self.is_distillation_clean(aid) for aid in group_artifact_ids):
+        ids_tuple = _reject_bare_text_iterable(group_artifact_ids, "group_artifact_ids")
+        r = require_finite_array(rewards, "rewards", dtype=np.float64, non_empty=True, allow_bool=False).reshape(-1)
+        eps_f = require_finite_float(eps, "eps", min_value=0.0, strict_min=True)
+        _require(len(ids_tuple) == r.size and r.size >= 1, "Group/reward length mismatch")
+        if not all(self.is_distillation_clean(aid) for aid in ids_tuple):
             return np.zeros_like(r), False
-        mean = float(np.mean(r))
-        std = float(np.std(r))
-        return (r - mean) / (std + float(eps)), True
+        r_max = float(np.max(np.abs(r)))
+        if r_max == 0.0:
+            return np.zeros_like(r), True
+        _, er = math.frexp(r_max)
+        rs = np.ldexp(r, -er)
+        mean_s = float(np.mean(rs))
+        centered_s = rs - mean_s
+        std_s = float(np.sqrt(float(np.mean(centered_s * centered_s))))
+        denom_s = std_s + math.ldexp(eps_f, -er)
+        if denom_s == 0.0 or not math.isfinite(denom_s):
+            if float(np.max(np.abs(centered_s))) == 0.0:
+                return np.zeros_like(r), True
+            raise ValueError("GRPO advantage normalization overflowed")
+        adv = centered_s / denom_s
+        _require(bool(np.all(np.isfinite(adv))), "GRPO advantage computation produced non-finite values")
+        return adv, True
 
 
 # =============================================================================
@@ -620,10 +708,18 @@ class RLVRHomotopyTrustRegionRouter:
     """Two-phase K-step homotopy override keeping every step strictly inside `V5-M08` (`||d||_2^2 <= 32`, `V9-M28`)."""
 
     def __init__(self, *, max_step_norm_sq: float = 32.0, max_steps: int = 32) -> None:
-        _require(0.0 < max_step_norm_sq <= 32.0, "max_step_norm_sq must lie in (0, 32]")
-        _require(max_steps >= 1, "max_steps must be >= 1")
-        self.max_step_norm_sq = float(max_step_norm_sq)
-        self.max_steps = int(max_steps)
+        ms = require_finite_float(max_step_norm_sq, "max_step_norm_sq", min_value=0.0, strict_min=True, max_value=32.0)
+        self.max_step_norm_sq = ms
+        self.max_steps = require_strict_int(max_steps, "max_steps", min_value=1)
+
+    @staticmethod
+    def _exact_step_sq(z_old: np.ndarray, z_new: np.ndarray) -> Fraction:
+        acc = Fraction(0)
+        for i in range(z_old.size):
+            if z_new[i] != z_old[i]:
+                d = Fraction(float(z_new[i])) - Fraction(float(z_old[i]))
+                acc += d * d
+        return acc
 
     def override_target(
         self,
@@ -633,26 +729,30 @@ class RLVRHomotopyTrustRegionRouter:
         target_margin: float = 2.0,
     ) -> HomotopyStepResult:
         """Override sharpened RLVR logits via certified trust-region steps (`||delta_step||_2^2 <= max_step_norm_sq`)."""
-        z = np.asarray(base_logits, dtype=np.float64).reshape(-1).copy()
-        t = int(target_token)
-        _require(0 <= t < z.size, "target_token out of range")
-        _require(bool(np.all(np.isfinite(z))), "base_logits must contain only finite entries")
-        _require(math.isfinite(target_margin), "target_margin must be finite")
+        z = require_finite_array(base_logits, "base_logits", dtype=np.float64, non_empty=True, allow_bool=False).reshape(-1).copy()
+        t = require_strict_int(target_token, "target_token", min_value=0, max_value=z.size - 1)
+        tm = require_finite_float(target_margin, "target_margin")
+        budget_q = Fraction(self.max_step_norm_sq)
+        tm_q = Fraction(tm)
         step_cap = math.sqrt(self.max_step_norm_sq * 0.999)
-        max_seen_sq = 0.0
+        max_seen_sq_q = Fraction(0)
         steps = 0
 
         if z.size >= 2:
             for _ in range(self.max_steps):
                 others = np.delete(z, t)
                 max_other = float(np.max(others))
-                gap = float(z[t]) - max_other
-                if gap >= float(target_margin):
+                gap_q = Fraction(float(z[t])) - Fraction(max_other)
+                if gap_q >= tm_q:
                     break
-                needed = float(target_margin) - gap
+                needed_q = tm_q - gap_q
                 comp_mask = np.ones(z.size, dtype=bool)
                 comp_mask[t] = False
                 top_comp = int(np.argmax(np.where(comp_mask, z, -np.inf)))
+                try:
+                    needed = float(needed_q)
+                except OverflowError:
+                    needed = float("inf")
                 delta = np.zeros_like(z)
                 if not math.isfinite(needed):
                     # Extreme finite logits (e.g. -1e308 vs 1e308): step at exact trust-region cap
@@ -668,27 +768,62 @@ class RLVRHomotopyTrustRegionRouter:
                         half_cap = step_cap / math.sqrt(2.0)
                         delta[t] = half_cap
                         delta[top_comp] = -half_cap
-                z_next = z + delta
-                actual_delta = z_next - z
-                actual_sq = float(np.dot(actual_delta, actual_delta))
-                z = z_next
-                max_seen_sq = max(max_seen_sq, actual_sq)
+
+                candidates = [z + delta]
+                # If float64 rounding of 2-coord step exceeds exact trust-region budget, try 1-coord steps
+                cand_t = z.copy()
+                cand_t[t] = z[t] + min(needed, step_cap) if math.isfinite(needed) else (z[t] + step_cap)
+                candidates.append(cand_t)
+                cand_c = z.copy()
+                cand_c[top_comp] = z[top_comp] - (min(needed, step_cap) if math.isfinite(needed) else step_cap)
+                candidates.append(cand_c)
+
+                chosen_next: Optional[np.ndarray] = None
+                chosen_sq_q: Optional[Fraction] = None
+                for cand in candidates:
+                    if not bool(np.all(np.isfinite(cand))):
+                        continue
+                    sq_q = self._exact_step_sq(z, cand)
+                    if sq_q > 0 and sq_q <= budget_q:
+                        # Ensure cand actually narrows the gap against top_comp
+                        if Fraction(float(cand[t])) - Fraction(float(cand[top_comp])) > gap_q:
+                            chosen_next = cand
+                            chosen_sq_q = sq_q
+                            break
+                if chosen_next is None or chosen_sq_q is None:
+                    # No representable float64 progress step fits inside exact trust-region budget
+                    break
+                # If a 1-ULP upward nudge on z_next[t] achieves exact target_margin within budget_q, take it
+                if Fraction(float(chosen_next[t])) - Fraction(float(chosen_next[top_comp])) < tm_q:
+                    nudged = chosen_next.copy()
+                    nudged[t] = math.nextafter(float(chosen_next[t]), math.inf)
+                    if math.isfinite(float(nudged[t])):
+                        nudged_sq_q = self._exact_step_sq(z, nudged)
+                        if nudged_sq_q <= budget_q and (
+                            Fraction(float(nudged[t])) - Fraction(float(nudged[top_comp])) >= tm_q
+                        ):
+                            chosen_next = nudged
+                            chosen_sq_q = nudged_sq_q
+                z = chosen_next
+                if chosen_sq_q > max_seen_sq_q:
+                    max_seen_sq_q = chosen_sq_q
                 steps += 1
 
-        all_fin = bool(np.all(np.isfinite(z))) and math.isfinite(max_seen_sq)
+        all_fin = bool(np.all(np.isfinite(z)))
         if z.size >= 2 and all_fin:
             final_others = np.delete(z, t)
-            final_gap = float(z[t]) - float(np.max(final_others))
-            margin_achieved = final_gap >= float(target_margin) - 1e-9
+            final_gap_q = Fraction(float(z[t])) - Fraction(float(np.max(final_others)))
+            margin_achieved = final_gap_q >= tm_q
         else:
             margin_achieved = all_fin
+        max_seen_sq = float(max_seen_sq_q)
         probs = _softmax(z) if all_fin else np.full_like(z, float("nan"))
         return HomotopyStepResult(
             final_logits=z,
             steps_taken=steps,
             max_step_norm_sq=max_seen_sq,
             target_prob=float(probs[t]) if all_fin else float("nan"),
-            certified_v5m08=(all_fin and margin_achieved and (max_seen_sq <= self.max_step_norm_sq + 1e-9)),
+            certified_v5m08=(all_fin and margin_achieved and (max_seen_sq_q <= budget_q)),
         )
 
 

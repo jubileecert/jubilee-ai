@@ -66,8 +66,20 @@ def weighted_rms_norm(x: np.ndarray, gamma: np.ndarray, eps: float = 1e-6) -> np
 def naive_robe_commutator_upper_bound(gamma: np.ndarray) -> float:
     """Sharp commutator ceiling `(gamma_max - gamma_min)^2` for naive robes (`V6-M01`)."""
     gv = _require_finite_1d(gamma, "gamma")
-    diff = float(np.max(gv) - np.min(gv))
-    return diff * diff
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        diff = float(np.max(gv) - np.min(gv))
+    if not math.isfinite(diff):
+        return float("inf")
+    if diff == 0.0:
+        return 0.0
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        sq = diff * diff
+    if not math.isfinite(sq):
+        return float("inf")
+    # Preserve strict upper-bound invariant when diff != 0 underflows below subnormal (`W5-02-S04-F12`)
+    if sq == 0.0:
+        return math.nextafter(0.0, math.inf)
+    return sq
 
 
 @dataclass(frozen=True)
@@ -87,12 +99,19 @@ class WeightedRMSNormConjugateRobe:
     def __post_init__(self) -> None:
         u = _require_finite_1d(self.unit_u, "unit_u")
         g = _require_finite_1d(self.gamma, "gamma")
+        eps_v = require_finite_float(self.eps, "eps", min_value=0.0, strict_min=True)
         _require(u.shape == g.shape, "unit_u and gamma must have identical shape.")
         _require(bool(np.all(np.abs(g) > 1e-12)), "gamma entries must be strictly non-zero.")
-        norm_u = float(np.linalg.norm(u))
-        _require(math.isfinite(norm_u) and norm_u > 1e-12, "unit_u must have strictly positive norm.")
-        object.__setattr__(self, "unit_u", u / norm_u)
+        u_max = float(np.max(np.abs(u)))
+        _require(math.isfinite(u_max) and u_max > 0.0, "unit_u must have strictly positive norm.")
+        u_scaled = u / u_max
+        norm_s = float(np.linalg.norm(u_scaled))
+        _require(math.isfinite(norm_s) and norm_s > 0.0, "unit_u must have strictly positive norm.")
+        if u_max <= 1e-12 and (u_max * norm_s) <= 1e-12:
+            raise ValueError("unit_u must have strictly positive norm.")
+        object.__setattr__(self, "unit_u", u_scaled / norm_s)
         object.__setattr__(self, "gamma", g.copy())
+        object.__setattr__(self, "eps", eps_v)
 
     @classmethod
     def from_weighted_alias_pair(
@@ -118,41 +137,60 @@ class WeightedRMSNormConjugateRobe:
         z1 = weighted_rms_norm(v1, np.ones_like(v1), eps=eps)
         z2 = weighted_rms_norm(v2, np.ones_like(v2), eps=eps)
         diff = z1 - z2
-        nd = float(np.linalg.norm(diff))
-        _require(nd > 1e-12, "x1 and x2 are identical after RMS normalization.")
+        nd = _safe_l2_norm(diff)
+        _require(math.isfinite(nd) and nd > 1e-12, "x1 and x2 are identical after RMS normalization.")
         e_diff = diff / nd
-        w_eff = r * g
-        nw = float(np.linalg.norm(w_eff))
-        _require(nw > 1e-12, "Weighted reader row gamma * reader_row is identically zero.")
+        g_unit = g / float(np.max(np.abs(g)))
+        r_max = float(np.max(np.abs(r)))
+        _require(math.isfinite(r_max) and r_max > 0.0, "Weighted reader row gamma * reader_row is identically zero.")
+        w_eff = (r / r_max) * g_unit
+        nw = _safe_l2_norm(w_eff)
+        _require(math.isfinite(nw) and nw > 1e-12, "Weighted reader row gamma * reader_row is identically zero.")
         e_w = w_eff / nw
         # Choose sign to avoid near-cancellation when e_diff ~ e_w
         u_vec = e_diff - e_w if float(np.dot(e_diff, e_w)) <= 0.0 else e_diff + e_w
-        if float(np.linalg.norm(u_vec)) < 1e-12:
+        if _safe_l2_norm(u_vec) < 1e-12:
             u_vec = e_diff
         return cls(unit_u=u_vec, gamma=g, eps=eps, robe_id=robe_id)
 
     def apply_pre_norm(self, x: np.ndarray) -> np.ndarray:
         """Apply exact Euclidean reflection `H_u(x) = x - 2 (x . u) u` BEFORE weighted RMSNorm."""
         xv = np.asarray(x, dtype=np.float64)
-        proj = np.sum(xv * self.unit_u, axis=-1, keepdims=True)
-        return xv - 2.0 * proj * self.unit_u
+        if xv.size == 0:
+            return xv.copy()
+        x_max = float(np.max(np.abs(xv)))
+        if x_max == 0.0 or not math.isfinite(x_max):
+            return xv.copy()
+        xs = xv / x_max
+        proj = np.sum(xs * self.unit_u, axis=-1, keepdims=True)
+        return (xs - 2.0 * proj * self.unit_u) * x_max
 
     def apply_post_norm(self, y: np.ndarray) -> np.ndarray:
-        """Apply exact conjugate intertwiner `G_u(y) = Gamma H_u (Gamma^-1 y)` AFTER weighted RMSNorm."""
+        """Apply exact scale-invariant conjugate intertwiner `G_u(y) = Gamma H_u (Gamma^-1 y)` (`W5-02-S04-F09`)."""
         yv = np.asarray(y, dtype=np.float64)
-        inv_g = 1.0 / self.gamma
-        scaled = yv * inv_g
+        if yv.size == 0:
+            return yv.copy()
+        g_max = float(np.max(np.abs(self.gamma)))
+        g_unit = self.gamma / g_max
+        y_max = float(np.max(np.abs(yv)))
+        if y_max == 0.0 or not math.isfinite(y_max):
+            return yv.copy()
+        y_unit = yv / y_max
+        scaled = y_unit / g_unit
         reflected = self.apply_pre_norm(scaled)
-        return reflected * self.gamma
+        return (reflected * g_unit) * y_max
 
     def rounding_error_envelope(self, y: np.ndarray, *, mantissa_bits: int = 23) -> float:
         """Conservative finite-precision conjugate-robe rounding ceiling (`V6-M02`)."""
         yv = np.asarray(y, dtype=np.float64)
         d = int(self.unit_u.shape[0])
         u_mach = float(2.0 ** (-int(mantissa_bits)))
-        kappa = float(np.max(np.abs(self.gamma)) / np.min(np.abs(self.gamma)))
+        g_abs = np.abs(self.gamma)
+        g_max = float(np.max(g_abs))
+        g_min = float(np.min(g_abs))
+        kappa = float(g_max / g_min) if g_min > 0.0 else float("inf")
         depth = max(1, int(math.ceil(math.log2(max(2, d)))))
-        return float((2.0 + 3.5 * depth) * u_mach * kappa * (float(np.linalg.norm(yv)) + 1.0))
+        return float((2.0 + 3.5 * depth) * u_mach * kappa * (_safe_l2_norm(yv) + 1.0))
 
 
 @dataclass(frozen=True)
@@ -306,14 +344,19 @@ class StatelessQuorumEpochGovernor:
                     )
                 if rng_seed is not None and (isinstance(rng_seed, (bool, np.bool_)) or not isinstance(rng_seed, int)):
                     raise ValueError("rng_seed must be an int or None.")
-                self._rdp_spent_exact = next_exact
-                self._rdp_spent = float(next_exact)
-                self._rdp_release_counter += 1
+                # Compute & validate noisy_sum BEFORE committing RDP budget or release counter (`W5-02-S04-F11`)!
+                cand_counter = self._rdp_release_counter + 1
                 if rng_seed is None:
                     rng = np.random.default_rng()
                 else:
-                    rng = np.random.default_rng(np.random.SeedSequence([int(rng_seed), self._rdp_release_counter]))
-                noisy_sum = int(round(float(live_sum) + float(rng.normal(0.0, self.noise_sigma))))
+                    rng = np.random.default_rng(np.random.SeedSequence([int(rng_seed), cand_counter]))
+                raw_noisy = float(live_sum) + float(rng.normal(0.0, self.noise_sigma))
+                if not math.isfinite(raw_noisy):
+                    raise OverflowError("Noised quorum sum overflowed float64.")
+                noisy_sum = int(round(raw_noisy))
+                self._rdp_spent_exact = next_exact
+                self._rdp_spent = float(next_exact)
+                self._rdp_release_counter = cand_counter
                 fires = noisy_sum >= self.threshold
                 slack = max(0, noisy_sum - self.threshold)
                 return QuorumGraduationDecision(
@@ -487,9 +530,131 @@ class DeepNeuroGenesisGateBank:
         _require(h_vec.shape == u.gate_vec.shape, "h_cold_layer dimension mismatch.")
         rho = require_finite_float(upstream_perturbation_rho, "upstream_perturbation_rho", min_value=0.0)
         start_l = require_strict_int(perturbation_start_layer, "perturbation_start_layer", min_value=0, max_value=u.layer_idx + 1)
+        def _up(val: float) -> float:
+            return math.nextafter(val, math.inf) if math.isfinite(val) else float("inf")
+
+        def _down(val: float) -> float:
+            return math.nextafter(val, -math.inf) if math.isfinite(val) else -float("inf")
+
+        def _frac_sqrt_ceil(q_val: Fraction, bits: int = 64) -> Fraction:
+            if q_val <= 0:
+                return Fraction(0)
+            sn = math.isqrt(q_val.numerator)
+            sd = math.isqrt(q_val.denominator)
+            if sn * sn == q_val.numerator and sd * sd == q_val.denominator:
+                return Fraction(sn, sd)
+            shift = 1 << bits
+            scaled_num = q_val.numerator * (shift * shift)
+            q_ceil = (scaled_num + q_val.denominator - 1) // q_val.denominator
+            root = math.isqrt(q_ceil)
+            if root * root < q_ceil:
+                root += 1
+            return Fraction(root, shift)
+
+        def _exact_or_upper_spectral_norm_frac(mat: np.ndarray) -> Optional[Fraction]:
+            if mat.ndim == 2 and mat.shape[0] == mat.shape[1] and mat.shape[0] > 0:
+                off = mat - np.diag(np.diag(mat))
+                if not bool(np.any(off != 0.0)):
+                    diag_abs = np.abs(np.diag(mat))
+                    mx = float(np.max(diag_abs))
+                    return Fraction(mx) if math.isfinite(mx) else None
+            d_val = _safe_spectral_norm(mat)
+            if not math.isfinite(d_val):
+                return None
+            return Fraction(0) if d_val == 0.0 else Fraction(_up(d_val))
+
+        d_len = int(u.gate_vec.shape[0])
+        if d_len <= 256:
+            r_cur_q = Fraction(rho)
+            for l_i in range(start_l, u.layer_idx + 1):
+                lip_q = Fraction(self.layer_lipschitz[l_i])
+                r_cur_q = r_cur_q * lip_q if (r_cur_q > 0 and lip_q > 0) else Fraction(0)
+                if l_i < u.layer_idx and r_cur_q > 0:
+                    nonzero_units_q: List[Tuple[DeepNeuroGenesisUnit, Fraction]] = []
+                    for v in units_snap:
+                        if v.layer_idx == l_i:
+                            d_v_q = _exact_or_upper_spectral_norm_frac(v.delta_mat)
+                            if d_v_q is None:
+                                return False, -float("inf")
+                            if d_v_q > 0:
+                                nonzero_units_q.append((v, d_v_q))
+                    if nonzero_units_q:
+                        if h_cold_by_layer is None or l_i not in h_cold_by_layer:
+                            return False, -float("inf")
+                        h_l = _require_finite_1d(h_cold_by_layer[l_i], f"h_cold_by_layer[{l_i}]")
+                        jump_sum_q = Fraction(0)
+                        for v, d_v_q in nonzero_units_q:
+                            _require(h_l.shape == v.gate_vec.shape, f"h_cold_by_layer[{l_i}] dimension mismatch.")
+                            s_v_q = sum(
+                                (Fraction(float(v.gate_vec[i])) * Fraction(float(h_l[i])) for i in range(h_l.shape[0])),
+                                Fraction(0),
+                            )
+                            g_v_q = _frac_sqrt_ceil(
+                                sum((Fraction(float(v.gate_vec[i])) ** 2 for i in range(h_l.shape[0])), Fraction(0))
+                            )
+                            tau_v_q = Fraction(float(v.gate_threshold))
+                            hi_q = s_v_q + g_v_q * r_cur_q
+                            lo_q = s_v_q - g_v_q * r_cur_q
+                            if hi_q < tau_v_q:
+                                contrib_q = Fraction(0)
+                            elif lo_q >= tau_v_q:
+                                contrib_q = d_v_q * r_cur_q
+                            else:
+                                with np.errstate(over="ignore", invalid="ignore"):
+                                    dh_cold = v.delta_mat @ h_l
+                                if not bool(np.all(np.isfinite(dh_cold))):
+                                    return False, -float("inf")
+                                jump_norm_q = _frac_sqrt_ceil(
+                                    sum((Fraction(float(x)) ** 2 for x in dh_cold.tolist()), Fraction(0))
+                                )
+                                dr_prod_q = d_v_q * r_cur_q
+                                contrib_q = max(jump_norm_q, dr_prod_q) if s_v_q >= tau_v_q else (jump_norm_q + dr_prod_q)
+                            jump_sum_q += contrib_q
+                        r_cur_q += jump_sum_q
+
+            base_q = sum(
+                (Fraction(float(u.gate_vec[i])) * Fraction(float(h_vec[i])) for i in range(d_len)),
+                Fraction(0),
+            )
+            g_sq_q = sum((Fraction(float(u.gate_vec[i])) ** 2 for i in range(d_len)), Fraction(0))
+            g_norm_q = _frac_sqrt_ceil(g_sq_q, bits=64)
+            nz_count = int(np.count_nonzero(u.gate_vec != 0.0))
+            if nz_count >= 2:
+                h_norm_q = _frac_sqrt_ceil(
+                    sum((Fraction(float(h_vec[i])) ** 2 for i in range(d_len)), Fraction(0)),
+                    bits=32,
+                )
+                dot_slack_q = Fraction(nz_count * 4, 1 << 52) * g_norm_q * (h_norm_q + r_cur_q)
+            else:
+                dot_slack_q = Fraction(0)
+            tau_q = Fraction(float(u.gate_threshold))
+            worst_q = base_q + g_norm_q * r_cur_q + dot_slack_q
+            margin_q = tau_q - worst_q
+            gap_q = tau_q - base_q
+            if margin_q <= 0 or gap_q <= 0 or g_sq_q * (r_cur_q * r_cur_q) >= gap_q * gap_q:
+                try:
+                    m_fail = float(margin_q)
+                except OverflowError:
+                    m_fail = -float("inf")
+                return False, min(0.0, m_fail)
+            try:
+                m_ok = float(margin_q)
+            except OverflowError:
+                return False, -float("inf")
+            if not math.isfinite(m_ok):
+                return False, -float("inf")
+            if m_ok == 0.0:
+                m_ok = math.nextafter(0.0, math.inf)
+            return True, m_ok
+
         r_cur = float(rho)
         for l_i in range(start_l, u.layer_idx + 1):
-            r_cur = r_cur * self.layer_lipschitz[l_i]
+            lip_i = self.layer_lipschitz[l_i]
+            if r_cur > 0.0 and lip_i > 0.0:
+                with np.errstate(over="ignore", invalid="ignore"):
+                    r_cur = _up(r_cur * lip_i)
+            else:
+                r_cur = 0.0
             if not math.isfinite(r_cur):
                 return False, -float("inf")
             if l_i < u.layer_idx and r_cur > 0.0:
@@ -500,7 +665,7 @@ class DeepNeuroGenesisGateBank:
                         if not math.isfinite(d_v):
                             return False, -float("inf")
                         if d_v > 0.0:
-                            nonzero_units.append((v, d_v))
+                            nonzero_units.append((v, _up(d_v)))
                 if nonzero_units:
                     if h_cold_by_layer is None or l_i not in h_cold_by_layer:
                         return False, -float("inf")
@@ -509,48 +674,65 @@ class DeepNeuroGenesisGateBank:
                     for v, d_v in nonzero_units:
                         _require(h_l.shape == v.gate_vec.shape, f"h_cold_by_layer[{l_i}] dimension mismatch.")
                         s_v = v.gate_score(h_l)
-                        g_v = _safe_l2_norm(v.gate_vec)
+                        g_v = _up(_safe_l2_norm(v.gate_vec))
                         if not (math.isfinite(s_v) and math.isfinite(g_v)):
                             return False, -float("inf")
                         tau_v = float(v.gate_threshold)
                         with np.errstate(over="ignore", invalid="ignore"):
-                            hi_score = s_v + g_v * r_cur
-                            lo_score = s_v - g_v * r_cur
+                            hi_score = _up(s_v + _up(g_v * r_cur))
+                            lo_score = _down(s_v - _up(g_v * r_cur))
                         if not (math.isfinite(hi_score) and math.isfinite(lo_score)):
                             return False, -float("inf")
                         if hi_score < tau_v:
                             contrib = 0.0
                         elif lo_score >= tau_v:
                             with np.errstate(over="ignore", invalid="ignore"):
-                                contrib = d_v * r_cur
+                                contrib = _up(d_v * r_cur)
                         else:
                             with np.errstate(over="ignore", invalid="ignore"):
                                 dh_cold = v.delta_mat @ h_l
                             if not bool(np.all(np.isfinite(dh_cold))):
                                 return False, -float("inf")
-                            jump_norm = _safe_l2_norm(dh_cold)
+                            jump_norm = _up(_safe_l2_norm(dh_cold))
                             if not math.isfinite(jump_norm):
                                 return False, -float("inf")
                             with np.errstate(over="ignore", invalid="ignore"):
-                                dr_prod = d_v * r_cur
+                                dr_prod = _up(d_v * r_cur)
                                 if s_v >= tau_v:
                                     contrib = max(jump_norm, dr_prod)
                                 else:
-                                    contrib = jump_norm + dr_prod
+                                    contrib = _up(jump_norm + dr_prod)
                         if not math.isfinite(contrib):
                             return False, -float("inf")
-                        jump_sum += contrib
-                    r_cur = r_cur + jump_sum
+                        jump_sum = _up(jump_sum + contrib)
+                    r_cur = _up(r_cur + jump_sum)
                     if not math.isfinite(r_cur):
                         return False, -float("inf")
-        g_norm = _safe_l2_norm(u.gate_vec)
-        with np.errstate(over="ignore", invalid="ignore"):
-            base_score = u.gate_score(h_vec)
-            worst_score = base_score + g_norm * r_cur
-        if not (math.isfinite(g_norm) and math.isfinite(base_score) and math.isfinite(worst_score)):
+
+        # Outward-rounded conservative gate-closure certificate with float64 dot slack (`W5-02-S04-F10`)
+        g_norm_raw = _safe_l2_norm(u.gate_vec)
+        if not math.isfinite(g_norm_raw):
             return False, -float("inf")
-        margin = float(u.gate_threshold) - worst_score
-        return (margin > 0.0), float(margin)
+        g_norm_up = _up(g_norm_raw) if g_norm_raw > 0.0 else 0.0
+        base_score = u.gate_score(h_vec)
+        if not math.isfinite(base_score):
+            return False, -float("inf")
+        h_norm_up = _up(_safe_l2_norm(h_vec)) if bool(np.any(h_vec != 0.0)) else 0.0
+        with np.errstate(over="ignore", invalid="ignore"):
+            prod_up = _up(g_norm_up * r_cur) if (g_norm_up > 0.0 and r_cur > 0.0) else 0.0
+            dot_slack = (
+                _up(float(max(d_len, 1) * 4) * (2.0**-52) * _up(g_norm_up * _up(h_norm_up + r_cur)))
+                if g_norm_up > 0.0
+                else 0.0
+            )
+            worst_score_up = _up(_up(base_score + prod_up) + dot_slack)
+        if not (math.isfinite(prod_up) and math.isfinite(dot_slack) and math.isfinite(worst_score_up)):
+            return False, -float("inf")
+        tau_f = float(u.gate_threshold)
+        margin_down = _down(tau_f - worst_score_up)
+        if not (math.isfinite(margin_down) and margin_down > 0.0):
+            return False, float(margin_down if math.isfinite(margin_down) else -float("inf"))
+        return True, float(margin_down)
 
     def forward(
         self,

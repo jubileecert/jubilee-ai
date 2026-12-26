@@ -27,6 +27,7 @@ import struct
 import threading
 import unicodedata
 from collections import Counter
+from collections.abc import Sequence as AbcSequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -34,6 +35,35 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 import numpy as np
 
 from ._guards import require_finite_float, require_strict_int, require_utf8_str
+
+
+def _reject_masked_or_bool_seq(obj: Any, name: str, seen: Optional[Set[int]] = None, depth: int = 0) -> None:
+    if depth > 64:
+        raise ValueError(f"{name} exceeded maximum nesting depth.")
+    if isinstance(obj, np.ma.MaskedArray):
+        raise ValueError(f"{name} forbids MaskedArray inputs.")
+    if isinstance(obj, (bool, np.bool_, Enum)):
+        raise ValueError(f"{name} forbids bool/Enum elements.")
+    if isinstance(obj, np.ndarray):
+        if obj.dtype == np.bool_:
+            raise ValueError(f"{name} forbids boolean dtype.")
+        if obj.dtype == object and obj.size > 0:
+            for item in obj.flat:
+                _reject_masked_or_bool_seq(item, name, seen=seen, depth=depth + 1)
+        return
+    if isinstance(obj, (str, bytes, bytearray, memoryview)):
+        raise ValueError(f"{name} requires numeric inputs, not {type(obj).__name__}.")
+    if isinstance(obj, AbcSequence):
+        s = set() if seen is None else seen
+        oid = id(obj)
+        if oid in s:
+            raise ValueError(f"{name} forbids cyclic container inputs.")
+        s.add(oid)
+        try:
+            for item in obj:
+                _reject_masked_or_bool_seq(item, name, seen=s, depth=depth + 1)
+        finally:
+            s.remove(oid)
 from .audit_ledger import (
     CStarTwoPhaseSemilattice,
     sha256_array,
@@ -679,7 +709,12 @@ class ExactBM25MemoryStore:
                 return
             _rev, live_ids, live_roles = self.cstar.snapshot_live_roles()
             with self.cstar._lock:
-                tomb_roles = frozenset(self.cstar.tombstoned_roles)
+                term_skills = self.cstar.tombstoned_skills | self.cstar.graduated_skills
+                tomb_roles = frozenset(self.cstar.tombstoned_roles) | frozenset(
+                    rk
+                    for rk, claims in self.cstar.role_claims.items()
+                    if claims and (claims & term_skills)
+                )
         else:
             _rev = None
             live_ids, live_roles, tomb_roles = live_override
@@ -729,10 +764,19 @@ class ExactBM25MemoryStore:
                 pre_ok, _ = self.cstar.precheck_new_enrollment(sid, role_key=rk)
                 if not pre_ok:
                     return False
+                rev_before = self.cstar.revision
+                was_synced = (self._synced_cstar_rev == rev_before)
                 admitted, _ = self.cstar.enroll(sid, role_key=rk)
                 if not admitted:
                     return False
-                self._synced_cstar_rev = self.cstar.revision
+                rev_after = self.cstar.revision
+                if was_synced and rev_after == rev_before + 1:
+                    self._synced_cstar_rev = rev_after
+                else:
+                    # Concurrent peer C* mutation (e.g., excise of peer or self-excise): resync BEFORE committing local dicts (`W5-02-S06-F02`)
+                    self._sync_cstar_locked()
+                    if not self.cstar.is_live(sid) or self.cstar.get_role_owner(rk) != sid:
+                        return False
             else:
                 _rev, live_ids, live_roles = self.cstar.snapshot_live_roles()
                 if sid not in live_ids or live_roles.get(sid) != rk:
@@ -740,7 +784,10 @@ class ExactBM25MemoryStore:
                 allowed, _ = self.cstar.check_sticky_guard(sid, role_key=rk)
                 if not allowed:
                     return False
-                self._synced_cstar_rev = _rev
+                if self._synced_cstar_rev != _rev:
+                    self._sync_cstar_locked()
+                    if not self.cstar.is_live(sid) or self.cstar.get_role_owner(rk) != sid:
+                        return False
             self.docs[sid] = str(text)
             self.answers[sid] = str(text if answer is None else answer)
             self.roles[sid] = rk
@@ -1022,7 +1069,12 @@ class ExactDenseMemoryStore:
                 return
             _rev, live_ids, live_roles = self.cstar.snapshot_live_roles()
             with self.cstar._lock:
-                tomb_roles = frozenset(self.cstar.tombstoned_roles)
+                term_skills = self.cstar.tombstoned_skills | self.cstar.graduated_skills
+                tomb_roles = frozenset(self.cstar.tombstoned_roles) | frozenset(
+                    rk
+                    for rk, claims in self.cstar.role_claims.items()
+                    if claims and (claims & term_skills)
+                )
         else:
             _rev = None
             live_ids, live_roles, tomb_roles = live_override
@@ -1046,6 +1098,7 @@ class ExactDenseMemoryStore:
             self._synced_cstar_rev = _rev
 
     def _prepare_unit_fp16(self, embedding: np.ndarray) -> np.ndarray:
+        _reject_masked_or_bool_seq(embedding, "embedding")
         raw = np.asarray(embedding)
         if raw.dtype.kind not in ("f", "i", "u"):
             raise ValueError(f"ExactDenseMemoryStore requires real numeric vector (got dtype={raw.dtype}).")
@@ -1086,10 +1139,19 @@ class ExactDenseMemoryStore:
                 pre_ok, _ = self.cstar.precheck_new_enrollment(sid, role_key=rk)
                 if not pre_ok:
                     return False
+                rev_before = self.cstar.revision
+                was_synced = (self._synced_cstar_rev == rev_before)
                 admitted, _ = self.cstar.enroll(sid, role_key=rk)
                 if not admitted:
                     return False
-                self._synced_cstar_rev = self.cstar.revision
+                rev_after = self.cstar.revision
+                if was_synced and rev_after == rev_before + 1:
+                    self._synced_cstar_rev = rev_after
+                else:
+                    # Concurrent peer C* mutation (e.g., excise of peer or self-excise): resync BEFORE committing local dicts (`W5-02-S06-F02`)
+                    self._sync_cstar_locked()
+                    if not self.cstar.is_live(sid) or self.cstar.get_role_owner(rk) != sid:
+                        return False
             else:
                 _rev, live_ids, live_roles = self.cstar.snapshot_live_roles()
                 if sid not in live_ids or live_roles.get(sid) != rk:
@@ -1097,7 +1159,10 @@ class ExactDenseMemoryStore:
                 allowed, _ = self.cstar.check_sticky_guard(sid, role_key=rk)
                 if not allowed:
                     return False
-                self._synced_cstar_rev = _rev
+                if self._synced_cstar_rev != _rev:
+                    self._sync_cstar_locked()
+                    if not self.cstar.is_live(sid) or self.cstar.get_role_owner(rk) != sid:
+                        return False
             self.vectors[sid] = v16
             self.docs[sid] = str(text)
             self.answers[sid] = str(text if answer is None else answer)
@@ -1148,6 +1213,7 @@ class ExactDenseMemoryStore:
         if k_req == 0:
             return []
         thr_opt = None if ood_threshold is None else require_finite_float(ood_threshold, "ood_threshold")
+        _reject_masked_or_bool_seq(query_embedding, "query_embedding")
         raw_q = np.asarray(query_embedding)
         if raw_q.dtype.kind not in ("f", "i", "u"):
             return []
@@ -1363,8 +1429,15 @@ class TwoWorldHybridMemory:
                     return cur_rev, self.active_ids, self.bm25.roles
                 rev, live_ids, live_roles = self.cstar.snapshot_live_roles()
                 with self.cstar._lock:
-                    tomb_roles = frozenset(self.cstar.tombstoned_roles)
-                    dead_all = frozenset(self.cstar.tombstoned_skills | self.cstar.graduated_skills)
+                    term_skills = self.cstar.tombstoned_skills | self.cstar.graduated_skills
+                    dead_all = frozenset(
+                        term_skills | self.cstar.sticky_refused_skills | self.cstar.refused_history
+                    )
+                    tomb_roles = frozenset(self.cstar.tombstoned_roles) | frozenset(
+                        rk
+                        for rk, claims in self.cstar.role_claims.items()
+                        if claims and (claims & term_skills)
+                    )
                 for tsid in dead_all - self._synced_cstar_dead:
                     self._tombstoned_norm_ids.add(_canonical_identity_key(tsid))
                     self._synced_cstar_dead.add(tsid)

@@ -21,13 +21,14 @@ Zero `assert` statements (`python -O -B` safe). Zero top-level heavy imports.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from fractions import Fraction
 import hashlib
 import math
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
-from ._guards import require_finite_float, require_strict_int
+from ._guards import require_finite_array, require_finite_float, require_strict_int
 
 
 def _require(cond: bool, msg: str) -> None:
@@ -61,13 +62,22 @@ class MoERouteMarginCertifier:
         g = _as_finite_f64(logits, "logits").reshape(-1)
         _require(1 <= k_i < g.size, "Require 1 <= k < num_experts")
         s = np.sort(g)[::-1]
-        return float(s[k_i - 1] - s[k_i])
+        with np.errstate(over="ignore", invalid="ignore"):
+            gap = float(s[k_i - 1] - s[k_i])
+        if not math.isfinite(gap):
+            raise ValueError("topk_gap overflowed float64 bounds")
+        return gap
 
     @classmethod
     def route_certified(cls, logits: np.ndarray, k: int, *, e_delta: float, e_round: float = 0.0) -> bool:
+        k_i = require_strict_int(k, "k", min_value=1)
         ed = require_finite_float(e_delta, "e_delta", min_value=0.0)
         er = require_finite_float(e_round, "e_round", min_value=0.0)
-        return cls.topk_gap(logits, k) > 2.0 * (ed + er)
+        g = _as_finite_f64(logits, "logits").reshape(-1)
+        _require(1 <= k_i < g.size, "Require 1 <= k < num_experts")
+        s = np.sort(g)[::-1]
+        gap_q = Fraction(float(s[k_i - 1])) - Fraction(float(s[k_i]))
+        return gap_q > Fraction(2) * (Fraction(ed) + Fraction(er))
 
 
 def dropless_moe_dispatch(
@@ -78,12 +88,12 @@ def dropless_moe_dispatch(
     top_k: int = 2,
 ) -> np.ndarray:
     """Dropless token-choice MoE dispatch (`B=N == B=1`, zero cross-tenant bleed, `V9-M08`)."""
-    x = np.asarray(batch_tokens, dtype=np.float64)
-    w_r = np.asarray(router_weights, dtype=np.float64)
-    _require(x.ndim == 2 and w_r.ndim == 2 and w_r.shape[0] == x.shape[1], "Invalid MoE shapes")
-    _require(bool(np.all(np.isfinite(x))) and bool(np.all(np.isfinite(w_r))), "MoE inputs and router_weights must be finite (R3B-F07)")
-    n_exp = w_r.shape[1]
-    _require(len(expert_fns) == n_exp and 1 <= top_k <= n_exp, "Invalid expert_fns or top_k")
+    x = require_finite_array(batch_tokens, "batch_tokens", ndim=2, dtype=np.float64, allow_bool=False)
+    w_r = require_finite_array(router_weights, "router_weights", ndim=2, dtype=np.float64, allow_bool=False)
+    _require(w_r.shape[0] == x.shape[1], "Invalid MoE shapes")
+    n_exp = int(w_r.shape[1])
+    _require(len(expert_fns) == n_exp and n_exp >= 1, "Invalid expert_fns")
+    tk = require_strict_int(top_k, "top_k", min_value=1, max_value=n_exp)
 
     out = np.zeros_like(x)
     for i in range(x.shape[0]):
@@ -92,7 +102,7 @@ def dropless_moe_dispatch(
         _require(bool(np.all(np.isfinite(scores))), "MoE router scores overflowed to non-finite values (R4B-F03)")
         # Canonical deterministic tie-break on expert index
         order = sorted(range(n_exp), key=lambda e: (-float(scores[e]), e))
-        chosen = order[:top_k]
+        chosen = order[:tk]
         top_vals = np.array([scores[e] for e in chosen], dtype=np.float64)
         top_vals = top_vals - np.max(top_vals)
         probs = np.exp(top_vals)

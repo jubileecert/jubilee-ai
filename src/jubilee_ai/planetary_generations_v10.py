@@ -4,8 +4,10 @@ Pure-NumPy + Python stdlib production implementations of Crown Theorem 3
 together with Open Frontiers V10-D04 and V10-D10:
 
 - ``FractionalCoverGenerationalFirewall`` (``V10-D10``, ``CT3.b``):
-  Exact reachability-graph fractional cover ``C`` (continuous consensus) and integral
-  cover ``h`` (binary consensus), exact affine Gaussian minimax risk
+  Reachability-graph fractional cover ``C`` (continuous consensus, certified exact when
+  ``packing_certified_exact=True`` and a feasible lower bound otherwise) and integral
+  cover ``h`` (binary consensus, certified exact when ``integral_cover_exact=True`` and
+  a valid upper bound otherwise), exact affine Gaussian minimax risk
   ``R^2 * 4 p / (4 p + C^2 mu^2)`` and threshold ``mu_min = (2 sqrt(p) / C) * sqrt((R/E)^2 - 1)``,
   fail-closed Reachability Collapse Guard blocking any shared private upstream trunk
   that collapses ``C -> 1``, and single-cut generation fusion achieving ``< 1%`` RMS at
@@ -66,7 +68,9 @@ def _fraction_to_float_safe(q: Fraction) -> float:
 
 
 def _reject_nested_bools(obj: object, name: str) -> None:
-    """Reject Python bool / np.bool_ and byte/str buffers recursively BEFORE NumPy upcasts them (R4B-F04)."""
+    """Reject Python bool / np.bool_, MaskedArray, and byte/str buffers recursively BEFORE NumPy upcasts them (R4B-F04)."""
+    if isinstance(obj, np.ma.MaskedArray):
+        raise ValueError(f"{name} must not be a MaskedArray")
     if isinstance(obj, (str, bytes, bytearray, memoryview)):
         raise ValueError(f"{name} must be numeric, not {type(obj).__name__}")
     if isinstance(obj, np.ndarray):
@@ -316,35 +320,62 @@ def _solve_component_set_cover(comp_verts: List[int], comp_masks: List[Tuple[int
     v_to_local = {v: idx for idx, v in enumerate(comp_verts)}
     local_masks = [tuple(sorted(v_to_local[v] for v in s)) for s in comp_masks]
 
-    if n_v <= 18 and len(local_masks) <= 48:
-        target = (1 << n_v) - 1
-        bitmasks: List[int] = []
+    # Exact reduction: prune dominated subset masks and collapse twin vertices sharing identical mask incidence
+    pruned: List[int] = []
+    if len(local_masks) <= 4096:
+        raw_bms: List[int] = []
         for s in local_masks:
             bm = 0
             for i in s:
                 bm |= 1 << i
             if bm:
-                bitmasks.append(bm)
-        uniq = sorted(set(bitmasks), key=lambda x: x.bit_count(), reverse=True)
-        pruned: List[int] = []
+                raw_bms.append(bm)
+        uniq = sorted(set(raw_bms), key=lambda x: x.bit_count(), reverse=True)
         for bm in uniq:
             if not any((bm & other) == bm for other in pruned):
                 pruned.append(bm)
-        frontier = {0}
-        visited = {0}
-        steps = 0
-        while frontier:
-            if target in frontier:
-                return steps, True
-            steps += 1
-            nxt: Set[int] = set()
-            for state in frontier:
-                for bm in pruned:
-                    ns = state | bm
-                    if ns not in visited:
-                        visited.add(ns)
-                        nxt.add(ns)
-            frontier = nxt
+                if len(pruned) > 48:
+                    break
+
+    if 0 < len(pruned) <= 48:
+        v_sigs: List[int] = []
+        seen_sigs: Set[int] = set()
+        for v_idx in range(n_v):
+            sig = 0
+            v_bit = 1 << v_idx
+            for m_i, bm in enumerate(pruned):
+                if bm & v_bit:
+                    sig |= 1 << m_i
+            if sig not in seen_sigs:
+                seen_sigs.add(sig)
+                v_sigs.append(sig)
+        n_red = len(v_sigs)
+        if n_red <= 18:
+            red_bms: List[int] = []
+            for m_i in range(len(pruned)):
+                rbm = 0
+                m_bit = 1 << m_i
+                for r_idx, sig in enumerate(v_sigs):
+                    if sig & m_bit:
+                        rbm |= 1 << r_idx
+                if rbm:
+                    red_bms.append(rbm)
+            target = (1 << n_red) - 1
+            frontier = {0}
+            visited = {0}
+            steps = 0
+            while frontier:
+                if target in frontier:
+                    return steps, True
+                steps += 1
+                nxt: Set[int] = set()
+                for state in frontier:
+                    for bm in red_bms:
+                        ns = state | bm
+                        if ns not in visited:
+                            visited.add(ns)
+                            nxt.add(ns)
+                frontier = nxt
 
     uncovered = set(range(n_v))
     h = 0
@@ -372,27 +403,63 @@ def _solve_component_packing(
         out[comp_verts[0]] = 1.0
         return out, [1.0], True
 
+    # Prune redundant subset rows (w >= 0 => sum_{v in S1} w_v <= sum_{v in S2} w_v <= 1 for S1 <= S2)
+    # BEFORE checking the Simplex row threshold; stop pruning early if >512 maximal rows exist.
+    v_to_local = {v: idx for idx, v in enumerate(comp_verts)}
+    active_m_indices: List[int] = list(range(len(comp_masks)))
+    if len(comp_masks) <= 4096:
+        indexed_bms: List[Tuple[int, int]] = []
+        for m_idx, s in enumerate(comp_masks):
+            bm = 0
+            for v in s:
+                bm |= 1 << v_to_local[v]
+            indexed_bms.append((m_idx, bm))
+        indexed_bms.sort(key=lambda pair: pair[1].bit_count(), reverse=True)
+        max_indices: List[int] = []
+        max_bms: List[int] = []
+        pruned_ok = True
+        for m_idx, bm in indexed_bms:
+            if not any((bm & other) == bm for other in max_bms):
+                max_indices.append(m_idx)
+                max_bms.append(bm)
+                if len(max_bms) > 512:
+                    pruned_ok = False
+                    break
+        if pruned_ok:
+            active_m_indices = max_indices
+
+    if len(active_m_indices) == 1:
+        out = {v: 0.0 for v in comp_verts}
+        out[comp_verts[0]] = 1.0
+        y_full_comp = [0.0] * len(comp_masks)
+        y_full_comp[active_m_indices[0]] = 1.0
+        return out, y_full_comp, True
+
+    active_masks = [comp_masks[m_idx] for m_idx in active_m_indices]
+
     # Group vertices sharing the exact same incident mask signature (identical columns in M)
     v_masks: Dict[int, List[int]] = {v: [] for v in comp_verts}
-    for m_idx, s in enumerate(comp_masks):
+    for r_idx, s in enumerate(active_masks):
         for v in s:
-            v_masks[v].append(m_idx)
+            v_masks[v].append(r_idx)
     sig_groups: Dict[Tuple[int, ...], List[int]] = {}
     for v in comp_verts:
         sig = tuple(v_masks[v])
         sig_groups.setdefault(sig, []).append(v)
 
     sigs = list(sig_groups.keys())
-    n_m = len(comp_masks)
+    n_m = len(active_masks)
     n_a = len(sigs)
     M_red = np.zeros((n_m, n_a), dtype=np.float64)
     for c_idx, sig in enumerate(sigs):
         for r_idx in sig:
             M_red[r_idx, c_idx] = 1.0
 
+    y_list = [0.0] * len(comp_masks)
     if n_m <= 512 and n_a <= 512:
         w_red, y_red, exact_ok = _solve_fractional_packing_simplex(M_red)
-        y_list = [float(v) for v in y_red]
+        for r_idx, orig_m in enumerate(active_m_indices):
+            y_list[orig_m] = float(y_red[r_idx])
     else:
         x = np.full(n_a, 1.0 / float(n_a), dtype=np.float64)
         y = np.full(n_m, 1.0 / float(n_m), dtype=np.float64)
@@ -409,7 +476,6 @@ def _solve_component_packing(
         x_sol = x_avg / 800.0
         max_load_act = float(np.max(M_red @ x_sol))
         w_red = x_sol / max_load_act if max_load_act > 0.0 else np.ones(n_a, dtype=np.float64)
-        y_list = [0.0] * n_m
         exact_ok = False
 
     out = {v: 0.0 for v in comp_verts}
@@ -708,7 +774,10 @@ class FractionalCoverGenerationalFirewall:
                     dual_feas_exact = all(col_cov[v] >= one_frac for v in priv_verts)
                     all_c_exact = dual_feas_exact and (primal_q == dual_q)
 
+        # Directed-downward rounding guarantees weak LP duality Fraction(C) <= primal_q <= C_dual* (W5-02-S02-F01)
         C = float(primal_q)
+        if math.isfinite(C) and Fraction(C) > primal_q:
+            C = math.nextafter(C, 0.0)
         return C, w, total_h, False, all_c_exact, all_h_exact, False
 
     @classmethod
@@ -717,6 +786,8 @@ class FractionalCoverGenerationalFirewall:
         num_teachers: int,
         reachability_masks: Optional[Sequence[Sequence[int]]] = None,
         allow_public_teachers: bool = False,
+        *,
+        require_exact: bool = False,
     ) -> Tuple[float, np.ndarray, int, bool]:
         """Compute (fractional_cover_C, packing_weights_w, integral_cover_h, collapse_detected).
 
@@ -725,14 +796,25 @@ class FractionalCoverGenerationalFirewall:
         - Fails closed with ``ValueError`` if any teacher is omitted from ``reachability_masks``
           unless ``allow_public_teachers=True`` is explicitly passed (in which case ``C``, ``h``,
           and collapse are computed strictly on the private teacher subgraph).
-        - Decomposes connected components and deduplicates identical column signatures before
-          invoking exact Tableau Simplex + exact rational feasibility enforcement ``M w <= 1``.
+        - Prunes dominated subset masks and decomposes connected components before invoking
+          exact Tableau Simplex + exact rational feasibility enforcement ``M w <= 1``.
+        - ``C`` is always a certified feasible lower bound on the LP optimum ``C*`` and ``h``
+          is always a valid integral cover upper bound on ``h*``. Pass ``require_exact=True``
+          to fail closed unless both ``packing_certified_exact`` and ``integral_cover_exact``
+          are proved, or call ``certify_cut()`` to inspect both exactness flags directly.
         """
-        C, w, h, collapsed, _, _, _ = cls._solve_reachability_packing_detailed(
+        req_exact = _require_bool(require_exact, "require_exact")
+        C, w, h, collapsed, c_exact, h_exact, _ = cls._solve_reachability_packing_detailed(
             num_teachers,
             reachability_masks,
             allow_public_teachers=allow_public_teachers,
         )
+        if req_exact and not (c_exact and h_exact):
+            raise ValueError(
+                f"Exact optimality could not be certified "
+                f"(packing_certified_exact={c_exact}, integral_cover_exact={h_exact}); "
+                "use certify_cut() to inspect bounds and exactness flags."
+            )
         return C, w, h, collapsed
 
     def certify_cut(
@@ -894,6 +976,8 @@ class LinearPortGenerationTransporter:
     """
 
     def __init__(self, transport_matrix_T: object) -> None:
+        if isinstance(transport_matrix_T, np.ma.MaskedArray):
+            raise ValueError("transport_matrix_T must not be a MaskedArray")
         # Preserve exact rational coefficients BEFORE float64 view (fixes A15 & R2B-F02!)
         self._T_frac: Optional[List[List[Fraction]]] = None
         if isinstance(transport_matrix_T, np.ndarray) and np.issubdtype(transport_matrix_T.dtype, np.floating):
@@ -1119,6 +1203,69 @@ class CompilationFeasibilityReport:
     required_min_mu_at_target_eta: float
 
 
+def _sqrt_ratio_rne_float(num: int, den: int) -> float:
+    """Return correctly rounded (IEEE-754 RNE) binary64 sqrt(num / den) without intermediate float underflow."""
+    if num <= 0:
+        return 0.0
+    if den <= 0:
+        raise ValueError("Denominator must be positive")
+    q = Fraction(num, den)
+    e = (num.bit_length() - den.bit_length()) // 2
+    if e < -1076:
+        return 0.0
+    if e > 1025:
+        return math.inf
+    r_scaled = Fraction(num, den << (2 * e)) if e >= 0 else Fraction(num << (-2 * e), den)
+    m = math.sqrt(float(r_scaled))
+    try:
+        x = math.ldexp(m, e)
+    except OverflowError:
+        x = math.inf
+
+    def _sq_cmp(fv: float) -> int:
+        if not math.isfinite(fv):
+            return 1
+        fq = Fraction(fv)
+        sq = fq * fq
+        if sq < q:
+            return -1
+        if sq > q:
+            return 1
+        return 0
+
+    c0 = _sq_cmp(x)
+    if c0 == 0:
+        return x
+    if c0 < 0:
+        lo = x
+        hi = math.nextafter(lo, math.inf)
+        while math.isfinite(hi) and _sq_cmp(hi) < 0:
+            lo = hi
+            hi = math.nextafter(lo, math.inf)
+    else:
+        hi = x
+        lo = math.nextafter(hi, 0.0) if hi > 0.0 else 0.0
+        while lo > 0.0 and _sq_cmp(lo) > 0:
+            hi = lo
+            lo = math.nextafter(hi, 0.0)
+
+    if not math.isfinite(hi):
+        mid_max = Fraction(sys.float_info.max) + Fraction(1 << (1023 - 53), 1)
+        return math.inf if q >= mid_max * mid_max else lo
+    if _sq_cmp(lo) == 0:
+        return lo
+    if _sq_cmp(hi) == 0:
+        return hi
+    mid = (Fraction(lo) + Fraction(hi)) / 2
+    mid_sq = mid * mid
+    if q < mid_sq:
+        return lo
+    if q > mid_sq:
+        return hi
+    lo_bits = struct.unpack(">Q", struct.pack(">d", lo))[0]
+    return lo if (lo_bits & 1) == 0 else hi
+
+
 class CompilationFeasibilityCertifier:
     """Quantitative Compilation Theorem certifier (V10-D04, cross-audit Part V).
 
@@ -1175,7 +1322,8 @@ class CompilationFeasibilityCertifier:
         feasible = mse_q <= eta_sq_q
 
         mse = float(mse_q)
-        rms = math.sqrt(max(0.0, mse))
+        # Correctly rounded binary64 sqrt(mse_q) directly from exact rational without intermediate underflow (W5-01-S01-F03)
+        rms = _sqrt_ratio_rne_float(mse_q.numerator, mse_q.denominator)
         try:
             S_val = float(S_q)
         except OverflowError:

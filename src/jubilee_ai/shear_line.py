@@ -125,32 +125,91 @@ def solve_shear_line_proximal(
     require_strict_int(max_steps, "max_steps")
     _require(tau > 0.0 and tol >= 0.0 and max_steps >= 1, "invalid solver parameters")
 
-    rhs = np.concatenate([d_z * f_arr, -b_arr])
-    lhs_op = np.eye(d + m, dtype=np.float64) + tau * M
-    v = np.zeros(d + m, dtype=np.float64)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        rhs = np.concatenate([d_z * f_arr, -b_arr])
+        lhs_op = np.eye(d + m, dtype=np.float64) + tau * M
+    _require(bool(np.all(np.isfinite(rhs))), "shear-line RHS overflowed or became non-finite")
+    _require(bool(np.all(np.isfinite(lhs_op))), "shear-line proximal operator (I + tau M) overflowed or became non-finite")
+
+    n_dim = d + m
+    u_round = 2.0 ** -53
+    gamma_res = ((n_dim + 2) * u_round) / max(1e-15, 1.0 - (n_dim + 2) * u_round)
+    gamma_lin = ((n_dim + 4) * u_round) / max(1e-15, 1.0 - (n_dim + 4) * u_round)
+    abs_M = np.abs(M)
+    abs_rhs = np.abs(rhs)
+    abs_rhs_norm = float(np.linalg.norm(abs_rhs))
+    rhs_err_norm = u_round * float(np.linalg.norm(rhs[:d]))
+    _require(math.isfinite(abs_rhs_norm) and math.isfinite(rhs_err_norm), "shear-line RHS norm overflowed")
+
+    v = np.zeros(n_dim, dtype=np.float64)
     paradox_gap = float("inf")
-    res_norm = float(np.linalg.norm(M @ v - rhs))
+    paradox_gap_upper = float("inf")
+    res_upper = float("inf")
+    err_bound = float("inf")
     steps = 0
     for step in range(1, max_steps + 1):
-        v_next = np.linalg.solve(lhs_op, v + tau * rhs)
-        paradox_gap = float(np.linalg.norm(v_next - v))
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            rhs_step = v + tau * rhs
+        _require(bool(np.all(np.isfinite(rhs_step))), "shear-line proximal step RHS overflowed")
+        try:
+            v_next = np.linalg.solve(lhs_op, rhs_step)
+        except np.linalg.LinAlgError as exc:
+            raise ValueError(f"shear-line proximal solve failed: {exc}") from exc
+        _require(bool(np.all(np.isfinite(v_next))), "shear-line proximal iterate overflowed or became non-finite")
+
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            gap_vec = v_next - v
+            paradox_gap = float(np.linalg.norm(gap_vec))
+            v_norm = float(np.linalg.norm(v))
+            v_next_norm = float(np.linalg.norm(v_next))
+            paradox_gap_upper = paradox_gap + u_round * (v_next_norm + v_norm)
+
+            abs_v_next = np.abs(v_next)
+            mv_abs = abs_M @ abs_v_next
+            mv_abs_norm = float(np.linalg.norm(mv_abs))
+
+            res_vec = M @ v_next - rhs
+            res_fl = float(np.linalg.norm(res_vec))
+            res_upper = res_fl + gamma_res * (mv_abs_norm + abs_rhs_norm) + rhs_err_norm
+
+            e_lin_vec = lhs_op @ v_next - rhs_step
+            e_lin_fl = float(np.linalg.norm(e_lin_vec))
+            lhs_abs_v_norm = float(np.linalg.norm(abs_v_next + tau * mv_abs))
+            e_lin_upper = (
+                e_lin_fl
+                + gamma_lin * (lhs_abs_v_norm + v_norm + tau * abs_rhs_norm)
+                + tau * rhs_err_norm
+            )
+
+        _require(
+            bool(np.all(np.isfinite(res_vec)))
+            and math.isfinite(res_upper)
+            and math.isfinite(paradox_gap_upper),
+            "shear-line residual or gap certificate overflowed",
+        )
         v = v_next
-        res_norm = float(np.linalg.norm(M @ v - rhs))
+        err_from_res = res_upper / mu
+        err_from_gap = (
+            (paradox_gap_upper + e_lin_upper) / (tau * mu)
+            if math.isfinite(e_lin_upper)
+            else float("inf")
+        )
+        err_bound = min(err_from_res, err_from_gap)
+        _require(math.isfinite(err_bound), "shear-line error certificate overflowed")
         steps = step
-        if res_norm <= tol and paradox_gap <= tol:
+        if res_upper <= tol and paradox_gap_upper <= tol:
             break
 
-    err_bound = min(res_norm / mu, paradox_gap / (tau * mu))
     z_out = v[:d].copy()
     p_out = v[d:].copy()
     return ShearLineSolution(
         z=z_out,
         p=p_out,
-        residual_norm=res_norm,
+        residual_norm=float(res_upper),
         error_upper_bound=float(err_bound),
         paradox_gap=float(paradox_gap),
         steps=steps,
-        converged=bool(res_norm <= tol and paradox_gap <= tol),
+        converged=bool(res_upper <= tol and paradox_gap_upper <= tol),
         digest=_canonical_f64_sha256(v),
     )
 
@@ -163,10 +222,60 @@ def cayley_key_turn(v: np.ndarray, J: np.ndarray, alpha: float) -> np.ndarray:
     _require(J_arr.ndim == 2 and J_arr.shape[0] == J_arr.shape[1] == v_arr.size, "J shape mismatch")
     if v_arr.size == 0:
         return v_arr.copy()
-    sym_err = float(np.max(np.abs(J_arr + J_arr.T)))
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        sym_err = float(np.max(np.abs(J_arr + J_arr.T)))
     _require(math.isfinite(sym_err) and max(abs(alpha_f), 1.0) * sym_err <= 1e-12, "J must be skew-symmetric")
-    eye = np.eye(v_arr.size, dtype=np.float64)
-    return np.linalg.solve(eye + alpha_f * J_arr, (eye - alpha_f * J_arr) @ v_arr)
+    if alpha_f == 0.0:
+        return v_arr.copy()
+    j_max = float(np.max(np.abs(J_arr)))
+    v_max = float(np.max(np.abs(v_arr)))
+    if j_max == 0.0 or v_max == 0.0:
+        return v_arr.copy()
+
+    # Exact orthogonal spectral Cayley transform via Hermitian eigh(i * J_s) (`W5-02-S08-F02`):
+    # J = 2^ej * J_s = -i Q diag(2^ej * lam_s) Q^H => eigenvalues of (I+aJ)^-1(I-aJ) are (1 + i a_k)/(1 - i a_k).
+    _, ej = math.frexp(j_max)
+    J_s = np.ldexp(J_arr, -ej)
+    J_s = 0.5 * (J_s - J_s.T)
+    try:
+        lam_s, Q = np.linalg.eigh(1j * J_s)
+    except np.linalg.LinAlgError as exc:
+        raise ValueError(f"cayley_key_turn eigendecomposition failed: {exc}") from exc
+
+    ma, ea = math.frexp(alpha_f)
+    factors = np.empty(v_arr.size, dtype=np.complex128)
+    for idx_k, lk in enumerate(lam_s.tolist()):
+        if lk == 0.0:
+            factors[idx_k] = 1.0 + 0.0j
+            continue
+        ml, el = math.frexp(float(lk))
+        e_tot = ea + ej + el
+        m_tot = ma * ml
+        if e_tot > 60:
+            imag_part = math.ldexp(2.0 / m_tot, -e_tot) if e_tot <= 1075 else 0.0
+            factors[idx_k] = complex(-1.0, imag_part)
+        elif e_tot < -60:
+            imag_part = math.ldexp(2.0 * m_tot, e_tot) if e_tot >= -1075 else 0.0
+            factors[idx_k] = complex(1.0, imag_part)
+        else:
+            ak = math.ldexp(m_tot, e_tot)
+            ak_sq = ak * ak
+            denom = 1.0 + ak_sq
+            factors[idx_k] = complex((1.0 - ak_sq) / denom, (2.0 * ak) / denom)
+
+    _, ev = math.frexp(v_max)
+    v_s = np.ldexp(v_arr, -ev)
+    proj = Q.conj().T @ v_s
+    out_s = np.real(Q @ (factors * proj))
+    out = np.ldexp(out_s, ev)
+    _require(bool(np.all(np.isfinite(out))), "cayley_key_turn produced non-finite output")
+    v_s_norm = float(np.linalg.norm(v_s))
+    out_s_norm = float(np.linalg.norm(out_s))
+    _require(
+        abs(out_s_norm - v_s_norm) <= 1e-9 * max(v_s_norm, 1e-300),
+        "cayley_key_turn isometry tolerance violated",
+    )
+    return out
 
 
 def inside_out_bolt_discover(
@@ -303,24 +412,45 @@ class HouseholderRobe:
         x_arr = require_finite_array(x, "x", dtype=np.float64).reshape(-1)
         require_finite_float(eps, "eps")
         _require(eps > 0.0, "eps must be positive")
+        eps_sqrt = math.sqrt(eps)
 
         def rms(v: np.ndarray) -> np.ndarray:
-            return v / np.sqrt(float(np.mean(v * v)) + eps)
+            v_max = float(np.max(np.abs(v))) if v.size > 0 else 0.0
+            scale = max(v_max, eps_sqrt)
+            if scale == 0.0:
+                return np.zeros_like(v)
+            _, exp_s = math.frexp(scale)
+            vs = np.ldexp(v, -exp_s)
+            se = math.ldexp(eps_sqrt, -exp_s)
+            denom = math.sqrt(float(np.mean(vs * vs)) + se * se)
+            return vs / denom
 
         return float(np.max(np.abs(rms(self.apply(x_arr)) - self.apply(rms(x_arr)))))
 
 
 def construct_unaliasing_robe(w: np.ndarray, x1: np.ndarray, x2: np.ndarray) -> HouseholderRobe:
-    """Closed-form pre-layer Householder robe `u = w + (x1 - x2)` un-aliasing `ker(W)` (`pre_layer_householder_unaliases_kernel`)."""
+    """Closed-form scale-invariant pre-layer Householder robe un-aliasing `x1 - x2` onto `±w_hat` (`W5-02-S08-F05`)."""
     w_arr = require_finite_array(w, "w", dtype=np.float64).reshape(-1)
     x1_arr = require_finite_array(x1, "x1", dtype=np.float64).reshape(-1)
     x2_arr = require_finite_array(x2, "x2", dtype=np.float64).reshape(-1)
     _require(w_arr.size == x1_arr.size == x2_arr.size and w_arr.size > 0, "dimension mismatch")
-    delta = x1_arr - x2_arr
-    _require(float(np.max(np.abs(w_arr))) > 0.0 and float(np.max(np.abs(delta))) > 0.0, "w and x1-x2 must be nonzero")
-    u = w_arr + delta
-    if float(np.max(np.abs(u))) <= 1e-12 * max(float(np.max(np.abs(w_arr))), float(np.max(np.abs(delta)))):
-        u = w_arr - delta
+    w_max = float(np.max(np.abs(w_arr)))
+    _require(w_max > 0.0 and math.isfinite(w_max), "w and x1-x2 must be nonzero")
+    _, ew = math.frexp(w_max)
+    w_s = np.ldexp(w_arr, -ew)
+    w_hat = w_s / float(np.linalg.norm(w_s))
+
+    x_max = max(float(np.max(np.abs(x1_arr))), float(np.max(np.abs(x2_arr))))
+    _require(x_max > 0.0 and math.isfinite(x_max), "w and x1-x2 must be nonzero")
+    _, ex = math.frexp(x_max)
+    d_s = np.ldexp(x1_arr, -ex) - np.ldexp(x2_arr, -ex)
+    d_max = float(np.max(np.abs(d_s)))
+    _require(d_max > 0.0 and math.isfinite(d_max), "w and x1-x2 must be nonzero")
+    _, ed = math.frexp(d_max)
+    d_ss = np.ldexp(d_s, -ed)
+    d_hat = d_ss / float(np.linalg.norm(d_ss))
+
+    u = (w_hat + d_hat) if float(np.dot(w_hat, d_hat)) >= 0.0 else (w_hat - d_hat)
     return HouseholderRobe(u=u)
 
 
@@ -612,7 +742,10 @@ def proximal_clamp_int64(
     arr = _require_strict_int64_array(acc_z, "acc_z")
     if arr.size == 0:
         return arr.copy()
-    r_q = max(1, int(round(Fraction(rad) * (1 << qb))))
+    q_rad = Fraction(rad) * (1 << qb)
+    r_q = q_rad.numerator // q_rad.denominator
+    if r_q <= 0:
+        return np.zeros_like(arr)
     vals = [int(v) for v in arr.ravel().tolist()]
     norm2 = sum(v * v for v in vals)
     if norm2 <= r_q * r_q:

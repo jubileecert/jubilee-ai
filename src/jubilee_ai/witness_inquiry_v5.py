@@ -53,6 +53,16 @@ def noisy_blackwell_bellman_risk(
     `713/500` at `BSC(1/10)`) with `probe_cost = 1/2, exact_buy_cost = 3, miss_loss = 12`!
     """
     require_strict_int(horizon, "horizon", min_value=0)
+    for _arg_name, _arg_val in (
+        ("prior_p", prior_p),
+        ("bsc_eps", bsc_eps),
+        ("probe_cost", probe_cost),
+        ("miss_loss", miss_loss),
+    ):
+        if type(_arg_val) is not Fraction:
+            raise ValueError(f"{_arg_name} must be an exact Fraction, got {type(_arg_val).__name__}")
+    if exact_buy_cost is not None and type(exact_buy_cost) is not Fraction:
+        raise ValueError(f"exact_buy_cost must be an exact Fraction or None, got {type(exact_buy_cost).__name__}")
     _require(Fraction(0) <= prior_p <= Fraction(1) and Fraction(0) <= bsc_eps <= Fraction(1, 2), "invalid prob")
     _require(probe_cost >= Fraction(0) and miss_loss >= Fraction(0), "costs must be nonnegative")
     if exact_buy_cost is not None:

@@ -335,19 +335,21 @@ class AdHocCausalDiamondPlanner:
         ]
 
     def live_digest(self) -> str:
-        """Canonical ``D_serve`` digest (``k!``-invariant, ``DelSHA == 0``)."""
-        payload = [
-            {
-                "id": sid,
-                "rel": self._skills[sid].relation,
-                "sub": self._skills[sid].subject_key,
-                "obj": self._skills[sid].object_value,
-                "scope": self._skills[sid].scope_tag,
-                "prio": int(self._skills[sid].priority),
-            }
+        """Canonical ``D_serve`` digest (``k!``-invariant, ``DelSHA == 0``, >4300-digit int safe)."""
+        from ._guards import encode_typed_tlv
+
+        payload = tuple(
+            (
+                sid,
+                self._skills[sid].relation,
+                self._skills[sid].subject_key,
+                self._skills[sid].object_value,
+                self._skills[sid].scope_tag,
+                int(self._skills[sid].priority),
+            )
             for sid in sorted(self._skills.keys())
-        ]
-        return sha256_bytes(canonical_json_bytes(payload))
+        )
+        return sha256_bytes(encode_typed_tlv(("JUBILEE_V7_DIAMOND_LIVE_V2", payload)))
 
 
 # ---------------------------------------------------------------------------
@@ -419,21 +421,23 @@ class ActiveOverlapDisambiguator:
         return True
 
     def live_digest(self) -> str:
-        payload = [
-            {
-                "id": sid,
-                "d": self._skills[sid].domain,
-                "j": self._skills[sid].jurisdiction,
-                "vf": self._skills[sid].valid_from,
-                "vt": self._skills[sid].valid_to,
-                "et": self._skills[sid].entity_type,
-                "attr": sorted(self._skills[sid].attributes.items()),
-                "cert": list(self._skills[sid].null_certificate_keys),
-                "sv": self._skills[sid].is_safety_veto,
-            }
+        from ._guards import encode_typed_tlv
+
+        payload = tuple(
+            (
+                sid,
+                self._skills[sid].domain,
+                self._skills[sid].jurisdiction,
+                int(self._skills[sid].valid_from),
+                int(self._skills[sid].valid_to),
+                self._skills[sid].entity_type,
+                tuple(sorted(self._skills[sid].attributes.items())),
+                self._skills[sid].null_certificate_keys,
+                bool(self._skills[sid].is_safety_veto),
+            )
             for sid in sorted(self._skills.keys())
-        ]
-        return sha256_bytes(canonical_json_bytes(payload))
+        )
+        return sha256_bytes(encode_typed_tlv(("JUBILEE_V7_DISAMBIG_LIVE_V2", payload)))
 
     def ambiguity_set(
         self,
@@ -597,6 +601,8 @@ class ActiveOverlapDisambiguator:
 
         asked_list: List[str] = []
         asked_set: Set[str] = set()
+        observed_noiseless: Dict[str, bool] = {}
+        observed_noisy: Dict[str, List[bool]] = {}
         eps = float(probe_noise_eps)
         alpha_val = float(alpha_error)
         _require(math.isfinite(eps) and 0.0 <= eps < 0.5, "probe_noise_eps must lie in [0.0, 0.5).")
@@ -619,6 +625,7 @@ class ActiveOverlapDisambiguator:
                 ans = bool(probe_oracle(pkey))
                 asked_list.append(pkey)
                 asked_set.add(pkey)
+                observed_noiseless[pkey] = ans
                 surv = [c for c in surv if c.attributes.get(pkey, False) == ans]
                 if not surv:
                     return DisambiguationResult(
@@ -661,6 +668,7 @@ class ActiveOverlapDisambiguator:
                     ans = bool(probe_oracle(pkey))
                     asked_list.append(pkey)
                     asked_set.add(pkey)
+                    observed_noisy.setdefault(pkey, []).append(ans)
                     cycle_asked.add(pkey)
                     obs_count += 1
                     for i, c in enumerate(cands):
@@ -688,24 +696,54 @@ class ActiveOverlapDisambiguator:
                     )
                 winner = certified_winner
 
-        # Certificate-gated `admit_skill`: verify all null-separation certificate attributes!
-        for ckey in winner.null_certificate_keys:
-            expected_val = winner.attributes.get(ckey, True)
-            if ckey not in asked_set:
-                ans = bool(probe_oracle(ckey))
-                asked_list.append(ckey)
-                asked_set.add(ckey)
-            else:
-                ans = bool(probe_oracle(ckey))
-            if ans != expected_val:
-                return DisambiguationResult(
-                    admitted_skill_id=None,
-                    ambiguity_initial_size=m_init,
-                    probes_asked=tuple(asked_list),
-                    num_probes=len(asked_list),
-                    abstained_ood=True,
-                    safety_vetoed=False,
-                )
+        # Certificate-gated `admit_skill`: verify all null-separation certificate attributes (`W5-02-S04-F08`)!
+        if eps == 0.0:
+            for ckey in winner.null_certificate_keys:
+                expected_val = winner.attributes.get(ckey, False)
+                if ckey in observed_noiseless:
+                    ans = observed_noiseless[ckey]
+                else:
+                    ans = bool(probe_oracle(ckey))
+                    observed_noiseless[ckey] = ans
+                    asked_list.append(ckey)
+                    asked_set.add(ckey)
+                if ans != expected_val:
+                    return DisambiguationResult(
+                        admitted_skill_id=None,
+                        ambiguity_initial_size=m_init,
+                        probes_asked=tuple(asked_list),
+                        num_probes=len(asked_list),
+                        abstained_ood=True,
+                        safety_vetoed=False,
+                    )
+        else:
+            n_certs = len(winner.null_certificate_keys)
+            if n_certs > 0:
+                log_odds_c = math.log1p(-eps) - math.log(eps)
+                d_star_c = (1.0 - 2.0 * eps) * log_odds_c
+                cert_thresh = math.log(2.0 * float(n_certs) / alpha_val)
+                max_cert_obs = max(24, int(math.ceil(6.0 * cert_thresh / max(d_star_c, 1e-6))))
+                for ckey in winner.null_certificate_keys:
+                    expected_val = winner.attributes.get(ckey, False)
+                    prior_obs = observed_noisy.get(ckey, [])
+                    c_llr = sum(log_odds_c if (v == expected_val) else -log_odds_c for v in prior_obs)
+                    c_steps = len(prior_obs)
+                    while (-cert_thresh < c_llr < cert_thresh) and c_steps < max_cert_obs:
+                        ans = bool(probe_oracle(ckey))
+                        asked_list.append(ckey)
+                        asked_set.add(ckey)
+                        observed_noisy.setdefault(ckey, []).append(ans)
+                        c_llr += log_odds_c if (ans == expected_val) else -log_odds_c
+                        c_steps += 1
+                    if c_llr < cert_thresh:
+                        return DisambiguationResult(
+                            admitted_skill_id=None,
+                            ambiguity_initial_size=m_init,
+                            probes_asked=tuple(asked_list),
+                            num_probes=len(asked_list),
+                            abstained_ood=True,
+                            safety_vetoed=False,
+                        )
 
         return DisambiguationResult(
             admitted_skill_id=winner.skill_id,

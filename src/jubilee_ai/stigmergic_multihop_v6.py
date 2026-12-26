@@ -229,21 +229,24 @@ class SynchronousStigmergicCascade:
         return h.hexdigest()
 
     def _bank_state_digest_locked(self) -> str:
+        def _enc_int(v: int) -> bytes:
+            blen = max(1, (v.bit_length() + 8) // 8)
+            return v.to_bytes(blen, "big", signed=True)
+
         h = hashlib.sha256()
         sids = sorted(self._skills.keys())
-        h.update(b"stigmergic_bank_v2:")
+        h.update(b"stigmergic_bank_v3:")
         h.update(struct.pack(">QQ", self.num_bands, len(sids)))
         for sid in sids:
             sk = self._skills[sid]
             sb = sid.encode("utf-8")
-            max_str = "" if sk.max_threshold is None else str(sk.max_threshold)
             fields = (
                 sb,
-                str(sk.read_band).encode("ascii"),
-                str(sk.min_threshold).encode("ascii"),
-                str(sk.write_band).encode("ascii"),
-                str(sk.deposit_delta).encode("ascii"),
-                b"N" if sk.max_threshold is None else (b"V" + max_str.encode("ascii")),
+                _enc_int(sk.read_band),
+                _enc_int(sk.min_threshold),
+                _enc_int(sk.write_band),
+                _enc_int(sk.deposit_delta),
+                b"N" if sk.max_threshold is None else (b"V" + _enc_int(sk.max_threshold)),
             )
             for fb in fields:
                 h.update(struct.pack(">Q", len(fb)))
@@ -492,11 +495,14 @@ def nonlinear_propagation_bracket(
     upper_lip: float,
 ) -> Tuple[float, float]:
     """Two-sided non-linear residual propagation bracket `loE <= |hot - cold| <= upE` (`V6-M17`)."""
-    p = float(perturbation_norm)
-    lo = float(lower_lip)
-    hi = float(upper_lip)
-    _require(p >= 0.0 and 0.0 <= lo <= hi, "Require p >= 0 and 0 <= lower_lip <= upper_lip.")
-    return (lo * p, hi * p)
+    from ._guards import require_finite_float
+
+    p = require_finite_float(perturbation_norm, "perturbation_norm", min_value=0.0)
+    lo = require_finite_float(lower_lip, "lower_lip", min_value=0.0)
+    hi = require_finite_float(upper_lip, "upper_lip", min_value=lo)
+    lo_e = 0.0 if (lo == 0.0 or p == 0.0) else lo * p
+    hi_e = 0.0 if (hi == 0.0 or p == 0.0) else hi * p
+    return (lo_e, hi_e)
 
 
 __all__ = [

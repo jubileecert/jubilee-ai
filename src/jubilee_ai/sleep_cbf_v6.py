@@ -22,7 +22,7 @@ from typing import Deque, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
-from ._guards import require_finite_array, require_finite_float, require_strict_int, require_utf8_str
+from ._guards import encode_typed_tlv, require_finite_array, require_finite_float, require_strict_int, require_utf8_str
 
 
 def _require(cond: bool, msg: str) -> None:
@@ -109,6 +109,29 @@ def _worst_case_positive_work_fraction(
         return p0 * dt + Fraction(1, 2) * slope * dt * dt
     # Velocity reverses sign during (0, dt): integrate positive triangle on [t_0, dt]
     return (p1 * p1) / (2 * slope)
+
+
+def _worst_case_delayed_positive_work_fraction(
+    v0: Fraction,
+    u: Fraction,
+    dt: Fraction,
+    d: Fraction,
+    tau: Fraction,
+    a_inf_pos: Fraction,
+    a_inf_neg: Fraction,
+) -> Fraction:
+    """Exact supremum over actuator delay `[0, tau]` and disturbance `|w| <= d` of positive work (`W5-02-S04-F02`).
+
+    Velocity at actuation time `t in [0, tau]` lies in `[v0 - a_inf_neg * tau, v0 + a_inf_pos * tau]`.
+    For `u > 0`, work is non-decreasing in `v_act` (worst case `v_hi = v0 + a_inf_pos * tau`);
+    for `u < 0`, work is non-increasing in `v_act` (worst case `v_lo = v0 - a_inf_neg * tau`).
+    """
+    if u == 0 or dt == 0:
+        return Fraction(0)
+    if tau <= 0:
+        return _worst_case_positive_work_fraction(v0, u, dt, d)
+    v_worst = (v0 + a_inf_pos * tau) if u > 0 else (v0 - a_inf_neg * tau)
+    return _worst_case_positive_work_fraction(v_worst, u, dt, d)
 
 
 def exact_second_order_delayed_margin(
@@ -207,9 +230,15 @@ class ContinuousDelayedCBFShield:
         self.tank_energy: float = float(self.tank_capacity)
         self._last_frame_epoch: int = -1
         self._lock = threading.RLock()
-        k_delay = max(1, int(math.ceil(self.delay_tau_max / self.dt))) if self.delay_tau_max > 0.0 else 0
-        self._inflight_cmds: Deque[Fraction] = deque(maxlen=max(1, k_delay))
+        if self.delay_tau_max > 0.0:
+            q_delay = Fraction(self.delay_tau_max) / Fraction(self.dt)
+            k_delay = max(1, (q_delay.numerator + q_delay.denominator - 1) // q_delay.denominator)
+        else:
+            k_delay = 0
         self._inflight_len: int = k_delay
+        self._inflight_cmds: Deque[Fraction] = deque(maxlen=max(1, min(k_delay, 65536)))
+        self._evicted_max_pos: Fraction = Fraction(0)
+        self._evicted_max_neg: Fraction = Fraction(0)
 
     def record_impact_reset(self, impact_energy_debit: float) -> float:
         """Coupled multi-DoF hybrid impact debit (`V6-M36`): strictly monotonic non-refundable tank."""
@@ -296,96 +325,134 @@ class ContinuousDelayedCBFShield:
         u_toward_wall = fa_b if fq >= 0 else -fa_b
         candidates = [u_dissip, u_stop, u_coast, u_hold_wall, u_oppose_v, u_away_wall, u_toward_wall]
 
-        # Compute tank-affordable interval [u_tank_lo, u_tank_hi] containing 0 (work is monotone on each half-line)
-        if _worst_case_positive_work_fraction(fv, -fa_b, fdt, fd) <= ftank:
+        # Compute tank-affordable interval [u_tank_lo, u_tank_hi] containing 0 using delayed worst-case work (`W5-02-S04-F02`)
+        def _delayed_work(fu: Fraction) -> Fraction:
+            return _worst_case_delayed_positive_work_fraction(fv, fu, fdt, fd, ftau, a_inf_pos, a_inf_neg)
+
+        if _delayed_work(-fa_b) <= ftank:
             u_tank_lo = -fa_b
         else:
             lo, hi = -fa_b, Fraction(0)
             for _ in range(60):
                 mid = (lo + hi) / 2
-                if _worst_case_positive_work_fraction(fv, mid, fdt, fd) <= ftank:
+                if _delayed_work(mid) <= ftank:
                     hi = mid
                 else:
                     lo = mid
             u_tank_lo = hi
 
-        if _worst_case_positive_work_fraction(fv, fa_b, fdt, fd) <= ftank:
+        if _delayed_work(fa_b) <= ftank:
             u_tank_hi = fa_b
         else:
             lo, hi = Fraction(0), fa_b
             for _ in range(60):
                 mid = (lo + hi) / 2
-                if _worst_case_positive_work_fraction(fv, mid, fdt, fd) <= ftank:
+                if _delayed_work(mid) <= ftank:
                     lo = mid
                 else:
                     hi = mid
             u_tank_hi = lo
 
-        tau_stages = (ftau, Fraction(0)) if ftau > 0 else (Fraction(0),)
-        for tau_stage in tau_stages:
-            for cand in candidates:
-                u_fl = _to_clamped_float(cand)
-                fu = Fraction(u_fl)
-                work = _worst_case_positive_work_fraction(fv, fu, fdt, fd)
-                if work <= ftank:
-                    mp, mn = _backup_margins(fu, tau_stage)
-                    if mp >= 0 and mn >= 0:
-                        mp_f, mn_f = _backup_margins(fu, ftau)
-                        return u_fl, mp_f, mn_f, work
+        # Strictly honor full actuator delay `ftau` — NEVER fall back to `Fraction(0)` when `ftau > 0` (`W5-02-S04-F01`)!
+        tau_stage = ftau
+        for cand in candidates:
+            u_fl = _to_clamped_float(cand)
+            fu = Fraction(u_fl)
+            work = _delayed_work(fu)
+            if work <= ftank:
+                mp, mn = _backup_margins(fu, tau_stage)
+                if mp >= 0 and mn >= 0:
+                    return u_fl, mp, mn, work
 
-            # Bisection for exact feasible two-wall interval [u_safe_lo, u_safe_hi] within [u_tank_lo, u_tank_hi]
-            # m_pos(u) is non-increasing in u; m_neg(u) is non-decreasing in u.
-            mp_lo, mn_lo = _backup_margins(u_tank_lo, tau_stage)
-            mp_hi, mn_hi = _backup_margins(u_tank_hi, tau_stage)
-            if mp_lo >= 0 and mn_hi >= 0:
-                if mn_lo >= 0:
-                    safe_lo = u_tank_lo
-                else:
-                    lo, hi = u_tank_lo, u_tank_hi
-                    for _ in range(64):
-                        mid = (lo + hi) / 2
-                        if _backup_margins(mid, tau_stage)[1] >= 0:
-                            hi = mid
-                        else:
-                            lo = mid
-                    safe_lo = hi
-                if mp_hi >= 0:
-                    safe_hi = u_tank_hi
-                else:
-                    lo, hi = u_tank_lo, u_tank_hi
-                    for _ in range(64):
-                        mid = (lo + hi) / 2
-                        if _backup_margins(mid, tau_stage)[0] >= 0:
-                            lo = mid
-                        else:
-                            hi = mid
-                    safe_hi = lo
-                if safe_lo <= safe_hi:
-                    target = max(safe_lo, min(safe_hi, u_dissip))
-                    for trial in (target, (safe_lo + safe_hi) / 2, safe_lo, safe_hi):
-                        u_fl = _to_clamped_float(trial)
-                        fu = Fraction(u_fl)
-                        work = _worst_case_positive_work_fraction(fv, fu, fdt, fd)
-                        if work <= ftank:
-                            mp, mn = _backup_margins(fu, tau_stage)
-                            if mp >= 0 and mn >= 0:
-                                mp_f, mn_f = _backup_margins(fu, ftau)
-                                return u_fl, mp_f, mn_f, work
+        # Bisection for exact feasible two-wall interval [u_safe_lo, u_safe_hi] within [u_tank_lo, u_tank_hi]
+        # m_pos(u) is non-increasing in u; m_neg(u) is non-decreasing in u.
+        mp_lo, mn_lo = _backup_margins(u_tank_lo, tau_stage)
+        mp_hi, mn_hi = _backup_margins(u_tank_hi, tau_stage)
+        if mp_lo >= 0 and mn_hi >= 0:
+            if mn_lo >= 0:
+                safe_lo = u_tank_lo
+            else:
+                lo, hi = u_tank_lo, u_tank_hi
+                for _ in range(64):
+                    mid = (lo + hi) / 2
+                    if _backup_margins(mid, tau_stage)[1] >= 0:
+                        hi = mid
+                    else:
+                        lo = mid
+                safe_lo = hi
+            if mp_hi >= 0:
+                safe_hi = u_tank_hi
+            else:
+                lo, hi = u_tank_lo, u_tank_hi
+                for _ in range(64):
+                    mid = (lo + hi) / 2
+                    if _backup_margins(mid, tau_stage)[0] >= 0:
+                        lo = mid
+                    else:
+                        hi = mid
+                safe_hi = lo
+            if safe_lo <= safe_hi:
+                target = max(safe_lo, min(safe_hi, u_dissip))
+                for trial in (target, (safe_lo + safe_hi) / 2, safe_lo, safe_hi):
+                    u_fl = _to_clamped_float(trial)
+                    fu = Fraction(u_fl)
+                    work = _delayed_work(fu)
+                    if work <= ftank:
+                        mp, mn = _backup_margins(fu, tau_stage)
+                        if mp >= 0 and mn >= 0:
+                            return u_fl, mp, mn, work
 
-        # Fallback for already-unrecoverable exterior states: maximize min(m_pos, m_neg) within tank budget
-        fallback_cands = [u_dissip, u_coast, u_tank_lo, u_tank_hi]
+        # Full-delay fallback maximizer (`W5-02-S04-F01`): maximize full-delay margin AND post-delay `[tau, tau+dt]`
+        # margin (tie-breaking when conservative in-flight `peak1` dominates so full braking is ALWAYS selected!).
+        q1_pos = fq + fv * ftau + Fraction(1, 2) * a_inf_pos * ftau * ftau
+        v1_pos = fv + a_inf_pos * ftau
+        q1_neg = -fq - fv * ftau + Fraction(1, 2) * a_inf_neg * ftau * ftau
+        v1_neg = -fv + a_inf_neg * ftau
+
+        def _post_delay_margins(fu: Fraction) -> Tuple[Fraction, Fraction]:
+            p2p = _exact_signed_peak_fraction(q1_pos, v1_pos, fu + fd, fdt, fa_net)
+            p2n = _exact_signed_peak_fraction(q1_neg, v1_neg, -fu + fd, fdt, fa_net)
+            return fh - p2p, fh - p2n
+
+        def _clamp_tank(fu: Fraction) -> Fraction:
+            return max(u_tank_lo, min(u_tank_hi, fu))
+
+        # Bisect for balanced post-delay margin u* in [u_tank_lo, u_tank_hi] where p2p(u*) == p2n(u*)
+        lo_b, hi_b = u_tank_lo, u_tank_hi
+        for _ in range(48):
+            mid_b = (lo_b + hi_b) / 2
+            mp2_b, mn2_b = _post_delay_margins(mid_b)
+            if mp2_b < mn2_b:
+                hi_b = mid_b
+            else:
+                lo_b = mid_b
+        u_bal = (lo_b + hi_b) / 2
+
+        fallback_cands = [
+            _clamp_tank(u_away_wall),
+            _clamp_tank(u_oppose_v),
+            u_tank_lo,
+            u_tank_hi,
+            u_bal,
+            _clamp_tank(u_stop),
+            _clamp_tank(u_dissip),
+            u_coast,
+        ]
         best_choice: Optional[Tuple[float, Fraction, Fraction, Fraction]] = None
-        best_min_margin: Optional[Fraction] = None
+        best_key: Optional[Tuple[Fraction, Fraction]] = None
         for cand in fallback_cands:
             u_fl = _to_clamped_float(cand)
             fu = Fraction(u_fl)
-            work = _worst_case_positive_work_fraction(fv, fu, fdt, fd)
+            work = _delayed_work(fu)
             if work > ftank:
                 continue
             mp_f, mn_f = _backup_margins(fu, ftau)
             mm = mp_f if mp_f <= mn_f else mn_f
-            if best_min_margin is None or mm > best_min_margin:
-                best_min_margin = mm
+            mp2, mn2 = _post_delay_margins(fu)
+            mm2 = mp2 if mp2 <= mn2 else mn2
+            key = (mm, mm2)
+            if best_key is None or key > best_key:
+                best_key = key
                 best_choice = (u_fl, mp_f, mn_f, work)
         if best_choice is not None:
             return best_choice
@@ -425,8 +492,8 @@ class ContinuousDelayedCBFShield:
 
             # Worst-case in-flight acceleration over [0, delay_tau_max] accounting for delayed prior commands (`W2-09-S06-F01`)
             if self._inflight_len > 0:
-                max_inf_pos = max([fu_max] + list(self._inflight_cmds))
-                max_inf_neg = max([fu_max] + [-c for c in self._inflight_cmds])
+                max_inf_pos = max([fu_max, self._evicted_max_pos] + list(self._inflight_cmds))
+                max_inf_neg = max([fu_max, self._evicted_max_neg] + [-c for c in self._inflight_cmds])
             else:
                 max_inf_pos = fu_max
                 max_inf_neg = fu_max
@@ -437,15 +504,24 @@ class ContinuousDelayedCBFShield:
             m_pos_nom = fh - self._two_stage_delayed_peak(fq, fv, a_inf_pos, ftau, fu_cand + fd, fdt, fa_net)
             m_neg_nom = fh - self._two_stage_delayed_peak(-fq, -fv, a_inf_neg, ftau, -fu_cand + fd, fdt, fa_net)
 
-            # Exact integrated worst-case positive work over [0, dt] (zero slack!)
-            work_nom = _worst_case_positive_work_fraction(fv, fu_cand, fdt, fd)
+            # Exact integrated worst-case positive work across actuator delay `[0, delay_tau_max]` (`W5-02-S04-F02`)
+            work_nom = _worst_case_delayed_positive_work_fraction(fv, fu_cand, fdt, fd, ftau, a_inf_pos, a_inf_neg)
             tank_ok = work_nom <= ftank
+
+            def _push_inflight(val_f: Fraction) -> None:
+                if self._inflight_len > 0:
+                    if self._inflight_len > 65536 and len(self._inflight_cmds) == self._inflight_cmds.maxlen:
+                        evicted = self._inflight_cmds[0]
+                        if evicted > self._evicted_max_pos:
+                            self._evicted_max_pos = evicted
+                        if -evicted > self._evicted_max_neg:
+                            self._evicted_max_neg = -evicted
+                    self._inflight_cmds.append(val_f)
 
             if (not stale) and (abs(fq) <= fh) and (m_pos_nom >= 0) and (m_neg_nom >= 0) and tank_ok:
                 rem_exact = max(Fraction(0), ftank - work_nom)
                 self.tank_energy = max(0.0, _fraction_to_float_down(rem_exact))
-                if self._inflight_len > 0:
-                    self._inflight_cmds.append(fu_cand)
+                _push_inflight(fu_cand)
                 return ShieldStepOutput(
                     applied_accel=u_cand,
                     braking_override=False,
@@ -461,8 +537,7 @@ class ContinuousDelayedCBFShield:
             )
             rem_exact = max(Fraction(0), ftank - work_b)
             self.tank_energy = max(0.0, _fraction_to_float_down(rem_exact))
-            if self._inflight_len > 0:
-                self._inflight_cmds.append(Fraction(u_brake))
+            _push_inflight(Fraction(u_brake))
             return ShieldStepOutput(
                 applied_accel=u_brake,
                 braking_override=True,
@@ -663,18 +738,19 @@ class TwoSidedDictionarySleepEngine:
             d_out, d_in = self._tasks[tids[0]].shape
             k = min(self.shared_rank_k, d_out, d_in)
 
-            # Scale matrices by global max-abs before forming Gram sums so 1e160 matrices never overflow eigh (`W2-09-S06-F06`)!
-            global_max = max(float(np.max(np.abs(self._tasks[tid]))) for tid in tids)
-            scale_div = global_max if (math.isfinite(global_max) and global_max > 0.0) else 1.0
-
+            # Per-task max-abs normalization prevents mixed-scale tasks (e.g. 1e200 vs 1e-140) from erasing
+            # small-norm tasks in Gram accumulation and relative reconstruction error (`W5-02-S04-F04`)!
             try:
-                with np.errstate(over="ignore", invalid="ignore"):
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
                     gram_l = np.zeros((d_out, d_out), dtype=np.float64)
                     gram_r = np.zeros((d_in, d_in), dtype=np.float64)
                     for tid in tids:
-                        ws = self._tasks[tid] / scale_div
-                        gram_l = gram_l + (ws @ ws.T)
-                        gram_r = gram_r + (ws.T @ ws)
+                        w_t = self._tasks[tid]
+                        t_max = float(np.max(np.abs(w_t)))
+                        if math.isfinite(t_max) and t_max > 0.0:
+                            ws = w_t / t_max
+                            gram_l = gram_l + (ws @ ws.T)
+                            gram_r = gram_r + (ws.T @ ws)
                     if not (np.all(np.isfinite(gram_l)) and np.all(np.isfinite(gram_r))):
                         raise ValueError("non-finite Gram matrix")
                     _, vec_l = np.linalg.eigh(gram_l)
@@ -705,20 +781,26 @@ class TwoSidedDictionarySleepEngine:
 
             cores_cand: Dict[str, np.ndarray] = {}
             max_rel_err = 0.0
-            with np.errstate(over="ignore", invalid="ignore"):
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
                 for tid in tids:
                     w = self._tasks[tid]
-                    ws = w / scale_div
-                    s_t_scaled = u_cand.T @ ws @ v_cand
-                    s_t = s_t_scaled * scale_div
-                    if not (np.all(np.isfinite(s_t)) and np.all(np.isfinite(s_t_scaled))):
+                    t_max = float(np.max(np.abs(w)))
+                    if t_max == 0.0:
+                        cores_cand[tid] = np.zeros((k, k), dtype=np.float64)
+                        continue
+                    w_unit = w / t_max
+                    s_t_unit = u_cand.T @ w_unit @ v_cand
+                    s_t = s_t_unit * t_max
+                    if not (np.all(np.isfinite(s_t)) and np.all(np.isfinite(s_t_unit))):
                         max_rel_err = float("inf")
                         break
                     s_t[s_t == 0.0] = 0.0
                     cores_cand[tid] = s_t
-                    recon_scaled = u_cand @ s_t_scaled @ v_cand.T
-                    diff_norm = float(np.linalg.norm(ws - recon_scaled))
-                    w_norm = float(np.linalg.norm(ws))
+                    # Verify reconstruction from the stored float64 core `s_t` rescaled by `t_max`
+                    s_t_check = s_t / t_max
+                    recon_unit = u_cand @ s_t_check @ v_cand.T
+                    diff_norm = float(np.linalg.norm(w_unit - recon_unit))
+                    w_norm = float(np.linalg.norm(w_unit))
                     rel_err = diff_norm / w_norm if w_norm > 0.0 else diff_norm
                     if (not math.isfinite(rel_err)) or rel_err > max_rel_err:
                         max_rel_err = rel_err
@@ -752,30 +834,39 @@ class TwoSidedDictionarySleepEngine:
             )
 
     def canonical_digest(self) -> str:
+        """Collision-free injective TLV SHA-256 covering shapes, params, and >4300-digit ints (`W5-02-S04-F06/F07`)."""
         with self._lock:
-            h = hashlib.sha256()
-            h.update(f"sleep_mdl_v6|k={self.shared_rank_k}|".encode("utf-8"))
-            for tid in sorted(self._tasks.keys()):
-                w = np.ascontiguousarray(self._tasks[tid], dtype=np.float64).copy()
-                w[w == 0.0] = 0.0
-                h.update(f"{tid}|".encode("utf-8"))
-                h.update(w.tobytes())
-            if self.dictionary_u is not None and self.dictionary_v is not None:
-                u_c = np.ascontiguousarray(self.dictionary_u, dtype=np.float64).copy()
-                v_c = np.ascontiguousarray(self.dictionary_v, dtype=np.float64).copy()
-                u_c[u_c == 0.0] = 0.0
-                v_c[v_c == 0.0] = 0.0
-                h.update(b"|compressed=1|")
-                h.update(u_c.tobytes())
-                h.update(v_c.tobytes())
-                for tid in sorted(self.cores.keys()):
-                    c_c = np.ascontiguousarray(self.cores[tid], dtype=np.float64).copy()
-                    c_c[c_c == 0.0] = 0.0
-                    h.update(f"{tid}|".encode("utf-8"))
-                    h.update(c_c.tobytes())
+            tasks_items = tuple(
+                (tid, np.ascontiguousarray(self._tasks[tid], dtype=np.float64))
+                for tid in sorted(self._tasks.keys())
+            )
+            compressed = self.dictionary_u is not None and self.dictionary_v is not None
+            if compressed:
+                u_c = np.ascontiguousarray(self.dictionary_u, dtype=np.float64)
+                v_c = np.ascontiguousarray(self.dictionary_v, dtype=np.float64)
+                cores_items = tuple(
+                    (tid, np.ascontiguousarray(self.cores[tid], dtype=np.float64))
+                    for tid in sorted(self.cores.keys())
+                )
             else:
-                h.update(b"|compressed=0|")
-            return h.hexdigest()
+                u_c = None
+                v_c = None
+                cores_items = ()
+        max_it = max(1_000_000, (len(tasks_items) + len(cores_items)) * 16 + 128)
+        payload = encode_typed_tlv(
+            (
+                "SLEEP_MDL_V6_TLV_V2",
+                self.shared_rank_k,
+                self.bits_per_entry,
+                tasks_items,
+                compressed,
+                u_c,
+                v_c,
+                cores_items,
+            ),
+            max_items=max_it,
+        )
+        return hashlib.sha256(payload).hexdigest()
 
 
 __all__ = [

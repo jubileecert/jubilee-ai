@@ -861,21 +861,8 @@ class ReversibleDPSufficientStatBank:
 
         s_int = int(self.feature_scale)
         s2_int = s_int * s_int
-        try:
-            g_clean = np.array(
-                [[float(Fraction(int(v), s2_int)) for v in row] for row in staged_gram.tolist()],
-                dtype=np.float64,
-            )
-            m_clean = np.array(
-                [[float(Fraction(int(v), s_int)) for v in row] for row in staged_moment.tolist()],
-                dtype=np.float64,
-            )
-        except OverflowError as exc:
-            raise ValueError("Ledger sufficient statistics are not representable in float64.") from exc
-        if not (np.all(np.isfinite(g_clean)) and np.all(np.isfinite(m_clean))):
-            raise ValueError("Ledger sufficient statistics are not representable in float64.")
-
-        # Stage fresh per-release RNG draw & Ridge solve BEFORE debiting any tenant or advancing release_counter (F04)!
+        # Stage fresh per-release RNG draw & exact-rational noise addition BEFORE rounding to float64
+        # so non-dyadic feature_scale or large cohorts never amplify binary64 conversion sensitivity (W5-02-S02-F02).
         next_counter = self.release_counter + 1
         if seed_i is None:
             rng = np.random.default_rng()
@@ -885,11 +872,34 @@ class ReversibleDPSufficientStatBank:
             rng = np.random.default_rng(int.from_bytes(mix[:8], "little"))
 
         with np.errstate(over="ignore", invalid="ignore"):
-            g_noise_raw = rng.normal(0.0, sigma, size=g_clean.shape)
+            g_noise_raw = rng.normal(0.0, sigma, size=staged_gram.shape)
             g_noise = 0.5 * (g_noise_raw + g_noise_raw.T) * math.sqrt(2.0)
-            m_noise = rng.normal(0.0, sigma, size=m_clean.shape)
-            g_pub = g_clean + g_noise
-            m_pub = m_clean + m_noise
+            m_noise = rng.normal(0.0, sigma, size=staged_moment.shape)
+        if not (np.all(np.isfinite(g_noise)) and np.all(np.isfinite(m_noise))):
+            raise ValueError("Gaussian noise draw overflowed float64.")
+        try:
+            g_pub = np.array(
+                [
+                    [
+                        float(Fraction(int(v), s2_int) + Fraction(float(g_noise[r_idx, c_idx])))
+                        for c_idx, v in enumerate(row)
+                    ]
+                    for r_idx, row in enumerate(staged_gram.tolist())
+                ],
+                dtype=np.float64,
+            )
+            m_pub = np.array(
+                [
+                    [
+                        float(Fraction(int(v), s_int) + Fraction(float(m_noise[r_idx, c_idx])))
+                        for c_idx, v in enumerate(row)
+                    ]
+                    for r_idx, row in enumerate(staged_moment.tolist())
+                ],
+                dtype=np.float64,
+            )
+        except OverflowError as exc:
+            raise ValueError("Ledger sufficient statistics are not representable in float64.") from exc
         if not (
             np.all(np.isfinite(g_noise))
             and np.all(np.isfinite(m_noise))

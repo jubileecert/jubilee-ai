@@ -27,11 +27,12 @@ import numpy as np
 
 from ._guards import (
     canonical_signed_zero,
+    encode_typed_tlv,
     require_finite_float,
     require_strict_int,
     require_utf8_str,
 )
-from .audit_ledger import canonical_json_bytes, sha256_bytes
+from .audit_ledger import sha256_bytes
 
 
 def _require(cond: bool, msg: str) -> None:
@@ -184,7 +185,19 @@ class DeepMicroColumnPacket:
             arr = arr[None, :]
         _require(arr.ndim == 2 and int(arr.shape[1]) == int(self.gate_center.shape[0]), "Input x must be 1-D or 2-D matching gate_center dim.")
         _require(bool(np.all(np.isfinite(arr))), "Input x must contain only finite values.")
-        dists = np.linalg.norm(arr - self.gate_center[None, :], axis=1)
+        # Overflow/underflow-safe row-wise rescaled Euclidean distance (`W5-02-S04-F05`)
+        gc_max = float(np.max(np.abs(self.gate_center)))
+        scale_a = np.maximum(np.max(np.abs(arr), axis=1), gc_max)
+        safe_sa = np.where((scale_a > 0.0) & np.isfinite(scale_a), scale_a, 1.0)
+        diff_s = (arr / safe_sa[:, None]) - (self.gate_center[None, :] / safe_sa[:, None])
+        m_row = np.max(np.abs(diff_s), axis=1)
+        safe_m = np.where((m_row > 0.0) & np.isfinite(m_row), m_row, 1.0)
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            dists = np.where(
+                m_row == 0.0,
+                0.0,
+                (np.linalg.norm(diff_s / safe_m[:, None], axis=1) * m_row) * scale_a,
+            )
         active = dists <= float(self.gate_radius)
         out_dim = int(self.output_bias.shape[0])
         out = np.zeros((arr.shape[0], out_dim), dtype=np.float64)
@@ -518,10 +531,13 @@ class ExactGrassmannProjectorBank:
             q_arr = np.trunc(scaled)
             q_int = [[int(q_arr[i, j]) for j in range(self.dim)] for i in range(self.dim)]
 
-        # Verify tight inward sensitivity bound ||Q||_F^2 <= scale^2 * r in exact Python integers
+        # Verify tight inward sensitivity bound ||Q||_F^2 <= scale^2 * r without formatting >4300-digit ints (`W5-02-S04-F06`)
         frob_sq = sum(val * val for row in q_int for val in row)
         cap_sq = int(self.scale) * int(self.scale) * int(self.rank)
-        _require(frob_sq <= cap_sq, f"Inward sensitivity invariant breached: {frob_sq} > {cap_sq}.")
+        if frob_sq > cap_sq:
+            raise ValueError(
+                f"Inward sensitivity invariant breached: bit_len(frob_sq)={frob_sq.bit_length()} > bit_len(cap_sq)={cap_sq.bit_length()}."
+            )
         return q_int
 
     def enroll_subspace(self, tenant_id: str, basis: np.ndarray) -> bool:
@@ -568,12 +584,18 @@ class ExactGrassmannProjectorBank:
             arr_i64 = np.array(pool_snap, dtype="<i8")
             return sha256_bytes(arr_i64.tobytes())
         return sha256_bytes(
-            b"JUBILEE_GRASSMANN_WIDE_V2\x00" + canonical_json_bytes({"dim": self.dim, "pool": pool_snap})
+            encode_typed_tlv(
+                ("JUBILEE_GRASSMANN_WIDE_V3", self.dim, tuple(tuple(row) for row in pool_snap))
+            )
         )
 
     def sensitivity_l2(self) -> float:
         """Exact L2/Frobenius sensitivity of one tenant deposit in integer ticks: ``scale * sqrt(r)``."""
-        return float(self.scale) * math.sqrt(float(self.rank))
+        try:
+            val = float(self.scale) * math.sqrt(float(self.rank))
+        except OverflowError:
+            return float("inf")
+        return val if math.isfinite(val) else float("inf")
 
     def phase_law_holds(self, *, eigengap_per_tenant: float, sigma_ticks: float) -> bool:
         """Verify ``V7M10PrivateGrassmannPhaseLaw`` Davis-Kahan recovery inequality:
@@ -650,16 +672,19 @@ class ExactGrassmannProjectorBank:
                     )
                 if rng_seed is not None and (isinstance(rng_seed, (bool, np.bool_)) or not isinstance(rng_seed, int)):
                     raise ValueError("rng_seed must be an int or None.")
-                self._private_release_counter += 1
+                cand_counter = self._private_release_counter + 1
                 if rng_seed is None:
                     rng = np.random.default_rng()
                 else:
                     # Fold monotonic release counter into SeedSequence so repeated calls NEVER reuse noise!
-                    rng = np.random.default_rng(np.random.SeedSequence([int(rng_seed), self._private_release_counter]))
+                    rng = np.random.default_rng(np.random.SeedSequence([int(rng_seed), cand_counter]))
                 # Symmetric upper-triangular discrete-Gaussian perturbation
                 noise = np.zeros((self.dim, self.dim), dtype=np.float64)
                 tri = np.triu_indices(self.dim)
-                raw_z = np.rint(rng.normal(0.0, sigma_val, size=tri[0].shape[0]))
+                with np.errstate(over="ignore", invalid="ignore"):
+                    raw_z = np.rint(rng.normal(0.0, sigma_val, size=tri[0].shape[0]))
+                if not bool(np.all(np.isfinite(raw_z))):
+                    raise ValueError("Private Grassmannian noise overflowed float64.")
                 noise[tri] = raw_z
                 noise = noise + np.triu(noise, 1).T
                 # Avoid float(self.scale) OverflowError for huge arbitrary-precision scales (`W2-02-S06-F04`)
@@ -669,15 +694,49 @@ class ExactGrassmannProjectorBank:
                         dtype=np.float64,
                     )
                 else:
-                    noise_scaled = noise / float(self.scale)
-                mat_scaled = mat_scaled + noise_scaled
+                    with np.errstate(over="ignore", invalid="ignore"):
+                        noise_scaled = noise / float(self.scale)
+                with np.errstate(over="ignore", invalid="ignore"):
+                    mat_scaled = mat_scaled + noise_scaled
+                if not bool(np.all(np.isfinite(mat_scaled))):
+                    raise ValueError("Perturbed Grassmannian matrix overflowed float64.")
                 # Perturb active tenant count under the charged zCDP count budget (zero un-noised count leak!)
-                sigma_count_f = float(sigma_count_exact)
-                reported_tenants = max(0, int(round(float(n_active) + float(rng.normal(0.0, sigma_count_f)))))
+                try:
+                    sigma_count_f = float(sigma_count_exact)
+                except OverflowError as exc:
+                    raise ValueError("zCDP count noise scale overflowed float64.") from exc
+                if not math.isfinite(sigma_count_f):
+                    raise ValueError("zCDP count noise scale is non-finite.")
+                raw_cnt = float(n_active) + float(rng.normal(0.0, sigma_count_f))
+                if not math.isfinite(raw_cnt):
+                    raise ValueError("Perturbed active tenant count overflowed float64.")
+                reported_tenants = max(0, int(round(raw_cnt)))
+                # Compute and validate eigendecomposition BEFORE committing counter/zCDP budget (`W5-02-S04-F11`)!
+                eigvals, eigvecs = np.linalg.eigh(mat_scaled)
+                if not (bool(np.all(np.isfinite(eigvals))) and bool(np.all(np.isfinite(eigvecs)))):
+                    raise ValueError("Grassmannian eigendecomposition produced non-finite values.")
+                order = np.argsort(eigvals)[::-1]
+                eigvals = eigvals[order]
+                eigvecs = eigvecs[:, order]
+                gap = float(eigvals[self.rank - 1] - eigvals[self.rank])
+                if not math.isfinite(gap):
+                    raise ValueError("Grassmannian spectral gap is non-finite.")
+                self._private_release_counter = cand_counter
                 self._zcdp_spent_exact = next_spent_exact
                 self.zcdp_spent = float(next_spent_exact)
+                return GrassmannConsensusResult(
+                    basis=eigvecs[:, : self.rank].copy(),
+                    eigenvalues=eigvals,
+                    spectral_gap=gap,
+                    active_tenants=reported_tenants,
+                    private_released=True,
+                    abstained=False,
+                    zcdp_rho_spent=float(self.zcdp_spent),
+                )
             spent_snap = float(self.zcdp_spent)
 
+        if not bool(np.all(np.isfinite(mat_scaled))):
+            raise ValueError("Scaled Grassmannian matrix is non-finite.")
         eigvals, eigvecs = np.linalg.eigh(mat_scaled)
         order = np.argsort(eigvals)[::-1]
         eigvals = eigvals[order]
@@ -688,7 +747,7 @@ class ExactGrassmannProjectorBank:
             eigenvalues=eigvals,
             spectral_gap=gap,
             active_tenants=reported_tenants,
-            private_released=private,
+            private_released=False,
             abstained=False,
             zcdp_rho_spent=spent_snap,
         )
@@ -706,8 +765,7 @@ def loewdin_symmetric_orthogonalize(
     identical orthogonalized columns per skill ID and guarantees ``Hot == Cold``!
     Fails closed with ``ValueError`` when columns are non-finite, rank-deficient, or collinear.
     """
-    tol = float(collinearity_tol)
-    _require(math.isfinite(tol) and tol > 0.0, "collinearity_tol must be finite and positive.")
+    tol = require_finite_float(collinearity_tol, "collinearity_tol", min_value=0.0, strict_min=True)
     if not columns_by_id:
         return {}
     sids = sorted(columns_by_id.keys())
@@ -724,8 +782,8 @@ def loewdin_symmetric_orthogonalize(
         _require(math.isfinite(m) and m > 0.0, f"Zero-norm column for skill {sid!r}.")
         vs = v / m
         unit_nrm = float(np.linalg.norm(vs))
-        nrm = m * unit_nrm
-        _require(math.isfinite(unit_nrm) and unit_nrm > 0.0 and nrm > tol, f"Zero-norm column for skill {sid!r}.")
+        # Decouple zero-norm rejection from collinearity_tol so well-conditioned small-norm frames work (`W5-02-S04-F12`)
+        _require(math.isfinite(unit_nrm) and unit_nrm > 0.0, f"Zero-norm column for skill {sid!r}.")
         cols.append(vs / unit_nrm)
     u_mat = np.stack(cols, axis=1)  # (d, K)
     gram = u_mat.T @ u_mat
@@ -771,16 +829,33 @@ def stacked_klora_gershgorin_envelope(
         and len(layer_local_errors) == n_layers,
         "All layer sequences must have identical length.",
     )
+    cohs = [require_finite_float(v, f"layer_coherences[{i}]", min_value=0.0) for i, v in enumerate(layer_coherences)]
+    cnts = [require_strict_int(v, f"layer_counts[{i}]", min_value=0) for i, v in enumerate(layer_counts)]
+    lips = [require_finite_float(v, f"layer_lipschitz[{i}]", min_value=0.0) for i, v in enumerate(layer_lipschitz)]
+    scls = [require_finite_float(v, f"layer_scales[{i}]", min_value=0.0) for i, v in enumerate(layer_scales)]
+    errs = [require_finite_float(v, f"layer_local_errors[{i}]", min_value=0.0) for i, v in enumerate(layer_local_errors)]
     total = 0.0
     for ell in range(n_layers):
+        # Skip exact zero-error layers BEFORE multiplying downstream factors so 0.0 * inf never yields NaN (`W5-02-S04-F12`)
+        c_ell = errs[ell]
+        if c_ell == 0.0:
+            continue
         prod = 1.0
         for j in range(ell + 1, n_layers):
-            k_j = max(1, int(layer_counts[j]))
-            factor = float(layer_lipschitz[j]) * float(layer_scales[j]) * (
-                1.0 + float(k_j - 1) * float(layer_coherences[j])
-            )
+            k_j = max(1, cnts[j])
+            factor = lips[j] * scls[j] * (1.0 + float(k_j - 1) * cohs[j])
+            if factor == 0.0:
+                prod = 0.0
+                break
             prod *= factor
-        total += float(layer_local_errors[ell]) * prod
+            if not math.isfinite(prod):
+                return float("inf")
+        term = c_ell * prod
+        if not math.isfinite(term):
+            return float("inf")
+        total += term
+        if not math.isfinite(total):
+            return float("inf")
     return float(total)
 
 

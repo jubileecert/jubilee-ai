@@ -1112,16 +1112,46 @@ def calibrate_ghost_scores_chord(
     import ctypes as _ct
     from .chord_index import _pack_hi8_adaptive_per_row, load_native_chord_lib
 
-    docs = np.ascontiguousarray(doc_views_i16, dtype=np.int16)
-    probes = np.ascontiguousarray(probe_views_i16, dtype=np.int16)
-    bias = np.ascontiguousarray(doc_bias_i64, dtype=np.int64)
-    if docs.ndim != 3 or docs.shape[1] != 2 or probes.shape != docs.shape:
+    def _has_nested_bool(obj: Any) -> bool:
+        if isinstance(obj, (bool, np.bool_)):
+            return True
+        if isinstance(obj, (list, tuple)):
+            return any(_has_nested_bool(x) for x in obj)
+        return False
+
+    def _validate_strict_int_array(raw: Any, name: str, *, lo: int, hi: int) -> np.ndarray:
+        if isinstance(raw, np.ma.MaskedArray):
+            raise ValueError(f"{name} must not be a MaskedArray")
+        if not isinstance(raw, np.ndarray) and _has_nested_bool(raw):
+            raise ValueError(f"{name} must not contain boolean values")
+        arr = np.asarray(raw)
+        if arr.dtype.kind not in ("i", "u"):
+            raise ValueError(f"{name} must have strict integer dtype, got {arr.dtype}")
+        if arr.size > 0:
+            mn = int(arr.min())
+            mx = int(arr.max())
+            if mn < lo or mx > hi:
+                raise ValueError(f"{name} values [{mn}, {mx}] out of bounds [{lo}, {hi}]")
+        return arr
+
+    raw_docs = _validate_strict_int_array(doc_views_i16, "doc_views_i16", lo=-Q, hi=Q)
+    raw_probes = _validate_strict_int_array(probe_views_i16, "probe_views_i16", lo=-Q, hi=Q)
+    raw_bias = _validate_strict_int_array(
+        doc_bias_i64, "doc_bias_i64", lo=-(1 << 63), hi=(1 << 63) - 1
+    )
+    if raw_docs.ndim != 3 or raw_docs.shape[1] != 2 or raw_probes.shape != raw_docs.shape:
         raise ValueError("doc_views_i16 and probe_views_i16 must have identical shape (N, 2, d)")
-    n, _, d = docs.shape
-    if bias.shape != (n,):
+    n, _, d = raw_docs.shape
+    if not (1 <= d <= MAX_DIM):
+        raise ValueError(f"dimension d={d} out of valid range [1, {MAX_DIM}]")
+    if raw_bias.ndim != 1 or raw_bias.shape != (n,):
         raise ValueError("doc_bias_i64 must have shape (N,)")
     if n <= 1:
         return np.zeros(n, dtype=np.int64), 0
+
+    docs = np.ascontiguousarray(raw_docs, dtype=np.int16)
+    probes = np.ascontiguousarray(raw_probes, dtype=np.int16)
+    bias = np.ascontiguousarray(raw_bias, dtype=np.int64)
 
     d0 = np.ascontiguousarray(docs[:, 0, :], dtype=np.int16)
     d1 = np.ascontiguousarray(docs[:, 1, :], dtype=np.int16)

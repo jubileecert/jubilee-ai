@@ -15,10 +15,11 @@ import threading
 import weakref
 import zlib
 from collections import OrderedDict
+from collections.abc import Sequence as AbcSequence
 from dataclasses import dataclass, field
 from enum import Enum
 from fractions import Fraction
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -27,6 +28,7 @@ from ._projection import freeze_map
 from .audit_ledger import (
     CStarTwoPhaseSemilattice,
     RevocabilityTier,
+    _reject_json_constant,
     canonical_json_bytes,
     floats_canonical_sha256,
     sha256_array,
@@ -114,20 +116,35 @@ def _safe_par_perp_norms(v: np.ndarray, u_orth: np.ndarray) -> Tuple[float, floa
 
 
 def _reject_bool_array(arr: Any, name: str) -> np.ndarray:
-    """Fail closed if `arr` has boolean dtype or contains Python/NumPy bool elements at any depth (M1, B01-39)."""
-    def _walk(obj: Any) -> None:
-        if isinstance(obj, (bool, np.bool_)):
-            raise ValueError(f"REJECT_ABSTAIN: {name} must not contain bool elements.")
+    """Fail closed if `arr` is MaskedArray, cyclic, Enum/non-numeric, or contains bool elements at any depth (`M1`, `B01-39`, `W5-02-S06-F05`)."""
+    seen: Set[int] = set()
+
+    def _walk(obj: Any, depth: int = 0) -> None:
+        if depth > 64:
+            raise ValueError(f"REJECT_ABSTAIN: {name} exceeded maximum nesting depth.")
+        if isinstance(obj, np.ma.MaskedArray):
+            raise ValueError(f"REJECT_ABSTAIN: {name} forbids MaskedArray inputs.")
+        if isinstance(obj, (bool, np.bool_, Enum)):
+            raise ValueError(f"REJECT_ABSTAIN: {name} must not contain bool/Enum elements.")
+        if isinstance(obj, (str, bytes, bytearray, memoryview, dict, set, frozenset)):
+            raise ValueError(f"REJECT_ABSTAIN: {name} must be numeric, not {type(obj).__name__}.")
         if isinstance(obj, np.ndarray):
             if obj.dtype == np.bool_:
                 raise ValueError(f"REJECT_ABSTAIN: {name} must not have boolean dtype.")
             if obj.dtype == object and obj.size > 0:
                 for item in obj.flat:
-                    _walk(item)
+                    _walk(item, depth + 1)
             return
-        if isinstance(obj, (list, tuple)):
-            for item in obj:
-                _walk(item)
+        if isinstance(obj, AbcSequence):
+            oid = id(obj)
+            if oid in seen:
+                raise ValueError(f"REJECT_ABSTAIN: {name} forbids cyclic container inputs.")
+            seen.add(oid)
+            try:
+                for item in obj:
+                    _walk(item, depth + 1)
+            finally:
+                seen.remove(oid)
 
     _walk(arr)
     raw = np.asarray(arr)
@@ -137,8 +154,8 @@ def _reject_bool_array(arr: Any, name: str) -> np.ndarray:
 
 
 def _reject_bool_scalar(val: Any, name: str) -> None:
-    if isinstance(val, (bool, np.bool_)):
-        raise ValueError(f"REJECT_ABSTAIN: {name} must not be bool (got {val!r}).")
+    if isinstance(val, (bool, np.bool_, Enum)):
+        raise ValueError(f"REJECT_ABSTAIN: {name} must not be bool/Enum (got {val!r}).")
 
 
 def _exact_dot_fp64(u: np.ndarray, v: np.ndarray) -> float:
@@ -2561,8 +2578,8 @@ def fit_lemma_c_plus_residual_head(
 # =============================================================================
 
 def _require_exact_int(val: Any, context: str) -> int:
-    """Strictly require a Python/NumPy integer (reject bool, float, Fraction, etc.)."""
-    if isinstance(val, bool) or not isinstance(val, (int, np.integer)):
+    """Strictly require a Python/NumPy integer (reject bool, Enum, float, Fraction, etc.)."""
+    if isinstance(val, (bool, np.bool_, Enum)) or not isinstance(val, (int, np.integer)):
         raise TypeError(f"{context} requires exact integer values, got {type(val).__name__}: {val!r}.")
     return int(val)
 
@@ -4034,14 +4051,6 @@ class ExactCompositionalBank:
         self._staged_pending_ids: Set[str] = set()
         self._lock = threading.RLock()
 
-    def __getstate__(self) -> Dict[str, Any]:
-        with self._lock:
-            self._sync_cstar_locked()
-            st = dict(self.__dict__)
-            st.pop("_lock", None)
-            st.pop("_staged_pending_ids", None)
-            return st
-
     def __setstate__(self, state: Dict[str, Any]) -> None:
         self.__dict__.update(state)
         self._lock = threading.RLock()
@@ -4345,13 +4354,19 @@ class ExactCompositionalBank:
         return acc_z, fired, osc_cert_sum
 
     def __getstate__(self) -> Dict[str, Any]:
-        """D_serve serialization: strip D_audit tombstones and sort active skills canonically."""
+        """D_serve serialization: strip D_audit tombstones, uncommitted pre-ledger holds, and sort active skills canonically (`W5-02-S06-F04`)."""
         with self._lock:
             self._sync_cstar_locked()
             st = dict(self.__dict__)
             st.pop("_lock", None)
+            st["_staged_pending_ids"] = set()
+            live_ids = self.cstar.project_to_serve()
             st["cstar"] = self.cstar.project_serve_clone()
-            st["active_skills"] = {sid: self.active_skills[sid] for sid in sorted(self.active_skills)}
+            st["active_skills"] = {
+                sid: self.active_skills[sid]
+                for sid in sorted(self.active_skills)
+                if sid in live_ids
+            }
             return st
 
     def safe_serve(
@@ -7225,13 +7240,20 @@ class DeepCompositionalBankV2:
         self.quantum_bits = int(quantum_bits)
         self.l_star: Optional[int] = int(l_star) if l_star is not None else None
         self.cstar = cstar if cstar is not None else CStarTwoPhaseSemilattice()
+        self._cstar_owned: bool = cstar is None
         self.max_cached_gpu_skills: int = max(1, int(max_cached_gpu_skills))
         self.composition_rule: str = str(composition_rule)
         self.active_skills: Dict[str, DeepCompiledSkillV2] = {}
+        self._staged_pending_ids: Set[str] = set()
         self._cache_lock = threading.RLock()
         self._cache_generation: int = 0
         self._torch_frame_cache: Dict[Tuple[int, str], Dict[str, Any]] = {}
         self._gpu_skill_lru: "OrderedDict[str, DeepCompiledSkillV2]" = OrderedDict()
+
+    def clear_staged_pending(self, skill_id: str) -> None:
+        """Clear a pre-ledger staging hold after the authoritative ledger commit or rollback."""
+        with self._cache_lock:
+            self._staged_pending_ids.discard(str(skill_id))
 
     def _sync_cstar_locked(self) -> None:
         """Auto-purge any skill tombstoned, graduated, refused, or on a tombstoned role in shared `self.cstar` (`VF-0541`, `W4-04-S02-F03`)."""
@@ -7357,12 +7379,15 @@ class DeepCompositionalBankV2:
         gate_fn: Callable[[Any], bool] = lambda _q: True,
         role_key: Optional[str] = None,
         check_cstar: bool = True,
+        _allow_pre_ledger_stage: bool = False,
     ) -> bool:
         """Compile `sidecar` own-route atomically against immutable `FrozenClassWFrame`s (hard `p4` cap).
 
         Stages all cloning, validation, cap enforcement, and pre-projection BEFORE mutating `self.cstar`
-        so a failed enrollment never leaks role claims or tombstones (`VF-0207`).
+        so a failed enrollment never leaks role claims or tombstones (`VF-0207`, `W5-02-S06-F07`).
         """
+        if type(check_cstar) is not bool:
+            raise ValueError("check_cstar must be bool.")
         sid = require_utf8_str(sidecar.skill_id, "sidecar.skill_id")
         lane_enum = SkillLane(lane)
         if sidecar.num_layers != self.num_layers:
@@ -7448,17 +7473,31 @@ class DeepCompositionalBankV2:
             self._sync_cstar_locked()
             if sid in self.active_skills:
                 return False
+            if any(sk.role_key == resolved_role for sk in self.active_skills.values()):
+                return False
             if check_cstar:
                 admitted, _ = self.cstar.enroll(sid, role_key=resolved_role)
                 if not admitted:
                     return False
+                if not self.cstar.is_live(sid):
+                    return False
+                self._staged_pending_ids.discard(sid)
             else:
+                shared_mode = not getattr(self, "_cstar_owned", True)
+                if shared_mode and not _allow_pre_ledger_stage:
+                    _rev, live_ids, live_roles = self.cstar.snapshot_live_roles()
+                    if sid not in live_ids or live_roles.get(sid) != resolved_role:
+                        return False
                 allowed, _ = self.cstar.check_sticky_guard(sid, role_key=resolved_role)
                 if not allowed:
                     return False
                 existing_owner = self.cstar.role_owners.get(resolved_role)
                 if existing_owner is not None and existing_owner != sid and existing_owner in self.cstar.active_skills:
                     return False
+                if _allow_pre_ledger_stage:
+                    self._staged_pending_ids.add(sid)
+                else:
+                    self._staged_pending_ids.discard(sid)
             self.active_skills[sid] = compiled
             self._cache_generation += 1
             return True
@@ -7466,6 +7505,7 @@ class DeepCompositionalBankV2:
     def hot_excise(self, skill_id: str, *, update_cstar: bool = True) -> bool:
         sid = require_utf8_str(skill_id, "skill_id", allow_empty=False)
         with self._cache_lock:
+            self._staged_pending_ids.discard(sid)
             self._cache_generation += 1
             if update_cstar:
                 self.cstar.excise(sid)
@@ -8032,13 +8072,19 @@ class DeepCompositionalBankV2:
             )
 
     def __getstate__(self) -> Dict[str, Any]:
-        """D_serve serialization: strip D_audit tombstones, clear caches, sort active skills."""
+        """D_serve serialization: strip D_audit tombstones, uncommitted staged IDs, and caches."""
         with self._cache_lock:
             self._sync_cstar_locked()
             st = dict(self.__dict__)
             st.pop("_cache_lock", None)
             st["cstar"] = self.cstar.project_serve_clone()
-            st["active_skills"] = {sid: self.active_skills[sid] for sid in sorted(self.active_skills)}
+            staged = getattr(self, "_staged_pending_ids", set())
+            st["_staged_pending_ids"] = set()
+            st["active_skills"] = {
+                sid: self.active_skills[sid]
+                for sid in sorted(self.active_skills)
+                if sid not in staged
+            }
             st["_torch_frame_cache"] = {}
             st["_gpu_skill_lru"] = OrderedDict()
             st["_cache_generation"] = 0
@@ -8049,6 +8095,8 @@ class DeepCompositionalBankV2:
         self._cache_lock = threading.RLock()
         if not hasattr(self, "_cache_generation"):
             self._cache_generation = 0
+        if not hasattr(self, "_staged_pending_ids"):
+            self._staged_pending_ids = set()
 
 
 def build_pure_torch_gesb_lora_hook(
@@ -9111,7 +9159,11 @@ class ExactQuantized28LayerLoRASidecar:
             return out_d
 
         try:
-            hdr = json.loads(hdr_bytes.decode("utf-8"), object_pairs_hook=_reject_dup_pairs)
+            hdr = json.loads(
+                hdr_bytes.decode("utf-8"),
+                object_pairs_hook=_reject_dup_pairs,
+                parse_constant=_reject_json_constant,
+            )
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ValueError(f"REJECT_TAMPER: Malformed JSON header: {exc}") from exc
         if not isinstance(hdr, dict):
@@ -9216,11 +9268,11 @@ class ExactQuantized28LayerLoRASidecar:
         if cursor != len(weight_bytes):
             raise ValueError("REJECT_TAMPER: Trailing unexpected bytes in weight payload.")
         return cls(
-            skill_id=str(hdr["skill_id"]),
+            skill_id=require_utf8_str(hdr.get("skill_id"), "skill_id", allow_empty=False),
             num_layers=require_strict_int(hdr["num_layers"], "num_layers", min_value=1),
             l_star=require_strict_int(hdr["l_star"], "l_star", min_value=-1),
             quantum_bits=require_strict_int(hdr["quantum_bits"], "quantum_bits", min_value=0, max_value=30),
-            selected_tag=str(hdr["selected_tag"]),
+            selected_tag=require_utf8_str(hdr.get("selected_tag"), "selected_tag", allow_empty=False),
             val_seq_nll_nats=require_finite_float(hdr["val_seq_nll_nats"], "val_seq_nll_nats"),
             base_val_seq_nll_nats=require_finite_float(hdr["base_val_seq_nll_nats"], "base_val_seq_nll_nats"),
             class_w_kl_drift_nats=require_finite_float(hdr["class_w_kl_drift_nats"], "class_w_kl_drift_nats"),

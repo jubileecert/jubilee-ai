@@ -165,7 +165,12 @@ class PartitionedPacedLRUGate:
     ) -> None:
         self.per_tenant_capacity = require_strict_int(per_tenant_capacity, "per_tenant_capacity", min_value=1)
         self.pacing_bucket_us = require_finite_float(pacing_bucket_us, "pacing_bucket_us", min_value=0.0)
-        _require(self.pacing_bucket_us > 0.0, "pacing_bucket_us must be strictly > 0")
+        import sys as _sys
+
+        _require(
+            self.pacing_bucket_us >= _sys.float_info.min,
+            f"pacing_bucket_us must be normal positive float (>= {_sys.float_info.min:g})",
+        )
         self.max_tenants = require_strict_int(max_tenants, "max_tenants", min_value=1)
         self.max_value_bytes = require_strict_int(max_value_bytes, "max_value_bytes", min_value=0)
         self.max_total_bytes = require_strict_int(max_total_bytes, "max_total_bytes", min_value=0)
@@ -288,22 +293,40 @@ class PartitionedPacedLRUGate:
                 val = cache[k]
         if raw_latency_us is None:
             obs_us = (time.perf_counter_ns() - t0_ns) / 1000.0
+        if enforce_wall_clock and self.pacing_bucket_us < 1e-3:
+            raise ValueError(
+                f"enforce_wall_clock=True requires pacing_bucket_us >= 1e-3 us (>= 1 ns), got {self.pacing_bucket_us!r}"
+            )
         if strict_constant_bucket and obs_us > self.pacing_bucket_us:
             raise ValueError(
                 f"Observed latency {obs_us:.3f} us exceeded constant pacing ceiling {self.pacing_bucket_us:.3f} us"
             )
-        ratio = obs_us / self.pacing_bucket_us
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            ratio = obs_us / self.pacing_bucket_us
         if not math.isfinite(ratio):
             raise ValueError("Paced latency overflowed finite float64 bounds")
-        buckets = max(1, math.ceil(ratio))
-        paced_us = buckets * self.pacing_bucket_us
+        # Exact rational bucket ceiling & causal lower bound `paced_us >= obs_us` (`W5-02-S07-F03`)
+        from fractions import Fraction
+
+        obs_q = Fraction(obs_us)
+        buck_q = Fraction(self.pacing_bucket_us)
+        q_ratio = obs_q / buck_q
+        buckets = max(1, (q_ratio.numerator + q_ratio.denominator - 1) // q_ratio.denominator)
+        try:
+            paced_us = float(buckets * buck_q)
+        except OverflowError as exc:
+            raise ValueError("Paced latency overflowed finite float64 bounds") from exc
         if not math.isfinite(paced_us):
             raise ValueError("Paced latency overflowed finite float64 bounds")
+        if Fraction(paced_us) < obs_q:
+            paced_us = math.nextafter(paced_us, math.inf)
+            if not math.isfinite(paced_us):
+                raise ValueError("Paced latency overflowed finite float64 bounds")
         if enforce_wall_clock:
             paced_ns_f = paced_us * 1000.0
             if not math.isfinite(paced_ns_f):
                 raise ValueError("Paced latency overflowed wall-clock nanosecond bounds")
-            target_ns = t0_ns + int(round(paced_ns_f))
+            target_ns = t0_ns + max(1, int(round(paced_ns_f)))
             while time.perf_counter_ns() < target_ns:
                 rem_s = (target_ns - time.perf_counter_ns()) / 1e9
                 if rem_s > 0.0005:
@@ -375,6 +398,8 @@ class TwoTierScopedPrefixKVCache:
 
     @staticmethod
     def active_set_digest(active_skills: Iterable[str]) -> str:
+        if isinstance(active_skills, (str, bytes, bytearray, memoryview)):
+            raise TypeError(f"active_skills must be an iterable of skill IDs, not bare {type(active_skills).__name__}.")
         # Injective 8-byte length-framed encoding eliminates comma-delimiter collisions (R3B-F02)
         ordered = sorted(set(require_utf8_str(x, "active_skills[]") for x in active_skills))
         return _hash_length_framed_strings(b"jubilee:v9:kv_tier1:v2:", ordered)
@@ -456,6 +481,8 @@ class TwoTierScopedPrefixKVCache:
         kv_tensor: np.ndarray,
     ) -> bool:
         """Commit Tier-1 (`>= l*`) KV only if NO active skill was tombstoned during in-flight load."""
+        if isinstance(active_skills, (str, bytes, bytearray, memoryview)):
+            raise TypeError(f"active_skills must be an iterable of skill IDs, not bare {type(active_skills).__name__}.")
         tid = require_utf8_str(tenant_id, "tenant_id")
         ph = require_utf8_str(prefix_hash, "prefix_hash")
         skill_set = frozenset(require_utf8_str(s, "active_skills[]") for s in active_skills)
@@ -485,6 +512,8 @@ class TwoTierScopedPrefixKVCache:
         active_skills: Iterable[str],
         prefix_hash: str,
     ) -> Optional[np.ndarray]:
+        if isinstance(active_skills, (str, bytes, bytearray, memoryview)):
+            raise TypeError(f"active_skills must be an iterable of skill IDs, not bare {type(active_skills).__name__}.")
         tid = require_utf8_str(tenant_id, "tenant_id")
         ph = require_utf8_str(prefix_hash, "prefix_hash")
         skill_set = frozenset(require_utf8_str(s, "active_skills[]") for s in active_skills)
@@ -559,6 +588,8 @@ class GeoReplicatedTombstoneLease:
 
     def sync_region(self, region_id: str, tombstones: Iterable[str], *, now_s: float) -> FrozenSet[str]:
         """Monotone join-semilattice sync (`A cup B`, immune to clock-skew LWW resurrection)."""
+        if isinstance(tombstones, (str, bytes, bytearray, memoryview)):
+            raise TypeError(f"tombstones must be an iterable of skill IDs, not bare {type(tombstones).__name__}.")
         t = self._validate_now_s(now_s)
         rid = require_utf8_str(region_id, "region_id")
         if rid not in self._regions and len(self._regions) >= self.max_regions:
@@ -885,6 +916,8 @@ class StreamEpochLeaseFence:
     ) -> None:
         self._current_epoch = require_strict_int(initial_epoch, "initial_epoch", min_value=0)
         self.max_active_streams = require_strict_int(max_active_streams, "max_active_streams", min_value=1)
+        if isinstance(active_skills, (str, bytes, bytearray, memoryview)):
+            raise TypeError(f"active_skills must be an iterable of skill IDs, not bare {type(active_skills).__name__}.")
         self._active_skills: FrozenSet[str] = frozenset(require_utf8_str(s, "active_skills[]") for s in active_skills)
         self._leases: Dict[str, Tuple[int, str]] = {}
 
@@ -926,6 +959,10 @@ class StreamEpochLeaseFence:
             self.close_stream(stream_id)
 
     def advance_epoch(self, new_active_skills: Iterable[str]) -> int:
+        if isinstance(new_active_skills, (str, bytes, bytearray, memoryview)):
+            raise TypeError(
+                f"new_active_skills must be an iterable of skill IDs, not bare {type(new_active_skills).__name__}."
+            )
         self._current_epoch += 1
         self._active_skills = frozenset(require_utf8_str(s, "new_active_skills[]") for s in new_active_skills)
         return self._current_epoch

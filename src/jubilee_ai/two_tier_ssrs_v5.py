@@ -190,6 +190,10 @@ class IntegerSufficientStatisticBank:
         _require(self._commons_moment.shape == (self._d, self._c), "commons_moment shape mismatch")
         _require(self._commons_counts.shape == (self._c,), "commons_counts shape mismatch")
         _require(int(np.min(self._commons_counts)) >= 0, "commons_class_counts must be non-negative")
+        _require(
+            int(np.sum(self._commons_counts)) == self._commons_n,
+            "commons_class_counts sum must equal commons_n_samples",
+        )
 
         self._lock = threading.RLock()
         self._tenants: Dict[int, SSRSTenantStats] = {}
@@ -209,8 +213,10 @@ class IntegerSufficientStatisticBank:
         max_abs_x = float(np.max(np.abs(X_arr)))
         # Reject extreme features whose Gram matrix X^T X would overflow binary64 during readout (`W2-09-S06-F05`)
         _require(max_abs_x <= 1e140, f"X magnitude ({max_abs_x:g}) exceeds safe float64 Gram bound (1e140)")
-        # Exact int64 fast path when |X| * scale < 2^52 (zero float rounding or int64 overflow)
-        if max_abs_x < float(1 << 52) / float(self._scale):
+        # Exact int64 fast path ONLY for power-of-2 scales fitting float64 (`W5-02-S07-F06`):
+        # avoids OverflowError on scale=1<<2000 and double-rounding on non-power-of-2 scales (e.g. scale=3)
+        is_pow2_safe = (self._scale & (self._scale - 1)) == 0 and self._scale.bit_length() <= 1000
+        if is_pow2_safe and max_abs_x < float(1 << 52) / float(self._scale):
             return np.rint(X_arr * float(self._scale)).astype(np.int64)
         # Wide exact arbitrary-precision integer fallback (round-half-to-even via Fraction)
         vals = [int(round(Fraction(float(v)) * self._scale)) for v in X_arr.flat]
@@ -400,8 +406,14 @@ class IntegerSufficientStatisticBank:
             "Centered Ridge statistics overflowed float64",
         )
         A = G_c + float(ridge_lambda) * np.eye(self._d, dtype=np.float64)
-        W = np.linalg.solve(A, M_c)
+        _require(bool(np.all(np.isfinite(A))), "Ridge system matrix overflowed float64")
+        try:
+            W = np.linalg.solve(A, M_c)
+        except np.linalg.LinAlgError as exc:
+            raise ValueError(f"Ridge system is singular or numerically ill-conditioned: {exc}") from exc
+        _require(bool(np.all(np.isfinite(W))), "Ridge weights are non-finite")
         b = (counts / float(n)) - mu_x @ W
+        _require(bool(np.all(np.isfinite(b))), "Ridge bias is non-finite")
         return W, b, mu_x, counts, n
 
     def solve_ridge_head(self, ridge_lambda: float = 1.0) -> Tuple[np.ndarray, np.ndarray]:
@@ -462,9 +474,15 @@ class IntegerSufficientStatisticBank:
                     sw[j, i] = v
             _require(bool(np.all(np.isfinite(sw))) and bool(np.all(np.isfinite(means))), "LDA statistics overflowed float64")
             cov = sw + float(ridge_lambda) * np.eye(self._d, dtype=np.float64)
-            W = np.linalg.solve(cov, means)
+            _require(bool(np.all(np.isfinite(cov))), "LDA covariance matrix overflowed float64")
+            try:
+                W = np.linalg.solve(cov, means)
+            except np.linalg.LinAlgError as exc:
+                raise ValueError(f"LDA system is singular or numerically ill-conditioned: {exc}") from exc
+            _require(bool(np.all(np.isfinite(W))), "LDA weights are non-finite")
             priors = np.maximum(counts, 1e-12) / float(n)
             b = -0.5 * np.sum(means * W, axis=0) + np.log(priors)
+            _require(bool(np.all(np.isfinite(b))), "LDA bias is non-finite")
             return W, b
 
     def predict_ridge(
@@ -540,12 +558,19 @@ def public_support_filter_predict(logits: np.ndarray, support_mask: np.ndarray) 
         raise ValueError("MaskedArray is forbidden in public_support_filter_predict")
     raw_l = np.asarray(logits)
     _require(raw_l.dtype.kind in ("f", "i", "u"), f"logits must be numeric (got dtype={raw_l.dtype})")
-    L = np.asarray(raw_l, dtype=np.float64)
     raw_mask = np.asarray(support_mask)
     _require(raw_mask.dtype == np.bool_, "support_mask must be a boolean array")
     mask = raw_mask.reshape(-1)
-    _require(L.ndim == 2 and L.shape[1] == mask.size and bool(np.any(mask)), "invalid logits/support_mask")
+    _require(raw_l.ndim == 2 and raw_l.shape[1] == mask.size and bool(np.any(mask)), "invalid logits/support_mask")
     supported_idx = np.flatnonzero(mask)
+    # Exact integer argmax without lossy float64 cast for int64/uint64 logits (`W5-02-S07-F06`)
+    if raw_l.dtype.kind in ("i", "u"):
+        sup_int = raw_l[:, supported_idx]
+        if sup_int.shape[0] == 0:
+            return np.zeros((0,), dtype=np.int64)
+        local_best = np.argmax(sup_int, axis=1)
+        return supported_idx[local_best].astype(np.int64)
+    L = np.asarray(raw_l, dtype=np.float64)
     sup_scores = L[:, supported_idx]
     if bool(np.any(np.isnan(sup_scores))) or bool(np.any(np.isposinf(sup_scores))):
         raise ValueError("supported logits must not contain NaN or +inf")

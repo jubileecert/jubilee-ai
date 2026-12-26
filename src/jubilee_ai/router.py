@@ -19,6 +19,7 @@ Formal Lean 4.36.0 Lineage (`lean/JubileeAlgebraicArmor.lean`, `lean/JubileeV1Ca
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Sequence as AbcSequence
 import hashlib
 import heapq
 import json
@@ -175,12 +176,42 @@ class RouterConfig:
         return replace(base, **overrides) if overrides else base
 
 
+def _reject_masked_or_bool_array(obj: Any, name: str, seen: Optional[Set[int]] = None, depth: int = 0) -> None:
+    if depth > 64:
+        raise ValueError(f"{name} exceeded maximum nesting depth.")
+    if isinstance(obj, np.ma.MaskedArray):
+        raise ValueError(f"{name} forbids MaskedArray inputs.")
+    if isinstance(obj, (bool, np.bool_, Enum)):
+        raise ValueError(f"{name} forbids bool/Enum elements.")
+    if isinstance(obj, (str, bytes, bytearray, memoryview, dict, set, frozenset)):
+        raise ValueError(f"{name} must be numeric, not {type(obj).__name__}.")
+    if isinstance(obj, np.ndarray):
+        if obj.dtype == np.bool_:
+            raise ValueError(f"{name} forbids boolean dtype.")
+        if obj.dtype == object and obj.size > 0:
+            for item in obj.flat:
+                _reject_masked_or_bool_array(item, name, seen=seen, depth=depth + 1)
+        return
+    if isinstance(obj, AbcSequence):
+        s = set() if seen is None else seen
+        oid = id(obj)
+        if oid in s:
+            raise ValueError(f"{name} forbids cyclic container inputs.")
+        s.add(oid)
+        try:
+            for item in obj:
+                _reject_masked_or_bool_array(item, name, seen=s, depth=depth + 1)
+        finally:
+            s.remove(oid)
+
+
 def _l2_normalize_rows(x: np.ndarray) -> np.ndarray:
-    """Overflow/underflow-safe row-wise L2 normalization (`W02-A09-R2-F04`).
+    """Overflow/underflow-safe row-wise L2 normalization (`W02-A09-R2-F04`, `W5-02-S06-F05`).
 
     Rescales each finite nonzero row by its infinity norm before squaring so `1e200` never
     overflows to `inf` and `1e-200` never underflows to `0.0`!
     """
+    _reject_masked_or_bool_array(x, "x")
     x64 = np.asarray(x, dtype=np.float64)
     if x64.ndim == 1:
         x64 = x64[None, :]
@@ -4461,6 +4492,12 @@ class DualViewCStarRouter:
         """Evaluate all 6 compositional lanes (`K <= max_total_skills`, default 8) with strict
         Lean-proved `Safety ≻ Content ⊕ Domain ⊕ Format ⊕ Style ⊕ Tool` veto precedence.
         """
+        _reject_masked_or_bool_array(e_query, "e_query")
+        _reject_masked_or_bool_array(h_query, "h_query")
+        if e_pay_query is not None:
+            _reject_masked_or_bool_array(e_pay_query, "e_pay_query")
+        if h_mid_query is not None:
+            _reject_masked_or_bool_array(h_mid_query, "h_mid_query")
         e_raw = np.asarray(e_query, dtype=np.float64)
         h_arr = np.asarray(h_query, dtype=np.float64)
         text_emb_cache: Dict[str, np.ndarray] = _text_emb_cache if _text_emb_cache is not None else {}
@@ -4975,6 +5012,12 @@ class DualViewCStarRouter:
         h_mid_queries: Optional[np.ndarray] = None,
         use_index: bool = True,
     ) -> List[Optional[str]]:
+        _reject_masked_or_bool_array(e_queries, "e_queries")
+        _reject_masked_or_bool_array(h_queries, "h_queries")
+        if e_pay_queries is not None:
+            _reject_masked_or_bool_array(e_pay_queries, "e_pay_queries")
+        if h_mid_queries is not None:
+            _reject_masked_or_bool_array(h_mid_queries, "h_mid_queries")
         e_arr = np.asarray(e_queries, dtype=np.float64)
         h_arr = np.asarray(h_queries, dtype=np.float64)
         hm_arr = np.asarray(h_mid_queries, dtype=np.float64) if h_mid_queries is not None else None

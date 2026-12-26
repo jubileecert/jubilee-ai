@@ -1435,6 +1435,8 @@ class DiscreteGaussianScaleCalibrator:
         A_clean = sum var_{ij} / g_{ij}^2 and B_noise = noise_scale_sq * sum 1 / g_{ij}^2,
         yielding N*_nonflat = B_noise / A_clean vs the flat proxy.
         """
+        if isinstance(eigenvalues, np.ma.MaskedArray):
+            raise ValueError("eigenvalues must not be a MaskedArray")
         lam_raw = np.asarray(eigenvalues)
         if lam_raw.dtype == np.bool_:
             raise ValueError("eigenvalues must be numeric, not boolean")
@@ -1450,6 +1452,8 @@ class DiscreteGaussianScaleCalibrator:
         gaps = lam[:r][None, :] - lam[r:][:, None]  # shape (p - r, r)
         if not np.all(np.isfinite(gaps)) or np.any(gaps <= 0.0):
             raise ValueError("Eigenvalues must have finite strictly positive eigengap between top-r and tail")
+        if isinstance(tangent_variances, np.ma.MaskedArray):
+            raise ValueError("tangent_variances must not be a MaskedArray")
         var_raw = np.asarray(tangent_variances)
         if var_raw.dtype == np.bool_:
             raise ValueError("tangent_variances must be numeric, not boolean")
@@ -1686,6 +1690,10 @@ class CrossColumnRobustPrivatePool:
         if not math.isfinite(orth_err) or orth_err > 1e-8 or not math.isfinite(q_frame) or q_frame > 1.0 + 1e-6:
             raise ValueError("Integer frame QR failed strict orthonormality/conditioning verification")
         self._frame_sens_q: float = q_frame * (1.0 + 1e-9)
+        self._R_inv_q: List[List[Fraction]] = [
+            [Fraction(float(self.R_exact_inv[r_i, c_i])) for c_i in range(self.sketch_cols)]
+            for r_i in range(self.sketch_cols)
+        ]
 
         # Exact arbitrary-precision integer accumulators (stored as Python ints for overflow-free DelSHA == 0)
         self._records: Dict[str, List[int]] = {}
@@ -1983,12 +1991,40 @@ class CrossColumnRobustPrivatePool:
             snap_count = self._count
             snap_sum_z = list(self._sum_z)
             snap_sum_cross = [list(r) for r in self._sum_cross]
-            sum_x, QV = self._compute_exact_sum_and_qv(snap_sum_z, snap_sum_cross)
 
             with np.errstate(over="ignore", invalid="ignore"):
-                n_hat = float(snap_count) + float(gen.normal(0.0, sigma_unit))
-                s_hat = sum_x + gen.normal(0.0, sigma_sum, size=self.dim)
-                QV_hat = QV + gen.normal(0.0, sigma_qv, size=(self.dim, self.sketch_cols))
+                n_noise = float(gen.normal(0.0, sigma_unit))
+                s_noise = gen.normal(0.0, sigma_sum, size=self.dim)
+                qv_noise = gen.normal(0.0, sigma_qv, size=(self.dim, self.sketch_cols))
+            if not (math.isfinite(n_noise) and np.all(np.isfinite(s_noise)) and np.all(np.isfinite(qv_noise))):
+                raise ValueError("Private pool Gaussian noise sample overflowed float64 (R4A-10)")
+
+            # Add Gaussian noise directly to exact rational ledger sums BEFORE a single final float64
+            # rounding (DP post-processing), eliminating O(N * 2^-53) binary64 conversion amplification (W5-02-S02-F03).
+            delta_q = self._delta_q
+            delta_q2 = delta_q * delta_q
+            try:
+                n_hat = float(Fraction(snap_count, 1) + Fraction(n_noise))
+                s_hat = np.array(
+                    [
+                        float(Fraction(snap_sum_z[i], 1) * delta_q + Fraction(float(s_noise[i])))
+                        for i in range(self.dim)
+                    ],
+                    dtype=np.float64,
+                )
+                QV_hat = np.empty((self.dim, self.sketch_cols), dtype=np.float64)
+                r_inv_q = self._R_inv_q
+                for i in range(self.dim):
+                    sc_row = snap_sum_cross[i]
+                    for j in range(self.sketch_cols):
+                        acc_q = Fraction(0, 1)
+                        for m_idx in range(self.sketch_cols):
+                            sv = sc_row[m_idx]
+                            if sv:
+                                acc_q += Fraction(sv, 1) * r_inv_q[m_idx][j]
+                        QV_hat[i, j] = float(acc_q * delta_q2 + Fraction(float(qv_noise[i, j])))
+            except OverflowError as exc:
+                raise ValueError("Private pool statistics or Gaussian noise overflowed float64 (R4A-10)") from exc
             if not (math.isfinite(n_hat) and np.all(np.isfinite(s_hat)) and np.all(np.isfinite(QV_hat))):
                 raise ValueError("Private pool Gaussian noise sample overflowed float64 (R4A-10)")
 

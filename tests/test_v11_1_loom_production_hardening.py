@@ -197,20 +197,20 @@ class LoomProductionHardeningTests(unittest.TestCase):
         prior_root = guard.memory_root
         guard.admit_synchronized("poison-pre", "rogue-sub", "feeder-0", "route-x", frame)
 
-        # In-place stealth twist injection -> must mutate frame digest, BLOCK, leave root untouched & quarantine
+        # In-place stealth twist injection -> must BLOCK, restore frame atomically (W5-01-S05-F02),
+        # leave root untouched & quarantine source while signing the blocked frame witness
         pre_block_root = guard.memory_root
         t_rec = guard.admit_synchronized(
             "twist-0", "rogue-sub", "feeder-0", "bad", frame, edge_sign_updates=[(chord_edge, 1 - orig_bit)]
         )
-        self.assertNotEqual(frame.digest(), d0)
+        self.assertEqual(frame.digest(), d0)
         self.assertEqual(t_rec.status, BLOCK)
         self.assertEqual(t_rec.verdict.certificate[0], "odd_fundamental_cycle")
         self.assertTrue(t_rec.verify(guard.public_key))
         self.assertEqual(guard.memory_root, pre_block_root)
         self.assertIn("rogue-sub", guard.tainted_sources)
 
-        # Restore edge, test in-place separator spoof via bag_count_updates -> BLOCK
-        frame.update_edge_signs([(chord_edge, orig_bit)])
+        # Test in-place separator spoof via bag_count_updates -> BLOCK & atomic restore
         self.assertEqual(frame.digest(), d0)
         bad_hist = list(bags[1][2])
         bad_hist[0] += 1
@@ -221,7 +221,6 @@ class LoomProductionHardeningTests(unittest.TestCase):
         self.assertEqual(s_rec.status, BLOCK)
         self.assertEqual(s_rec.verdict.certificate[0], "separator")
         self.assertTrue(s_rec.verify(guard.public_key))
-        frame.update_bag_counts(1, bags[1][2])
         self.assertEqual(frame.digest(), d0)
 
         # Excise rogue-sub -> exact Hot == Cold restoration back to prior_root

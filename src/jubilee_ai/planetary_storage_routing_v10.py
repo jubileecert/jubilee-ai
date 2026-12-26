@@ -135,6 +135,82 @@ def _scaled_int_ldexp(n: int, neg_shift: int, name: str) -> float:
     return out
 
 
+def _signed_scaled_int_ldexp(n: int, neg_shift: int, name: str) -> float:
+    if n == 0:
+        return 0.0
+    if n < 0:
+        return -_scaled_int_ldexp(-n, neg_shift, name)
+    return _scaled_int_ldexp(n, neg_shift, name)
+
+
+def _dyadic_pair_sign(a: int, sa: int, b: int, sb: int) -> int:
+    """Exact sign in {-1, 0, +1} of a*2^(-sa) + b*2^(-sb) without huge shift allocation."""
+    if a == 0 and b == 0:
+        return 0
+    if a == 0:
+        return 1 if b > 0 else -1
+    if b == 0:
+        return 1 if a > 0 else -1
+    if (a > 0) == (b > 0):
+        return 1 if a > 0 else -1
+    ma = abs(a).bit_length() - 1 - sa
+    mb = abs(b).bit_length() - 1 - sb
+    if ma > mb + 1:
+        return 1 if a > 0 else -1
+    if mb > ma + 1:
+        return 1 if b > 0 else -1
+    # |ma - mb| <= 1 => |sa - sb| is bounded by max(bit_length) + 2
+    if sb >= sa:
+        tot = (a << (sb - sa)) + b
+    else:
+        tot = a + (b << (sa - sb))
+    return 0 if tot == 0 else (1 if tot > 0 else -1)
+
+
+def _dyadic_terms_to_f64_rne(terms: Sequence[Tuple[int, int]], name: str) -> float:
+    """Exact single-RNE binary64 evaluation of sum(coeff_i * 2^(-neg_shift_i)) without huge shift allocation."""
+    by_shift: Dict[int, int] = {}
+    for coeff, neg_shift in terms:
+        if coeff != 0:
+            by_shift[neg_shift] = by_shift.get(neg_shift, 0) + coeff
+    cur = [(c, s) for s, c in by_shift.items() if c != 0]
+    while len(cur) > 1:
+        cur.sort(key=lambda t: abs(t[0]).bit_length() - 1 - t[1], reverse=True)
+        c0, s0 = cur[0]
+        c1, s1 = cur[1]
+        m0 = abs(c0).bit_length() - 1 - s0
+        m1 = abs(c1).bit_length() - 1 - s1
+        if m0 + len(cur).bit_length() < -1076:
+            return 0.0
+        ulp_pos = max(m0 - 52, -1074)
+        # If the second-largest term is within 64 bits of m0 (or near subnormal floor), combine exactly
+        if m1 >= min(m0 - 64, ulp_pos - 8):
+            if s1 >= s0:
+                comb_c = (c0 << (s1 - s0)) + c1
+                comb_s = s1
+            else:
+                comb_c = c0 + (c1 << (s0 - s1))
+                comb_s = s0
+            rest = cur[2:]
+            if comb_c != 0:
+                rest.append((comb_c, comb_s))
+            cur = rest
+            continue
+        # Otherwise ALL remaining terms (1 or 2) are strictly < 2^(ulp_pos - 6) < 1/32 half-ULP of (c0, s0)
+        if len(cur) == 2:
+            tail_sgn = 1 if c1 > 0 else -1
+        else:
+            tail_sgn = _dyadic_pair_sign(c1, s1, cur[2][0], cur[2][1])
+        if tail_sgn == 0:
+            return _signed_scaled_int_ldexp(c0, s0, name)
+        sticky_s = max(s0, -(ulp_pos - 6))
+        c_aug = (c0 << (sticky_s - s0)) + tail_sgn
+        return _signed_scaled_int_ldexp(c_aug, sticky_s, name)
+    if not cur:
+        return 0.0
+    return _signed_scaled_int_ldexp(cur[0][0], cur[0][1], name)
+
+
 def _fraction_to_float_safe(q: Fraction) -> float:
     try:
         return float(q)
@@ -413,15 +489,22 @@ class OmittedSiblingBlockAnchorStore:
             raise ValueError(f"block_height ({k}) cannot exceed full_tree_height ({J})")
         if off >= q:
             raise ValueError(f"offset_alphabet_bits ({off}) must be strictly less than q_bits ({q})")
-        # Overflow-free ldexp evaluation handles arbitrary q, J, k without OverflowError (`W3-04-S06-F06`)
-        root_contrib = _scaled_int_ldexp(q + J, J, "root_contrib")
-        old_per_slot = root_contrib + sum(_scaled_int_ldexp(off + 1 + t, t, "vi1_level") for t in range(min(J, 1080)))
-        anchor_contrib = _scaled_int_ldexp(q + k, k, "anchor_contrib")
-        retained_contrib = sum(_scaled_int_ldexp(off + 1 + t, t + 1, "retained_level") for t in range(min(k, 1080)))
-        new_per_slot = anchor_contrib + retained_contrib
+        # Exact closed-form dyadic geometric sums & difference rounded ONCE per exposed field (W5-02-S01-F02):
+        #   L(h)  = sum_{t=0}^{h-1} (off + 1 + t) / 2^t = 2(off + 2) - 2(off + 2 + h) / 2^h
+        #   old   = (q + J) / 2^J + L(J)    = 2(off + 2) + (q - 2(off + 2) - J) / 2^J
+        #   new   = (q + k) / 2^k + L(k)/2  =   (off + 2) + (q - off - 2) / 2^k
+        #   saved = old - new = (off + 2) - (q - off - 2) / 2^k + (q - 2(off + 2) - J) / 2^J
+        a_off = off + 2
+        old_tail = q - 2 * a_off - J
+        new_tail = q - a_off
+        old_per_slot = _dyadic_terms_to_f64_rne([(2 * a_off, 0), (old_tail, J)], "vi1_full_tree_bits_per_scalar")
+        new_per_slot = _dyadic_terms_to_f64_rne([(a_off, 0), (new_tail, k)], "omitted_sibling_block_bits_per_scalar")
+        bits_saved = _dyadic_terms_to_f64_rne(
+            [(a_off, 0), (-new_tail, k), (old_tail, J)],
+            "bits_saved_per_scalar",
+        )
         worst_writes = _int_to_finite_float(1 + (b - 1) * k, "worst_case_record_writes")
         full_writes = _int_to_finite_float(2 * J, "full_tree_immediate_writes")
-        bits_saved = old_per_slot - new_per_slot
         if not (math.isfinite(old_per_slot) and math.isfinite(new_per_slot) and math.isfinite(bits_saved)):
             raise ValueError("VI.1 bit bill metrics overflowed float64 bounds.")
         return {

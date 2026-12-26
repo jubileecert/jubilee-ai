@@ -133,7 +133,11 @@ def compose(rows, mode="gesb"):
         skill = ExactCompositionalSkill(k, SkillLane.CONTENT, lambda i, k=k: payload[k][i],
                                         lambda i: True)
         require(bank.enroll(skill), "bank enrollment failed")
-    z = np.stack([bank.compose_z(i)[0] for i in range(len(payload[keys[0]]))]).reshape(shape)
+    n_rows = len(payload[keys[0]])
+    if n_rows == 0:
+        z = np.zeros(shape, dtype=np.int64)
+    else:
+        z = np.stack([bank.compose_z(i)[0] for i in range(n_rows)]).reshape(shape)
     return z.astype(np.float64) / 4096, z, None
 
 
@@ -268,9 +272,20 @@ class Hooks:
 
             y = out.detach().to(device="cpu", dtype=torch.float64).numpy()
             # Post-projection low-rank residual, works even on position-dependent projectors.
-            u = compose({k: f(y) for k, f in chosen.items()}, self.mode)[0]
+            u, z_i64, _ = compose({k: f(y) for k, f in chosen.items()}, self.mode)
             require(u.shape == y.shape, "residual shape")
-            delta = torch.from_numpy(u).to(device=out.device, dtype=out.dtype)
+            if self.mode == "bank":
+                # Single-RNE decode directly from exact int64 z matching fast path (`W5-02-S07-F04`)
+                from .sgmv_exact_z_triton import decode_exact_z_torch_on_device
+
+                delta = decode_exact_z_torch_on_device(
+                    torch.from_numpy(np.ascontiguousarray(z_i64, dtype=np.int64)).to(device=out.device),
+                    12,
+                    out.dtype,
+                    use_triton=True,
+                )
+            else:
+                delta = torch.from_numpy(u).to(device=out.device, dtype=out.dtype)
             result = out + delta
             if path in masks:
                 mask = masks[path]

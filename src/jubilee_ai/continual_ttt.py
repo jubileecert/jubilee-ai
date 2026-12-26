@@ -10,13 +10,15 @@ Zero `assert` statements (`python -O` safe) and 100% pure-NumPy + Python stdlib 
 """
 from __future__ import annotations
 
+from collections.abc import Sequence as AbcSequence
 from dataclasses import dataclass
+from enum import Enum
 from fractions import Fraction
 import hashlib
 import math
 import struct
 import threading
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -35,14 +37,37 @@ def require(ok: Any, msg: str = "invalid input") -> None:
 
 
 def integer(x: Any, low: int, high: int) -> int:
-    require(isinstance(x, (int, np.integer)) and not isinstance(x, (bool, np.bool_)))
+    require(isinstance(x, (int, np.integer)) and not isinstance(x, (bool, np.bool_, Enum)))
     require(low <= int(x) <= high)
     return int(x)
 
 
+def _reject_masked_or_bool_seq(obj: Any, name: str, seen: Optional[Set[int]] = None, depth: int = 0) -> None:
+    require(depth <= 64, f"{name} exceeded maximum nesting depth")
+    require(not isinstance(obj, np.ma.MaskedArray), f"MaskedArray forbidden in {name}")
+    require(not isinstance(obj, (bool, np.bool_, Enum)), f"bool/Enum forbidden in {name}")
+    if isinstance(obj, np.ndarray):
+        require(obj.dtype != np.bool_, f"bool ndarray forbidden in {name}")
+        if obj.dtype == object and obj.size > 0:
+            for item in obj.flat:
+                _reject_masked_or_bool_seq(item, name, seen=seen, depth=depth + 1)
+        return
+    require(not isinstance(obj, (str, bytes, bytearray, memoryview)), f"non-numeric type forbidden in {name}")
+    if isinstance(obj, AbcSequence):
+        s = set() if seen is None else seen
+        oid = id(obj)
+        require(oid not in s, f"cyclic container forbidden in {name}")
+        s.add(oid)
+        try:
+            for item in obj:
+                _reject_masked_or_bool_seq(item, name, seen=s, depth=depth + 1)
+        finally:
+            s.remove(oid)
+
+
 def quantize(x: Any) -> np.ndarray:
     """Exact exponent shift and ties-to-even for finite binary inputs in [-1, 1]."""
-    require(not isinstance(x, np.ma.MaskedArray), "MaskedArray forbidden in quantize")
+    _reject_masked_or_bool_seq(x, "quantize")
     a = np.asarray(x)
     require(a.ndim == 1 and a.dtype.kind == "f" and a.itemsize <= 8)
     require(np.isfinite(a).all() and (np.abs(a) <= 1).all())
@@ -538,25 +563,38 @@ class ContinualTTTSession:
             role_digests = set(self._tombstoned_role_digests)
             cstar_clean = CStarTwoPhaseSemilattice()
             with self.cstar._lock:
-                live_skills = set(self.cstar.active_skills)
                 live_roles_by_skill = dict(self.cstar.skill_roles)
+                term_skills = self.cstar.tombstoned_skills | self.cstar.graduated_skills
+                raw_dead_roles = (
+                    set(self.cstar.tombstoned_roles)
+                    | {
+                        rk
+                        for rk, claims in self.cstar.role_claims.items()
+                        if claims and (claims & term_skills)
+                    }
+                )
+                # Exclude any skill whose role is tombstoned (explicit, CRDT-derived, or digest) so
+                # excised/role-tombstoned span IDs NEVER leak into pickle.dumps() (`W5-02-S06-F01`).
+                live_skills = {
+                    sid
+                    for sid in self.cstar.active_skills
+                    if sid not in term_skills
+                    and sid not in self.cstar.sticky_refused_skills
+                    and sid not in self.cstar.refused_history
+                    and self._tombstone_skill_digest(sid) not in skill_digests
+                    and live_roles_by_skill.get(sid, f"ttt_span:{sid}") not in raw_dead_roles
+                    and self._tombstone_role_digest(live_roles_by_skill.get(sid, f"ttt_span:{sid}")) not in role_digests
+                }
                 dead_skills = (
                     set(self.cstar.tombstoned_skills)
                     | set(self.cstar.graduated_skills)
                     | set(self.cstar.sticky_refused_skills)
+                    | set(self.cstar.refused_history)
                     | (set(self.cstar.enrolled_ever) - live_skills)
+                    | (set(self.cstar.active_skills) - live_skills)
                 )
-                term_skills = self.cstar.tombstoned_skills | self.cstar.graduated_skills
                 live_roles = {live_roles_by_skill[s] for s in live_skills if s in live_roles_by_skill}
-                dead_roles = (
-                    set(self.cstar.tombstoned_roles)
-                    | (set(self.cstar.role_claims.keys()) - live_roles)
-                    | {
-                        rk
-                        for rk, claims in self.cstar.role_claims.items()
-                        if claims and min(claims) in term_skills
-                    }
-                )
+                dead_roles = raw_dead_roles | (set(self.cstar.role_claims.keys()) - live_roles)
                 for sid in sorted(live_skills):
                     cstar_clean.enroll(sid, role_key=live_roles_by_skill.get(sid))
                 for sid in dead_skills:
@@ -599,7 +637,7 @@ class ContinualTTTSession:
             dead_roles = set(self.cstar.tombstoned_roles) | {
                 rk
                 for rk, claims in self.cstar.role_claims.items()
-                if claims and min(claims) in term_skills
+                if claims and (claims & term_skills)
             }
         return dead_skills, dead_roles
 
@@ -609,7 +647,10 @@ class ContinualTTTSession:
         stale_spans = [
             sid
             for sid in list(self._span_ranges.keys())
-            if sid in dead_skills or self._span_roles.get(sid, f"ttt_span:{sid}") in dead_roles
+            if sid in dead_skills
+            or self._tombstone_skill_digest(sid) in self._tombstoned_skill_digests
+            or self._span_roles.get(sid, f"ttt_span:{sid}") in dead_roles
+            or self._tombstone_role_digest(self._span_roles.get(sid, f"ttt_span:{sid}")) in self._tombstoned_role_digests
         ]
         for sid in stale_spans:
             spans = list(self._span_ranges.get(sid, []))
@@ -626,7 +667,7 @@ class ContinualTTTSession:
             self._pending_excise_spans.discard(sid)
 
     def _project_and_quantize(self, vec: np.ndarray, proj: np.ndarray) -> np.ndarray:
-        require(not isinstance(vec, np.ma.MaskedArray), "MaskedArray forbidden in d_model vector")
+        _reject_masked_or_bool_seq(vec, "d_model vector")
         raw = np.asarray(vec)
         # Reject datetime64('NaT'), bool, str, object before casting to float64 (`VF-0045`).
         require(raw.dtype.kind in ("f", "i", "u"), f"bad d_model vector dtype {raw.dtype}")
@@ -669,16 +710,27 @@ class ContinualTTTSession:
         if span_id in self.cstar.active_skills:
             existing_rk = self.cstar.skill_roles.get(span_id)
             if rk_explicit is not None:
-                if existing_rk != rk_explicit or self.cstar._is_role_tombstoned_locked(rk_explicit):
+                if (
+                    existing_rk != rk_explicit
+                    or self.cstar._is_role_tombstoned_locked(rk_explicit)
+                    or self._tombstone_role_digest(rk_explicit) in self._tombstoned_role_digests
+                ):
                     return False, rk_explicit, False
                 return True, rk_explicit, False
             if not eff_update_cstar:
                 # Passive-sync mode (`W2-11-S03-F06`): honor the ledger-owned role without stealing or mutating C*
                 resolved_rk = existing_rk or default_rk
-                if self.cstar._is_role_tombstoned_locked(resolved_rk):
+                if (
+                    self.cstar._is_role_tombstoned_locked(resolved_rk)
+                    or self._tombstone_role_digest(resolved_rk) in self._tombstoned_role_digests
+                ):
                     return False, resolved_rk, False
                 return True, resolved_rk, False
-            if existing_rk != default_rk or self.cstar._is_role_tombstoned_locked(default_rk):
+            if (
+                existing_rk != default_rk
+                or self.cstar._is_role_tombstoned_locked(default_rk)
+                or self._tombstone_role_digest(default_rk) in self._tombstoned_role_digests
+            ):
                 # Active-mutating default mode preserves W05-A29-R2-F04 non-TTT role isolation
                 return False, default_rk, False
             return True, default_rk, False
@@ -757,10 +809,8 @@ class ContinualTTTSession:
         """Atomically validate and ingest a `[T_chunk, d_model]` batch; returns admitted token count."""
         if span_id is not None:
             require(isinstance(span_id, str) and bool(span_id.strip()), "nonempty span_id required")
-        require(
-            not isinstance(H_keys, np.ma.MaskedArray) and not isinstance(H_vals, np.ma.MaskedArray),
-            "MaskedArray forbidden in ingest_batch",
-        )
+        _reject_masked_or_bool_seq(H_keys, "H_keys")
+        _reject_masked_or_bool_seq(H_vals, "H_vals")
         eff_check = self.check_cstar if check_cstar is None else bool(check_cstar)
         eff_update = self.update_cstar if update_cstar is None else bool(update_cstar)
         raw_hk = np.asarray(H_keys)
