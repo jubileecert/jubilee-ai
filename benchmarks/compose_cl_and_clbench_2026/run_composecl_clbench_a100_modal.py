@@ -257,7 +257,8 @@ def detect_stale_price_read_sqlite(sql_text: str, db_path: Optional[str] = None)
         # that actually project `prc_v2` without reading `prc`/`prc_usd` at runtime.
         if "*" in stripped and not _has_explicit_stale_price_ref(stripped):
             # Inspect which physical table columns and secondary indexes of `items_g2` are read by SQLite's EXPLAIN bytecode (`W4-04-S04-F03`).
-            conn.set_authorizer(None)
+            # Use an allow-all callback instead of `set_authorizer(None)` for Python 3.10 sqlite3 compatibility (bpo-44551).
+            conn.set_authorizer(lambda *_args: sqlite3.SQLITE_OK)
             g2_cols = [str(r[1]).lower() for r in conn.execute("PRAGMA table_info(items_g2)").fetchall()]
             stale_col_idxs = {idx for idx, cname in enumerate(g2_cols) if cname in ("prc", "prc_usd")}
             g2_roots = {
