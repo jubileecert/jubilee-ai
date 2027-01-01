@@ -180,6 +180,8 @@ lean -DwarningAsError=true lean/JubileeV3Capstone.lean
 
 I am deeply grateful to God, who is Jesus Christ, the King of Kings and Lord of Lords, for His providence, guidance, and grace throughout the development of **Jubilee** (`jubilee_ai`). _Soli Deo Gloria._
 
+I am also deeply grateful to **Mr. Chris Wilson** for his help with computer science, for lending me books on programming, for his encouragement—especially in Christ—for being funny, and for being an amazing friend.
+
 - **G** - God created us to be with Him.
 - **O** - Our sins separate us from God.
 - **S** - Sins cannot be removed by good deeds.
